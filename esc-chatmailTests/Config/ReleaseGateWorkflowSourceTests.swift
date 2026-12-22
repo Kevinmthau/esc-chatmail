@@ -1,66 +1,28 @@
 import XCTest
 
-/// The gate between a merge and TestFlight lives in `.github/workflows/ci.yml`, which no
-/// test runs, so its shape is pinned from source (architecture review 2026-11,
+/// The Release build and the test jobs live in `.github/workflows/ci.yml`, which no
+/// test runs, so their shape is pinned from source (architecture review 2026-11,
 /// testing-ci-release#1 and #2).
 final class ReleaseGateWorkflowSourceTests: XCTestCase {
-    // Revert-check: fails if `ship-gate` stops needing any build or test job, stops being
-    // limited to a push to main, or pushes with --force or a `+` refspec (which would let
-    // a re-run of an older commit move the shipped branch back).
-    func testShipGate_advancesTestflightOnlyAfterEveryJobOnAPushToMain_neverByForce() throws {
-        let job = try jobBlock(named: "ship-gate")
-
-        XCTAssertTrue(job.contains("needs: [test, build-macos, build-release-ios]"))
-        let condition = job.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.hasPrefix("if:") }
-        XCTAssertEqual(condition, ["if: github.event_name == 'push' && github.ref == 'refs/heads/main'"])
-        XCTAssertTrue(job.contains("contents: write"))
-        // Every push is this refspec: no flag, no `+` refspec, no other ref.
-        let pushLines = job.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.contains("git push") }
-        XCTAssertEqual(pushLines, [
-            "if git push origin \"${GITHUB_SHA}:refs/heads/testflight\"; then",
-            "&& git push origin \"${GITHUB_SHA}:refs/heads/testflight\"; then"
-        ])
-        XCTAssertFalse(job.contains("--force"))
-        XCTAssertFalse(job.contains("--mirror"))
-    }
-
-    /// Only `ship-gate` may write, and only contents.
-    // Revert-check: fails if the top-level `permissions: contents: read` is removed, or
-    // another job (or the workflow) is given any write permission.
-    func testWorkflow_isReadOnlyByDefault() throws {
+    /// No job writes to the repository: the one that did, `ship-gate`, moved a `testflight`
+    /// branch nothing shipped from, and was removed on 2026-12-22 (Kevin's choice: Xcode Cloud
+    /// archives each push to main at once).
+    // Revert-check: fails if the top-level `permissions: contents: read` is removed, or any
+    // job (or the workflow) is given a write permission.
+    func testWorkflow_isReadOnly() throws {
         let workflow = try repositorySource(".github/workflows/ci.yml")
         XCTAssertTrue(workflow.contains("permissions:\n  contents: read\n"))
-        XCTAssertEqual(workflow.components(separatedBy: ": write").count - 1, 1)
+        XCTAssertFalse(workflow.contains(": write"))
         XCTAssertFalse(workflow.contains("write-all"))
-        XCTAssertTrue(try jobBlock(named: "ship-gate").contains("contents: write"))
+        XCTAssertFalse(workflow.contains("git push"))
     }
 
     // Revert-check: fails if pushes to main share one concurrency group again (a re-run of
-    // an older main run would cancel the newest one, which then never ships), or if the
-    // ship-gate loses its no-op for a commit `testflight` already contains (an older run
-    // finishing last would fail on every pair of close merges).
-    func testMainRunsAreNotCancelled_andAnOlderRunFinishingLastIsANoOp() throws {
+    // an older main run would cancel the newest one, which then gets no verdict).
+    func testMainRuns_areNotCancelled() throws {
         let workflow = try repositorySource(".github/workflows/ci.yml")
         XCTAssertTrue(workflow.contains(
             "group: ci-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'latest' }}"
-        ))
-        let job = try jobBlock(named: "ship-gate")
-        XCTAssertTrue(job.contains("git merge-base --is-ancestor \"${GITHUB_SHA}\" refs/remotes/origin/testflight"))
-        // Checked before the push (the older run finishing last) and again after a
-        // rejected push (a newer run's push landing in between).
-        let push = try XCTUnwrap(job.range(of: "git push origin"))
-        let checkBefore = try XCTUnwrap(job.range(of: "if already_shipped; then"))
-        XCTAssertLessThan(checkBefore.lowerBound, push.lowerBound)
-        XCTAssertNotNil(job.range(of: "if already_shipped; then", range: push.upperBound..<job.endIndex))
-        // The check reads testflight as it is now: without the forced fetch it reads the
-        // ref the checkout made at job start, and the check after a rejected push cannot
-        // see the newer run's push.
-        XCTAssertTrue(job.contains(
-            "git fetch --quiet origin +refs/heads/testflight:refs/remotes/origin/testflight"
         ))
     }
 
@@ -90,8 +52,8 @@ final class ReleaseGateWorkflowSourceTests: XCTestCase {
     /// PerformanceRegressionTests, and the default plan still skips all three.
     // Revert-check: fails if the step is removed, loses either scale suite, gains
     // PerformanceRegressionTests, is made advisory again (`continue-on-error` anywhere in the
-    // job: on the step, a plan regression ships; on the job, ship-gate advances a commit whose
-    // default plan failed), or if esc-chatmail.xctestplan stops skipping the scale suites
+    // job: on the step, a plan regression passes; on the job, a failed
+    // default plan does), or if esc-chatmail.xctestplan stops skipping the scale suites
     // (which would run them inside the default plan, where the process-wide plan recorder and
     // the half-minute seed make them flaky).
     func testTestJob_runsTheScaleHarnessAfterTheDefaultPlan_blocking_andTheDefaultPlanStillSkipsIt() throws {

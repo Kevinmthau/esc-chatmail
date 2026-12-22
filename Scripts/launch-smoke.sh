@@ -26,7 +26,7 @@
 #
 # The sign-in root is awaited, not sampled once: the process must be alive WAIT_SECONDS
 # after launch (default 20), and the root line is looked for until DEADLINE_SECONDS after
-# launch (default 90), because this step fails the job ship-gate needs and a cold Release
+# launch (default 90), because a miss fails the whole job and a cold Release
 # launch on a loaded runner is not timed. Nothing here reads mail or signs in: the app
 # starts signed out, as a fresh install does.
 set -euo pipefail

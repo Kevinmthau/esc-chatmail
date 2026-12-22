@@ -37,8 +37,7 @@ final class TargetedConcurrencyWorkflowSourceTests: XCTestCase {
 
     /// Advisory: no other workflow runs it, it writes nothing, and it shares no concurrency
     /// group, at the top or on its job (a group named like ci.yml's would cancel CI runs).
-    /// `needs` cannot name another workflow's job, so `ship-gate` cannot wait on it
-    /// (`ReleaseGateWorkflowSourceTests` pins what `ship-gate` needs).
+    /// `needs` cannot name another workflow's job, so no job of ci.yml can wait on it.
     // Revert-check: fails if any other workflow file (ci.yml, web.yml or a new one) runs the
     // inventory, a targeted build or another workflow file; if the workflow is given any write
     // permission; or if it, or its job, gains a concurrency group.

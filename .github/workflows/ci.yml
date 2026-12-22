@@ -12,14 +12,14 @@ on:
   workflow_dispatch:
 
 # A PR's newer push cancels its older run. A push to main never cancels another: every
-# main commit gets a verdict, so `ship-gate` can advance `testflight` to it, and a re-run
-# of an older main run cannot cancel the newest one (which would leave it unshipped).
+# main commit gets a verdict, and a re-run of an older main run cannot cancel the newest
+# one. Nothing waits for that verdict to ship: Xcode Cloud archives each push to main as it
+# lands (Kevin's choice, 2026-12-22).
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'latest' }}
   cancel-in-progress: true
 
-# Read-only by default. Only `ship-gate` has write access (to the repository's contents;
-# its script is what limits it to the `testflight` branch).
+# Read-only: no job here pushes anything.
 permissions:
   contents: read
 
@@ -235,70 +235,6 @@ jobs:
         run: |
           bash Scripts/launch-smoke.sh \
             build/DerivedData/Build/Products/Release-iphonesimulator/esc-chatmail.app
-
-  # The gate between a merge and TestFlight (architecture review 2026-11,
-  # testing-ci-release#1). Xcode Cloud's workflow is configured in App Store Connect,
-  # not here; once its start condition is the `testflight` branch instead of `main`,
-  # only a commit whose every build and test job above passed is archived.
-  #
-  # - Runs only for a push to main, after every build and test job succeeded
-  #   (`needs` skips it otherwise).
-  # - Fast-forwards `testflight` to exactly this commit, never with --force or a `+`
-  #   refspec, so the shipped branch never moves back. Runs on main are not cancelled by
-  #   later ones, so an older one can finish last: where `testflight` already holds a
-  #   newer commit that contains this one, it pushes nothing and succeeds.
-  # - Lint is advisory and is not waited for.
-  ship-gate:
-    name: Advance testflight branch (main only)
-    needs: [test, build-macos, build-release-ios]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Fast-forward testflight to this commit
-        run: |
-          # True when testflight exists and already contains this commit. A failure to
-          # read it is not "absent": it stops the job, so nothing is pushed on a guess.
-          already_shipped() {
-            local status=0
-            git ls-remote --exit-code origin refs/heads/testflight >/dev/null || status=$?
-            if [ "${status}" -eq 2 ]; then
-              return 1
-            elif [ "${status}" -ne 0 ]; then
-              echo "::error::could not read origin's testflight branch (git ls-remote exit ${status}); nothing pushed"
-              exit 1
-            fi
-            if ! git fetch --quiet origin +refs/heads/testflight:refs/remotes/origin/testflight; then
-              echo "::error::could not fetch origin's testflight branch; nothing pushed"
-              exit 1
-            fi
-            git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/testflight
-          }
-          if already_shipped; then
-            echo "testflight already contains ${GITHUB_SHA}; nothing to push"
-            exit 0
-          fi
-          if git push origin "${GITHUB_SHA}:refs/heads/testflight"; then
-            exit 0
-          fi
-          # Another run's push can land between the check and this push: a newer one
-          # (nothing left to do) or an older one (push again, once, on top of it).
-          if already_shipped; then
-            echo "testflight moved past ${GITHUB_SHA} meanwhile; nothing to push"
-            exit 0
-          fi
-          if git merge-base --is-ancestor refs/remotes/origin/testflight "${GITHUB_SHA}" \
-            && git push origin "${GITHUB_SHA}:refs/heads/testflight"; then
-            exit 0
-          fi
-          echo "::error::testflight has diverged from main (moved by hand?): it does not contain ${GITHUB_SHA} and cannot be fast-forwarded to it. Point it by hand at the newest main commit whose CI passed, never an older one; this job never forces it."
-          exit 1
 
   lint:
     name: SwiftLint (advisory)
