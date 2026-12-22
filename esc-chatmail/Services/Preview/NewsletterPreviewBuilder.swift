@@ -205,13 +205,13 @@ struct NewsletterPreviewBuilder {
     ) -> String? {
         let repeatsExcludedText = lineRepeatsExcludedText(excluded: excluded)
 
-        // The stored snippet is the body on one line, so a line that repeats the title goes
-        // from its start as the line is written: the title "Your parcel is on its way…" is not
-        // found there. Only a whole line does: a title cut short by its own "…" ("Big news
-        // about our summer…") also starts the sentence that goes on past it.
+        // The stored snippet is the body on one line, so the lines that open the body and
+        // repeat the title go from its start as they are written: the title "Your parcel is on
+        // its way…" is not found there. A line further down says nothing about the start.
         if let preferredSnippet = normalizedPreviewSummary(
             preferredSnippet,
-            excluding: excluded + lines.filter(repeatsExcludedText)
+            excluding: excluded + lines.prefix(while: repeatsExcludedText),
+            lines: lines
         ) {
             return lineProcessor.truncate(preferredSnippet, limit: 190)
         }
@@ -240,10 +240,15 @@ struct NewsletterPreviewBuilder {
 
     private func normalizedPreviewSummary(
         _ text: String?,
-        excluding excluded: [String?]
+        excluding excluded: [String?],
+        lines: [String]
     ) -> String? {
-        let linkLabels = previewSummaryLinkLabels(in: PreviewTextUtilities.normalizedText(text), excluding: excluded)
-        var normalized = trimmingLeadingSummaryText(from: linkLabels.text, excluding: excluded)
+        let linkLabels = previewSummaryLinkLabels(
+            in: PreviewTextUtilities.normalizedText(text),
+            excluding: excluded,
+            lines: lines
+        )
+        var normalized = trimmingLeadingSummaryText(from: linkLabels.text, excluding: excluded, lines: lines)
         normalized = trimmingFooterContent(from: normalized)
 
         // The removed links' targets are judged with the snippet, as they were
@@ -276,12 +281,16 @@ struct NewsletterPreviewBuilder {
     /// footer sentence ("You can [update your preferences](…) or
     /// [unsubscribe](…)") put a short lead-in over the cap and left it standing.
     /// Text with no links passes through unchanged.
-    private func previewSummaryLinkLabels(in text: String, excluding excluded: [String?]) -> MarkdownLinkLabels.Result {
+    private func previewSummaryLinkLabels(
+        in text: String,
+        excluding excluded: [String?],
+        lines: [String]
+    ) -> MarkdownLinkLabels.Result {
         guard MarkdownLinkLabels.containsLink(in: text) else {
             return MarkdownLinkLabels.Result(text: text, targets: [])
         }
 
-        let stored = trimmingLeadingSummaryText(from: text, excluding: excluded)
+        let stored = trimmingLeadingSummaryText(from: text, excluding: excluded, lines: lines)
         let footerStart = footerPatternStart(in: stored).map { footerStart in
             MarkdownLinkLabels.enclosingLinkStart(of: footerStart, in: MarkdownLinkLabels.linkRanges(in: stored)) ?? footerStart
         }
@@ -303,10 +312,10 @@ struct NewsletterPreviewBuilder {
     /// The trims a stored snippet's start gets before its footer is found: the
     /// boundary punctuation, a leading tracking URL, and the title, subject or
     /// source label it repeats.
-    private func trimmingLeadingSummaryText(from text: String, excluding excluded: [String?]) -> String {
+    private func trimmingLeadingSummaryText(from text: String, excluding excluded: [String?], lines: [String]) -> String {
         var trimmed = trimmedPreviewBoundaryText(text)
         trimmed = trimmingLeadingPreviewURLNoise(from: trimmed, requiringTrackingURL: true)
-        return trimmingLeadingExcludedText(from: trimmed, excluded: excluded)
+        return trimmingLeadingExcludedText(from: trimmed, excluded: excluded, lines: lines)
     }
 
     /// A removed link's target judged for what a URL can say: a social network
@@ -318,7 +327,28 @@ struct NewsletterPreviewBuilder {
         return ignoredLinePatterns.contains { lowercased.contains($0) }
     }
 
-    private func trimmingLeadingExcludedText(from text: String, excluded: [String?]) -> String {
+    /// `text` without the excluded texts it opens with, each a whole number of words ("Sale"
+    /// is not the start of "Sales end on Sunday"). One that is a line of the body by itself
+    /// stays where `text` opens with a longer line that only begins with it: under the title
+    /// "Your parcel is on its way…" the sentence "Your parcel is on its way to 12 Orchard Lane"
+    /// had read "to 12 Orchard Lane" (second review of PR 765).
+    private func trimmingLeadingExcludedText(from text: String, excluded: [String?], lines: [String]) -> String {
+        let repeatsExcludedText = lineRepeatsExcludedText(excluded: excluded)
+        let otherLines = lines.filter { !repeatsExcludedText($0) }
+        let wholeLines = Set(lines.map(PreviewTextUtilities.comparableTextIgnoringClosingPunctuation))
+        func startsLongerLine(_ text: String, than candidate: String) -> Bool {
+            guard wholeLines.contains(PreviewTextUtilities.comparableTextIgnoringClosingPunctuation(candidate)) else {
+                return false
+            }
+            // The lines hold link labels, and the end of a stored snippet can be cut.
+            let shown = MarkdownLinkLabels.containsLink(in: text) ? MarkdownLinkLabels.replacingLinks(in: text).text : text
+            return otherLines.contains { line in
+                Self.textAfter(candidate, openingWith: line) != nil &&
+                    (shown.range(of: line, options: [.anchored, .caseInsensitive]) != nil ||
+                        line.range(of: shown, options: [.anchored, .caseInsensitive]) != nil)
+            }
+        }
+
         let candidates = excluded
             .compactMap { candidate -> String? in
                 let normalized = PreviewTextUtilities.normalizedText(candidate)
@@ -344,8 +374,8 @@ struct NewsletterPreviewBuilder {
             let leadingLink = MarkdownLinkLabels.leadingLink(in: trimmed)
 
             for candidate in candidates {
-                if let range = trimmed.range(of: candidate, options: [.anchored, .caseInsensitive]) {
-                    trimmed = trimmedPreviewBoundaryText(String(trimmed[range.upperBound...]))
+                if let rest = Self.textAfter(candidate, openingWith: trimmed), !startsLongerLine(trimmed, than: candidate) {
+                    trimmed = trimmedPreviewBoundaryText(rest)
                     break
                 }
 
@@ -360,6 +390,18 @@ struct NewsletterPreviewBuilder {
                 return trimmed
             }
         }
+    }
+
+    /// What follows `candidate` at the start of `text`; nil where `text` does not open with it,
+    /// or its last word goes on.
+    private static func textAfter(_ candidate: String, openingWith text: String) -> String? {
+        guard let range = text.range(of: candidate, options: [.anchored, .caseInsensitive]) else { return nil }
+        let rest = text[range.upperBound...]
+        if let last = candidate.last, last.isLetter || last.isNumber,
+           let next = rest.first, next.isLetter || next.isNumber {
+            return nil
+        }
+        return String(rest)
     }
 
     /// `text` cut before its footer: at the first footer pattern, moved out of
