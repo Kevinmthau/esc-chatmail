@@ -75,8 +75,8 @@ final class ConcurrencyDebugPlanTests: XCTestCase {
     }
 
     // Revert-check: fails if CI stops running the plan after the default plan, makes the
-    // step advisory (`continue-on-error` anywhere in the step, which would let ship-gate
-    // advance a commit whose plan crashed), or if the scheme stops referencing the plan
+    // step advisory (`continue-on-error` anywhere in the step, which would let a
+    // commit whose plan crashed pass), or if the scheme stops referencing the plan
     // (Xcode would then not offer it).
     func testCI_runsThePlanAfterTheDefaultPlan_blocking_andTheSchemeReferencesIt() throws {
         let workflow = try repositorySource(".github/workflows/ci.yml")
