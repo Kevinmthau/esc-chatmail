@@ -203,17 +203,19 @@ struct NewsletterPreviewBuilder {
         from lines: [String],
         excluding excluded: [String?]
     ) -> String? {
-        let excludedValues = PreviewTextUtilities.normalizedSet(from: excluded)
+        let repeatsExcludedText = lineRepeatsExcludedText(excluded: excluded)
 
+        // The stored snippet is the body on one line, so a line that repeats the title goes
+        // from its start as the line is written: the title "Your parcel is on its way…" is not
+        // found there. Only a whole line does: a title cut short by its own "…" ("Big news
+        // about our summer…") also starts the sentence that goes on past it.
         if let preferredSnippet = normalizedPreviewSummary(
             preferredSnippet,
-            excluding: excluded,
-            excludedValues: excludedValues
+            excluding: excluded + lines.filter(repeatsExcludedText)
         ) {
             return lineProcessor.truncate(preferredSnippet, limit: 190)
         }
 
-        let repeatsExcludedText = lineRepeatsExcludedText(excluded: excluded)
         var collected: [String] = []
 
         for line in lines {
@@ -238,8 +240,7 @@ struct NewsletterPreviewBuilder {
 
     private func normalizedPreviewSummary(
         _ text: String?,
-        excluding excluded: [String?],
-        excludedValues: Set<String>
+        excluding excluded: [String?]
     ) -> String? {
         let linkLabels = previewSummaryLinkLabels(in: PreviewTextUtilities.normalizedText(text), excluding: excluded)
         var normalized = trimmingLeadingSummaryText(from: linkLabels.text, excluding: excluded)
@@ -255,12 +256,8 @@ struct NewsletterPreviewBuilder {
               !looksLikeShortTitleCluster(normalized),
               !shouldSkipLine(normalized),
               !linkLabels.targets.contains(where: isSkippedLinkTarget),
-              !lineProcessor.shouldStopAtFooter(normalized) else {
-            return nil
-        }
-
-        let comparable = PreviewTextUtilities.normalizedComparableText(normalized)
-        guard !excludedValues.contains(comparable) else {
+              !lineProcessor.shouldStopAtFooter(normalized),
+              !lineRepeatsExcludedText(excluded: excluded)(normalized) else {
             return nil
         }
 

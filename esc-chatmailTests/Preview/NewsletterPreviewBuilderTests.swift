@@ -393,6 +393,72 @@ final class NewsletterPreviewBuilderTests: XCTestCase {
         XCTAssertFalse(model.snippet.contains("Your parcel is on its way"), model.snippet)
     }
 
+    /// The same notice as the app builds it, with the message's stored snippet, which is the
+    /// body on one line: the title went on to open the snippet, or left its "…" there where the
+    /// line has one and the title has none (code review of PR 765).
+    /// Revert-check: `lines.filter(repeatsExcludedText)` in
+    /// `NewsletterPreviewBuilder.resolvedSnippet`.
+    func testBuildPreview_storedSnippetOpensWithTheTitlesLine_leavesItOut() throws {
+        for (title, line) in [
+            ("Your parcel is on its way…", "Your parcel is on its way"),
+            ("Your parcel is on its way", "Your parcel is on its way…"),
+            ("Your parcel is on its way!", "YOUR PARCEL IS ON ITS WAY")
+        ] {
+            let html = """
+            <html><head><title>\(title)</title></head><body>
+            <p>\(line)</p>
+            <p>Everything was picked and packed this morning.</p>
+            <p>The courier has it now, and will bring it to your door before the end of the week.</p>
+            </body></html>
+            """
+            let model = try XCTUnwrap(NewsletterPreviewBuilder().buildPreview(
+                canonicalHTML: html,
+                bodyText: nil,
+                cleanedSnippet: "\(line) Everything was picked and packed this morning. The courier has it now, and will bring it to your door.",
+                senderName: "Orchard Shop",
+                senderEmail: "orders@shop.example",
+                subject: title
+            ))
+
+            XCTAssertEqual(model.title, title)
+            XCTAssertEqual(model.subtitle, "Everything was picked and packed this morning.", line)
+            XCTAssertEqual(model.snippet, "The courier has it now, and will bring it to your door", line)
+        }
+    }
+
+    /// A stored snippet that is only the title again is no snippet: the card falls back to the
+    /// body's lines.
+    /// Revert-check: `lineRepeatsExcludedText` in `NewsletterPreviewBuilder.normalizedPreviewSummary`.
+    func testBuildPreview_storedSnippetIsOnlyTheTitle_usesTheBodysLines() throws {
+        let model = try XCTUnwrap(NewsletterPreviewBuilder().buildPreview(
+            canonicalHTML: "<html><head><title>Your parcel is on its way…</title></head><body>" +
+                "<p>The courier has it now, and will bring it to your door before the end of the week.</p></body></html>",
+            bodyText: nil,
+            cleanedSnippet: "Your parcel is on its way.",
+            senderName: "Orchard Shop",
+            senderEmail: "orders@shop.example",
+            subject: "Your parcel is on its way…"
+        ))
+
+        XCTAssertEqual(model.snippet, "The courier has it now, and will bring it to your door before the end of the week.")
+    }
+
+    /// A title cut short by its own "…" also starts the sentence that goes on past it, which
+    /// stays whole: only a line of the title's words alone is a repeat.
+    func testBuildPreview_sentenceGoesOnPastATitleCutShort_staysWhole() throws {
+        let sentence = "Big news about our summer collection, which opens in every shop on the first of June."
+        let model = try XCTUnwrap(NewsletterPreviewBuilder().buildPreview(
+            canonicalHTML: "<html><head><title>Big news about our summer…</title></head><body><p>\(sentence)</p></body></html>",
+            bodyText: nil,
+            cleanedSnippet: sentence,
+            senderName: "Orchard Shop",
+            senderEmail: "orders@shop.example",
+            subject: "Big news about our summer…"
+        ))
+
+        XCTAssertTrue(model.snippet.hasPrefix("Big news about our summer collection, which opens"), model.snippet)
+    }
+
     func testBuildPreview_skipsTrackingURLSnippetAndListItemSubtitle() {
         let html = """
         <!DOCTYPE html>
