@@ -92,7 +92,13 @@ enum CacheVersioning {
     /// Third: a logo-sized image on a line of its own in the element of a strong signature's last
     /// row goes with it (`EmailDOMQuoteRemover.isSignatureLogo`): the club's crest closed the
     /// paragraph of its site, kept the signature whole, and the bubble showed the crest.
-    static let chatPreviewDerivationVersion = "2026-12-21-signature-logo-v1"
+    /// 2026-12-22: the cleanup's meaningful-content check (`HTMLCleanupFallback`) reads `hidden`
+    /// as an attribute's name (`HiddenElementRule.meaningfulContentRules`). An email laid out in
+    /// `aria-hidden="true"` tables, or inside `overflow:hidden`, read as empty after every
+    /// cleanup mode, so its text was derived from the uncleaned body, quotes and signature included.
+    /// The check also reads a `style` by its declarations (`HiddenElementStyle`), so a cleanup that
+    /// leaves only text hidden after a font name in quotes no longer counts as one that left content.
+    static let chatPreviewDerivationVersion = "2026-12-22-hidden-attribute-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -155,7 +161,11 @@ enum CacheVersioning {
     /// 20: a signature whose city and state carry no ZIP leaves the cleaned text, and so does
     /// a signature's block whose organization's name and emphasized notice sit between a
     /// sign-off's name and the contact rows, and one whose last row's paragraph ends in its logo.
-    static let richContentVerdictEpoch: Int16 = 20
+    /// 21: an email laid out in `aria-hidden="true"` tables or inside `overflow:hidden` is
+    /// classified on its cleaned HTML: the meaningful-content check read it as empty and the
+    /// cleanup was dropped (`HiddenElementRule.meaningfulContentRules`). The same check reads a
+    /// `style` by its declarations (`HiddenElementStyle`).
+    static let richContentVerdictEpoch: Int16 = 21
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

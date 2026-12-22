@@ -318,7 +318,34 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
-    // Revert-check: CacheVersioning.chatPreviewDerivationVersion "2026-12-21-signature-logo-v1"
+    // Revert-check: CacheVersioning.chatPreviewDerivationVersion "2026-12-22-hidden-attribute-v1"
+    // re-derives a preview the signature-logo version already completed: under that version a
+    // reply laid out in an `aria-hidden` table read as empty once cleaned, and kept its quote.
+    func testRepairPersistedChatPreviews_hiddenAttributeVersion_rederivesPreviewThatKeptAQuote() async throws {
+        let received = try message("001")
+        let html = """
+        <table role="presentation" aria-hidden="true"><tbody><tr><td>
+        <p>The courier comes on Thursday morning.</p>
+        <div class="gmail_quote"><p>When does the courier come?</p></div>
+        </td></tr></tbody></table>
+        """
+        received.bodyStorageURI = try XCTUnwrap(handler.saveHTML(html, for: "001")).absoluteString
+        received.chatPreviewText = "The courier comes on Thursday morning.\n\nWhen does the courier come?"
+        try viewContext.save()
+        flags.set(true, forKey: "chatPreviewRepair.2026-12-21-signature-logo-v1")
+
+        let repair = coordinator()
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        viewContext.refreshAllObjects()
+
+        XCTAssertEqual(received.chatPreviewText, "The courier comes on Thursday morning.")
+        XCTAssertEqual(handler.loadHTML(for: "001"), html)
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: CacheVersioning.chatPreviewDerivationVersion, from "2026-12-21-signature-logo-v1" on,
     // re-derives a preview the Exclaimer-nest version already completed: under that version the
     // club's signature, with its name and promotion between the sign-off's name and the contact
     // rows and its crest in the site's paragraph, stayed whole. Only the saved text changes, never

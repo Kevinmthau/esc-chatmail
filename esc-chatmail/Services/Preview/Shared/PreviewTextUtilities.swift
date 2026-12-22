@@ -14,6 +14,16 @@ enum PreviewTextUtilities {
         normalizedText(text).lowercased()
     }
 
+    /// `normalizedComparableText` without the punctuation that closes the line, for asking
+    /// whether a line only repeats a title: a title is often the line with "…" after it.
+    static func comparableTextIgnoringClosingPunctuation(_ text: String?) -> String {
+        var comparable = Substring(normalizedComparableText(text))
+        while let last = comparable.last, last.isWhitespace || ".…!?:;,".contains(last) {
+            comparable.removeLast()
+        }
+        return String(comparable)
+    }
+
     static func normalizedSet(from strings: [String?]) -> Set<String> {
         Set(strings.compactMap { value in
             let normalized = normalizedComparableText(value)
