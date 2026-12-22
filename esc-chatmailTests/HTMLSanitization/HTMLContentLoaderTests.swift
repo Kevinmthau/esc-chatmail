@@ -1751,6 +1751,46 @@ final class HTMLContentLoaderTests: XCTestCase {
         XCTAssertTrue(html.contains("min-width: 300px; width: 300px;"))
     }
 
+    /// An email whose layout tables are all `aria-hidden="true"` opens as itself in the reader
+    /// and has a preview: read as empty, it opened as its plain text, link targets and all
+    /// (debug package 2026-12-22, content changed).
+    /// Revert-check: `HiddenElementRule.startTags(in:carrying:)`.
+    func testLoadContent_layoutTablesMarkedAriaHidden_keepsTheEmailsHTML() async throws {
+        let messageId = "html-loader-aria-hidden-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        let html = """
+        <!DOCTYPE html><html><head><title>Your parcel is on its way…</title></head>
+        <body bgcolor="#DDEFE8"><table class="document" role="presentation" aria-hidden="true" width="100%"><tbody><tr><td>
+        <table class="container" role="presentation" aria-hidden="true"><tbody><tr><td>
+        <a href="https://shop.example/track">TRACK YOUR ORDER</a></td></tr></tbody></table>
+        <table class="container" role="presentation" aria-hidden="true"><tbody><tr><td>
+        <h3>Shipping address</h3><p>Jordan Avery<br>12 Orchard Lane</p></td></tr></tbody></table>
+        </td></tr></tbody></table></body></html>
+        """
+        _ = contentHandler.saveHTML(html, for: messageId)
+
+        for (displayPurpose, preference) in [
+            (HTMLDisplayPurpose.original, OriginalEmailHTMLPreference.preferHTML), (.preview, .automatic)
+        ] {
+            let result = await loader.loadContent(
+                messageId: messageId,
+                bodyStorageURI: nil,
+                bodyText: "TRACK YOUR ORDER ( https://shop.example/track )\n\nShipping address\n\nJordan Avery\n12 Orchard Lane",
+                senderEmail: "orders@shop.example",
+                subject: "Your parcel is on its way…",
+                isDarkMode: false,
+                cleanupMode: .none,
+                displayPurpose: displayPurpose,
+                originalHTMLPreference: preference
+            )
+
+            XCTAssertEqual(result.presentation, .html, displayPurpose.rawValue)
+            let shown = try XCTUnwrap(result.html, displayPurpose.rawValue)
+            XCTAssertTrue(shown.contains("12 Orchard Lane"), displayPurpose.rawValue)
+            XCTAssertTrue(shown.contains("https://shop.example/track"), displayPurpose.rawValue)
+        }
+    }
+
     func testLoadContent_originalDisplay_hiddenCTAContentTriggersReadableFallback() async {
         let messageId = "html-loader-hidden-cta-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }

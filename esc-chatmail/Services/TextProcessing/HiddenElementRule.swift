@@ -1,10 +1,11 @@
 import Foundation
 
-/// An element an attribute hides, removed through its close tag, linearly:
-/// what a regex of the shape
-/// `<(NAME)\b[^>]*ATTRIBUTE[^>]*>[\s\S]*?</\1>` (case-insensitive) removed,
-/// where ATTRIBUTE is either a bare word (`\bhidden\b`) or a quoted value
-/// holding a declaration (`style\s*=\s*['"][^'"]*(?:display\s*:\s*none|…)[^'"]*['"]`).
+/// An element an attribute hides, removed through its close tag, linearly. The
+/// attribute is either named (`hidden`), read as a browser reads a tag's attributes
+/// (`startTags(in:carrying:)`), or a quoted value holding a declaration, where the rule is
+/// what a regex of the shape `<(NAME)\b[^>]*ATTRIBUTE[^>]*>[\s\S]*?</\1>`
+/// (case-insensitive) removed, ATTRIBUTE being
+/// `style\s*=\s*['"][^'"]*(?:display\s*:\s*none|…)[^'"]*['"]`.
 ///
 /// The regex tried every `<name` and, at each, read to the tag's `>` and
 /// through every attribute before it, and from each tag end it could take to
@@ -15,10 +16,8 @@ import Foundation
 /// mode's meaningful-content check for 8 s at 120 KB.
 ///
 /// Here each `<name`'s match is worked out from indexes built once, with the
-/// regex's result. A bare attribute cannot hold a `>`, so the tag ends at its
-/// first `>`, and the element ends at the first close tag of its name after
-/// that. A quoted value can: a value that hides the element ends the tag at
-/// the first `>` after the value's closing quote. The regex tries the last
+/// regex's result. A quoted value can hold a `>`: a value that hides the
+/// element ends the tag at the first `>` after its closing quote. The regex tries the last
 /// such attribute before the tag's first `>` first, then each earlier one, and
 /// takes the first whose end has a close tag of the name after it, through
 /// the first such close tag. Those ends never decrease from one attribute to
@@ -34,16 +33,20 @@ import Foundation
 /// follows, removed through that one (`<s hidden>a</ſ>b</s>c` leaves `c`
 /// where the regex left `b</s>c`). Handing those names back to the regex kept it quadratic for a whole message
 /// whenever one such character appeared (`HTMLMarkupScanTests` pins the
-/// difference and compares the rest with each regex).
+/// difference, compares the rest with each regex, and the named attribute with a
+/// regex of a whole tag).
 struct HiddenElementRule {
     enum Attribute {
-        /// A word anywhere in the tag (`\bhidden\b`).
-        case bare(NSRegularExpression)
+        /// An attribute of this name, in lowercase, on the element's own tag, with or
+        /// without a value (`hidden`, `hidden=""`).
+        case named(String)
         /// `word\s*=\s*['"]`, then a value that holds `declaration` and no quote.
         case quoted(word: NSRegularExpression, declaration: NSRegularExpression)
     }
 
-    let elementStart: NSRegularExpression
+    /// Where an element whose quoted value may hide it starts; a named attribute's tags are
+    /// walked instead.
+    let elementStart: NSRegularExpression?
     let attribute: Attribute
 
     /// `MessageProcessor.prepareHTMLForSnippet`'s rule:
@@ -76,10 +79,17 @@ struct HiddenElementRule {
     /// `HTMLMeaningfulContentChecker`'s three rules, in its order: an explicit
     /// `hidden` attribute; a style that does not render (not `font-size:0` or
     /// `line-height:0` alone, which table templates put on visible wrappers);
-    /// the hidden-class conventions of email templates. Each is
+    /// the hidden-class conventions of email templates. The last two are
     /// `<([a-zA-Z][a-zA-Z0-9]*)\b[^>]*ATTRIBUTE[^>]*>[\s\S]*?</\1>`.
+    ///
+    /// The first asks for an attribute named `hidden`. Until 2026-12-22 it was the word
+    /// anywhere in the tag (`\bhidden\b`), which `aria-hidden="true"` and
+    /// `style="overflow:hidden"` hold too, and neither hides anything from the eye. A shop's
+    /// shipping notice whose layout tables are all `aria-hidden="true"` lost everything
+    /// between them, read as an email with no content, and the reader showed its plain text
+    /// (debug package 2026-12-22).
     static let meaningfulContentRules: [HiddenElementRule] = ([
-        HiddenElementRule(elementStart: "<([a-zA-Z][a-zA-Z0-9]*)\\b", bareWord: "\\bhidden\\b"),
+        HiddenElementRule(attributeNamed: "hidden"),
         HiddenElementRule(
             elementStart: "<([a-zA-Z][a-zA-Z0-9]*)\\b",
             quotedWord: "style",
@@ -92,13 +102,9 @@ struct HiddenElementRule {
         ),
     ] as [HiddenElementRule?]).compactMap { $0 }
 
-    init?(elementStart: String, bareWord: String) {
-        guard let start = try? NSRegularExpression(pattern: elementStart, options: [.caseInsensitive]),
-              let word = try? NSRegularExpression(pattern: bareWord, options: [.caseInsensitive]) else {
-            return nil
-        }
-        self.elementStart = start
-        self.attribute = .bare(word)
+    init(attributeNamed name: String) {
+        self.elementStart = nil
+        self.attribute = .named(name.lowercased())
     }
 
     init?(elementStart: String, quotedWord: String, declaration: String) {
@@ -116,9 +122,133 @@ struct HiddenElementRule {
 
     /// Every element this rule hides removed, with its close tag.
     func removing(from text: String) -> String {
+        switch attribute {
+        case .named(let name):
+            return Self.removingElements(withAttributeNamed: name, from: text)
+        case .quoted(let word, let declaration):
+            guard let elementStart else { return text }
+            return Self.removingElements(
+                startingAt: elementStart,
+                hiddenBy: QuotedValueIndex(text, word: word, declaration: declaration),
+                from: text
+            )
+        }
+    }
+
+    /// Each element whose own tag carries the attribute, through the first close tag of its
+    /// name after that tag. An element with no close tag after it (an `img`) is left in place.
+    private static func removingElements(withAttributeNamed name: String, from text: String) -> String {
+        let tags = startTags(in: text, carrying: name)
+        guard !tags.isEmpty else { return text }
+
+        let nsText = text as NSString
+        let closeTags = CloseTagPositions(text)
+        var result = ""
+        var copiedThrough = 0
+        for tag in tags where tag.location >= copiedThrough {
+            guard let close = closeTags.closes(forName: tag.name)?.first(where: { $0.location > tag.end }) else {
+                continue
+            }
+            result += nsText.substring(with: NSRange(location: copiedThrough, length: tag.location - copiedThrough))
+            copiedThrough = NSMaxRange(close)
+        }
+        guard copiedThrough > 0 else { return text }
+        return result + nsText.substring(from: copiedThrough)
+    }
+
+    private struct StartTag {
+        let name: String
+        let location: Int
+        /// Where the tag's `>` is.
+        let end: Int
+    }
+
+    /// The start tags that carry an attribute of this name, read in one pass as a browser
+    /// reads them: a value, quoted or not, is no attribute's name, a quoted `>` ends no tag,
+    /// and markup inside a value is no tag. A tag still open at the end of the text (an
+    /// unclosed quote) is none, and nothing after its `<` is one either, which is also what
+    /// keeps the pass linear.
+    private static func startTags(in text: String, carrying name: String) -> [StartTag] {
+        let units = Array(text.utf16)
+        let wanted = Array(name.utf16)
+        let count = units.count
+        let lessThan: UInt16 = 0x3C, greaterThan: UInt16 = 0x3E, slash: UInt16 = 0x2F
+        let equals: UInt16 = 0x3D, doubleQuote: UInt16 = 0x22, singleQuote: UInt16 = 0x27
+
+        func isSpace(_ unit: UInt16) -> Bool {
+            unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0C || unit == 0x0D
+        }
+        func lowercased(_ unit: UInt16) -> UInt16 {
+            (0x41...0x5A).contains(unit) ? unit + 0x20 : unit
+        }
+
+        var tags: [StartTag] = []
+        var index = 0
+        while index < count {
+            guard units[index] == lessThan,
+                  index + 1 < count,
+                  (0x61...0x7A).contains(lowercased(units[index + 1])) else {
+                index += 1
+                continue
+            }
+            let location = index
+            index += 1
+            while index < count, !isSpace(units[index]), units[index] != slash, units[index] != greaterThan {
+                index += 1
+            }
+            let nameEnd = index
+
+            var carriesAttribute = false
+            while true {
+                while index < count, isSpace(units[index]) || units[index] == slash { index += 1 }
+                guard index < count, units[index] != greaterThan else { break }
+
+                // An `=` where a name starts is part of the name, as a browser has it.
+                let attributeStart = index
+                index += 1
+                while index < count, !isSpace(units[index]), units[index] != slash,
+                      units[index] != greaterThan, units[index] != equals {
+                    index += 1
+                }
+                if units[attributeStart..<index].lazy.map(lowercased).elementsEqual(wanted) {
+                    carriesAttribute = true
+                }
+
+                while index < count, isSpace(units[index]) { index += 1 }
+                guard index < count, units[index] == equals else { continue }
+                index += 1
+                while index < count, isSpace(units[index]) { index += 1 }
+                guard index < count else { break }
+                let quote = units[index]
+                if quote == doubleQuote || quote == singleQuote {
+                    index += 1
+                    while index < count, units[index] != quote { index += 1 }
+                    // Past the closing quote, or past the end where nothing closes it.
+                    index += 1
+                } else {
+                    while index < count, !isSpace(units[index]), units[index] != greaterThan { index += 1 }
+                }
+            }
+            guard index < count else { break }
+            if carriesAttribute {
+                tags.append(StartTag(
+                    name: String(decoding: units[(location + 1)..<nameEnd], as: UTF16.self),
+                    location: location,
+                    end: index
+                ))
+            }
+            index += 1
+        }
+        return tags
+    }
+
+    private static func removingElements(
+        startingAt elementStart: NSRegularExpression,
+        hiddenBy attributes: QuotedValueIndex,
+        from text: String
+    ) -> String {
         let nsText = text as NSString
         let length = nsText.length
-        let attributes = AttributeIndex(text, attribute: attribute)
         let closeTags = CloseTagPositions(text)
 
         var result = ""
@@ -175,7 +305,7 @@ struct HiddenElementRule {
 
     /// Every place the attribute can be, in order, with the `>` an element's
     /// tag would end at if the regex took it there.
-    private struct AttributeIndex {
+    private struct QuotedValueIndex {
         struct Entry {
             let location: Int
             let elementEnd: Int
@@ -183,7 +313,7 @@ struct HiddenElementRule {
 
         private let entries: [Entry]
 
-        init(_ text: String, attribute: Attribute) {
+        init(_ text: String, word: NSRegularExpression, declaration: NSRegularExpression) {
             let nsText = text as NSString
             let length = nsText.length
             var entries: [Entry] = []
@@ -203,48 +333,41 @@ struct HiddenElementRule {
                 return at
             }
 
-            switch attribute {
-            case .bare(let word):
-                // A bare word holds no `>`: the tag ends at its first one.
-                for match in word.matches(in: text, range: NSRange(location: 0, length: length)) {
-                    if let elementEnd = firstTagEnd(from: match.range.location) {
-                        entries.append(Entry(location: match.range.location, elementEnd: elementEnd))
-                    }
-                }
-            case .quoted(let word, let declaration):
-                guard let assignmentRegex = HiddenElementRule.assignmentRegex else { break }
-                let quotes = CharacterSet(charactersIn: "'\"")
-                var searchFrom = 0
-                while searchFrom < length,
-                      let found = word.firstMatch(
+            guard let assignmentRegex = HiddenElementRule.assignmentRegex else {
+                self.entries = []
+                return
+            }
+            let quotes = CharacterSet(charactersIn: "'\"")
+            var searchFrom = 0
+            while searchFrom < length,
+                  let found = word.firstMatch(
+                    in: text,
+                    options: [],
+                    range: NSRange(location: searchFrom, length: length - searchFrom)
+                  ) {
+                searchFrom = found.range.location + 1
+                let afterWord = NSMaxRange(found.range)
+                guard let assignment = assignmentRegex.firstMatch(
+                    in: text,
+                    options: .anchored,
+                    range: NSRange(location: afterWord, length: length - afterWord)
+                ) else { continue }
+                let valueStart = NSMaxRange(assignment.range)
+                let closingQuote = nsText.rangeOfCharacter(
+                    from: quotes,
+                    options: .literal,
+                    range: NSRange(location: valueStart, length: length - valueStart)
+                )
+                // Transparent bounds: a `\b` at the value's edge reads the
+                // quote beside it, as the whole regex did.
+                guard closingQuote.location != NSNotFound,
+                      declaration.firstMatch(
                         in: text,
-                        options: [],
-                        range: NSRange(location: searchFrom, length: length - searchFrom)
-                      ) {
-                    searchFrom = found.range.location + 1
-                    let afterWord = NSMaxRange(found.range)
-                    guard let assignment = assignmentRegex.firstMatch(
-                        in: text,
-                        options: .anchored,
-                        range: NSRange(location: afterWord, length: length - afterWord)
-                    ) else { continue }
-                    let valueStart = NSMaxRange(assignment.range)
-                    let closingQuote = nsText.rangeOfCharacter(
-                        from: quotes,
-                        options: .literal,
-                        range: NSRange(location: valueStart, length: length - valueStart)
-                    )
-                    // Transparent bounds: a `\b` at the value's edge reads the
-                    // quote beside it, as the whole regex did.
-                    guard closingQuote.location != NSNotFound,
-                          declaration.firstMatch(
-                            in: text,
-                            options: .withTransparentBounds,
-                            range: NSRange(location: valueStart, length: closingQuote.location - valueStart)
-                          ) != nil,
-                          let elementEnd = firstTagEnd(from: closingQuote.location + 1) else { continue }
-                    entries.append(Entry(location: found.range.location, elementEnd: elementEnd))
-                }
+                        options: .withTransparentBounds,
+                        range: NSRange(location: valueStart, length: closingQuote.location - valueStart)
+                      ) != nil,
+                      let elementEnd = firstTagEnd(from: closingQuote.location + 1) else { continue }
+                entries.append(Entry(location: found.range.location, elementEnd: elementEnd))
             }
             self.entries = entries
         }

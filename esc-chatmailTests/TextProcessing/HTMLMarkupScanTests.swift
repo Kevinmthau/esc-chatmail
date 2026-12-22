@@ -177,10 +177,10 @@ final class HTMLMarkupScanTests: XCTestCase {
         )
     }
 
-    /// `HTMLMeaningfulContentChecker`'s three hidden-element regexes, which
-    /// `HiddenElementRule.meaningfulContentRules` replaced, in order.
+    /// The regexes `HiddenElementRule.meaningfulContentRules`' style and class rules
+    /// replaced, in order, after the named attribute's rule
+    /// (`testMeaningfulContentHiddenAttribute_matchesATagRegex`).
     private static let meaningfulContentHiddenRegexes: [NSRegularExpression] = [
-        "<([a-zA-Z][a-zA-Z0-9]*)\\b[^>]*\\bhidden\\b[^>]*>[\\s\\S]*?</\\1>",
         "<([a-zA-Z][a-zA-Z0-9]*)\\b[^>]*style\\s*=\\s*['\"][^'\"]*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|opacity\\s*:\\s*0(?:\\.0+)?)[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
         "<([a-zA-Z][a-zA-Z0-9]*)\\b[^>]*class\\s*=\\s*['\"][^'\"]*(?:\\bm-hide\\b|\\bpreheader\\b|\\bpreview-text\\b)[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
@@ -188,8 +188,8 @@ final class HTMLMarkupScanTests: XCTestCase {
     func testMeaningfulContentHiddenRules_matchTheirRegexes() throws {
         let rules = HiddenElementRule.meaningfulContentRules
         XCTAssertEqual(rules.count, 3)
-        XCTAssertEqual(Self.meaningfulContentHiddenRegexes.count, 3)
-        for (rule, regex) in zip(rules, Self.meaningfulContentHiddenRegexes) {
+        XCTAssertEqual(Self.meaningfulContentHiddenRegexes.count, 2)
+        for (rule, regex) in zip(rules.dropFirst(), Self.meaningfulContentHiddenRegexes) {
             var generator = MarkupGenerator(seed: 0xC4EC)
             for _ in 0..<25_000 {
                 let html = generator.next()
@@ -197,6 +197,59 @@ final class HTMLMarkupScanTests: XCTestCase {
                 XCTAssertEqual(rule.removing(from: html), Self.replacing(regex, in: html, with: ""), "\(regex.pattern) \(html.debugDescription)")
             }
         }
+    }
+
+    /// The `hidden` rule against a regex of a whole tag, its attributes read one by one. The
+    /// second alternative is a tag the text ends inside: nothing after its `<` is a tag.
+    /// Revert-check: `HiddenElementRule.startTags(in:carrying:)` (the word anywhere in the
+    /// tag, `\bhidden\b`, removes an `aria-hidden` or `overflow:hidden` element).
+    func testMeaningfulContentHiddenAttribute_matchesATagRegex() throws {
+        let space = "[ \\t\\n\\f\\r]"
+        let attribute = "([^ \\t\\n\\f\\r/>][^ \\t\\n\\f\\r/>=]*+)" +
+            "(?:\(space)*+=\(space)*+(?:\"[^\"]*+\"|'[^']*+'|[\"'][\\s\\S]*+|(?![\"'])[^ \\t\\n\\f\\r>]*+))?+"
+        let tag = try NSRegularExpression(
+            pattern: "<([a-zA-Z][^ \\t\\n\\f\\r/>]*+)((?:[ \\t\\n\\f\\r/]++|\(attribute))*+)>|<[a-zA-Z][\\s\\S]*+"
+        )
+        let attributes = try NSRegularExpression(pattern: attribute)
+
+        func removingHidden(from html: String) -> String {
+            let nsHTML = html as NSString
+            var result = ""
+            var copiedThrough = 0
+            for match in tag.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+            where match.range.location >= copiedThrough && match.range(at: 1).location != NSNotFound {
+                let isHidden = attributes.matches(in: html, range: match.range(at: 2)).contains {
+                    nsHTML.substring(with: $0.range(at: 1)).lowercased() == "hidden"
+                }
+                let tagEnd = NSMaxRange(match.range)
+                let close = nsHTML.range(
+                    of: "</" + nsHTML.substring(with: match.range(at: 1)) + ">",
+                    options: [.caseInsensitive, .literal],
+                    range: NSRange(location: tagEnd, length: nsHTML.length - tagEnd)
+                )
+                guard isHidden, close.location != NSNotFound else { continue }
+                result += nsHTML.substring(with: NSRange(location: copiedThrough, length: match.range.location - copiedThrough))
+                copiedThrough = NSMaxRange(close)
+            }
+            return result + nsHTML.substring(from: copiedThrough)
+        }
+
+        let rule = try XCTUnwrap(HiddenElementRule.meaningfulContentRules.first)
+        // Mostly tags and attributes: the general pieces hid an element once in 700 texts.
+        var generator = MarkupGenerator(seed: 0x41D, pieces: [
+            "<div", "<div", "<x", "<DIV ", "<div>", "</div>", "</div>", "</DIV>", "</x>", "</x>", "</div >", "<", ">", ">", ">", "/",
+            " hidden", " hidden", " HIDDEN ", "hidden", " hidden=\"\"", " hidden = 'x'", " aria-hidden=\"true\"", " data-hidden",
+            " style=\"overflow: hidden !important\"", " title=\"", " title='", "\"", "'", "=", " ", "\n", "\u{A0}", "a", "é", "\u{1F600}",
+        ])
+        var removals = 0
+        for _ in 0..<40_000 {
+            let html = generator.next()
+            if html.unicodeScalars.contains(where: Self.fullyFoldedScalars.contains) { continue }
+            let expected = removingHidden(from: html)
+            if expected != html { removals += 1 }
+            XCTAssertEqual(rule.removing(from: html), expected, html.debugDescription)
+        }
+        XCTAssertGreaterThan(removals, 3_000, "The generated markup must hide elements for the comparison to say anything")
     }
 
     /// SwiftSoup writes `<` and `>` in attribute values back out as they came,
@@ -213,6 +266,9 @@ final class HTMLMarkupScanTests: XCTestCase {
             "<p title=\"" + String(repeating: "<head>", count: 20_000) + "\">Hello there</p>",
             "<img title=\"" + String(repeating: "<a style='display:none'>", count: 10_000) + "\">Hello",
             "<img title=\"" + String(repeating: "<a hidden>", count: 20_000) + "\">Hello",
+            String(repeating: "<a hidden>", count: 20_000) + "Hello",
+            String(repeating: "<a hidden ", count: 20_000) + "Hello",
+            String(repeating: "<a hidden=\"", count: 20_000) + "Hello",
             "<img title=\"" + String(repeating: "<a class='preheader'>", count: 10_000) + "\">Hello",
             "<div class=\"apple-rich-link\" title=\"" + String(repeating: "<div", count: 20_000) + "\">Hello there.</div>",
         ]
@@ -444,9 +500,11 @@ final class HTMLMarkupScanTests: XCTestCase {
 /// Markup soup from the pieces the replaced steps look at.
 private struct MarkupGenerator {
     private var state: UInt64
+    private let pieces: [String]
 
-    init(seed: UInt64) {
+    init(seed: UInt64, pieces: [String] = Self.pieces) {
         state = seed
+        self.pieces = pieces
     }
 
     private static let pieces: [String] = [
@@ -460,7 +518,7 @@ private struct MarkupGenerator {
         "<x", "<x>", "</x>", "<a1>", "</a1>", "<p>", "</p>", "<kbd>", "</\u{212A}bd>",
         "style", "style=", "style=\"", "style='", " style=\"display:none\"", " style='opacity:0'",
         "display:none", "display : none", "font-size:0", "mso-hide:all", "visibility:hidden", "max-height:0",
-        "opacity:0.00", "opacity:0", "opacity:0.8", "max-height:0.5em", "px", "%", ";", " !important", "! important", " hidden", "hidden>", "Hidden", "class=", " class=\"preheader\"", " class='m-hide x'", "preview-text", "<a1 ",
+        "opacity:0.00", "opacity:0", "opacity:0.8", "max-height:0.5em", "px", "%", ";", " !important", "! important", " hidden", "hidden>", "Hidden", " hidden=\"\"", " aria-hidden=\"true\"", " style=\"overflow: hidden !important\"", "class=", " class=\"preheader\"", " class='m-hide x'", "preview-text", "<a1 ",
         "On ", "on ", " wrote:", "On Jan 30, 2026 at 7:32 PM,", "Le ", " a écrit:", "Am ", " schrieb:",
         "-----Original Message-----", "-- Original Message --",
     ]
@@ -469,7 +527,7 @@ private struct MarkupGenerator {
         let length = Int(random() % 40)
         var text = ""
         for _ in 0..<length {
-            text += Self.pieces[Int(random() % UInt64(Self.pieces.count))]
+            text += pieces[Int(random() % UInt64(pieces.count))]
         }
         return text
     }

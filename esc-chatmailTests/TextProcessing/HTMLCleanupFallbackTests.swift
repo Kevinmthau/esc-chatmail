@@ -26,6 +26,24 @@ final class HTMLCleanupFallbackTests: XCTestCase {
     <div class="gmail_quote"><p>Original quoted content</p></div>
     """
 
+    /// A reply laid out in an `aria-hidden` table keeps its cleanup: read as empty, the output
+    /// of every mode was dropped and the quote came back, which is why this rule's change moved
+    /// `CacheVersioning.chatPreviewDerivationVersion` and `richContentVerdictEpoch`.
+    /// Revert-check: `HiddenElementRule.startTags(in:carrying:)`.
+    func testCleanedHTML_ariaHiddenLayoutTable_keepsTheCleanedBody() {
+        let html = """
+        <table role="presentation" aria-hidden="true"><tbody><tr><td>
+        <p>Fresh body content for today.</p>
+        <div class="gmail_quote"><p>Original quoted content</p></div>
+        </td></tr></tbody></table>
+        """
+        let result = HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedAndSignatures, .quotedOnly])
+
+        XCTAssertEqual(result.appliedMode, .quotedAndSignatures)
+        XCTAssertTrue(result.html.contains("Fresh body content for today."))
+        XCTAssertFalse(result.html.contains("Original quoted content"))
+    }
+
     // MARK: - Canonical helper
 
     func testChain_contentSurvivingFullCleanup_appliesFirstMode() {
