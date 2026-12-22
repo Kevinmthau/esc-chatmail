@@ -368,6 +368,31 @@ final class NewsletterPreviewBuilderTests: XCTestCase {
         XCTAssertFalse(result?.snippet.contains("96") == true)
     }
 
+    /// A shipping notice whose subject and title end in "…" and whose first line is the same
+    /// words without it: the card printed the title twice (debug package 2026-12-22, words
+    /// changed).
+    /// Revert-check: `NewsletterPreviewBuilder.lineRepeatsExcludedText`.
+    func testBuildPreview_lineThatIsTheTitleWithoutItsEllipsis_isNotTheSubtitle() throws {
+        let html = """
+        <html><head><title>Your parcel is on its way…</title></head><body>
+        <p>Your parcel is on its way</p>
+        <p>Everything was picked and packed this morning.</p>
+        <p>The courier has it now, and will bring it to your door before the end of the week.</p>
+        </body></html>
+        """
+        let model = try XCTUnwrap(NewsletterPreviewBuilder().buildPreview(
+            canonicalHTML: html,
+            bodyText: nil,
+            senderName: "Orchard Shop",
+            senderEmail: "orders@shop.example",
+            subject: "Your parcel is on its way…"
+        ))
+
+        XCTAssertEqual(model.title, "Your parcel is on its way…")
+        XCTAssertEqual(model.subtitle, "Everything was picked and packed this morning.")
+        XCTAssertFalse(model.snippet.contains("Your parcel is on its way"), model.snippet)
+    }
+
     func testBuildPreview_skipsTrackingURLSnippetAndListItemSubtitle() {
         let html = """
         <!DOCTYPE html>

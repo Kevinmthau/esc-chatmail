@@ -171,12 +171,21 @@ struct NewsletterPreviewBuilder {
         return text
     }
 
+    /// Whether a line says only what the card already shows, whatever punctuation closes
+    /// either: under the title "Your parcel is on its way…" the same line without its "…" was
+    /// the subtitle (debug package 2026-12-22, words changed).
+    private func lineRepeatsExcludedText(excluded: [String?]) -> (String) -> Bool {
+        let excludedValues = Set(
+            excluded.map(PreviewTextUtilities.comparableTextIgnoringClosingPunctuation).filter { !$0.isEmpty }
+        )
+        return { excludedValues.contains(PreviewTextUtilities.comparableTextIgnoringClosingPunctuation($0)) }
+    }
+
     private func resolvedSubtitle(from lines: [String], excluding excluded: [String?]) -> String? {
-        let excludedValues = PreviewTextUtilities.normalizedSet(from: excluded)
+        let repeatsExcludedText = lineRepeatsExcludedText(excluded: excluded)
 
         for line in lines {
-            let comparable = PreviewTextUtilities.normalizedComparableText(line)
-            guard !excludedValues.contains(comparable),
+            guard !repeatsExcludedText(line),
                   !TextProcessing.isListItem(line),
                   line.count >= 18,
                   line.count <= 55 else {
@@ -204,11 +213,11 @@ struct NewsletterPreviewBuilder {
             return lineProcessor.truncate(preferredSnippet, limit: 190)
         }
 
+        let repeatsExcludedText = lineRepeatsExcludedText(excluded: excluded)
         var collected: [String] = []
 
         for line in lines {
-            let comparable = PreviewTextUtilities.normalizedComparableText(line)
-            guard !excludedValues.contains(comparable) else {
+            guard !repeatsExcludedText(line) else {
                 continue
             }
 
