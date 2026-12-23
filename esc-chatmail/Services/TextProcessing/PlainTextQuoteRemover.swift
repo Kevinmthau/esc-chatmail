@@ -143,7 +143,8 @@ enum PlainTextQuoteRemover {
     /// `quoteIndicatorPatternStrings`), so each is tried at every occurrence of
     /// its start literal at the cost of its bounds: about 36 µs each, 4 to 5 s
     /// a megabyte of crafted text for each pattern on a path that is not capped
-    /// (the ingest snippet, `TextSnippetCreator`, reads the whole body). Past
+    /// (the optimistic row's line and a reply's quote, `TextSnippetCreator` and
+    /// `MimeBuilder`, read the whole body). Past
     /// this many occurrences the search stops a little after the last one it
     /// tries (`quotedAttributionSearchTail`), which bounds each pattern at
     /// about 40 ms. The text itself is never cut: the other patterns and

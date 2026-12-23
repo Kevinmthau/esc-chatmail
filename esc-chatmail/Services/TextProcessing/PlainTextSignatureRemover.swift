@@ -472,6 +472,30 @@ enum PlainTextSignatureRemover {
         return result.isEmpty ? trimmed : result
     }
 
+    /// `text` without a signature the bubble keeps, for the conversation list's line, or nil where
+    /// there is none to leave out.
+    ///
+    /// The bubble keeps rows it is not sure of: one phone under "Best," and a name, or a title and
+    /// an address in plain text. That is the side to err on where the rows are the message. In the
+    /// list they are the last words of a line that sums it up, and the scorer took them out until
+    /// 2026-12-23. It also took people the author was recommending. So it is asked only where
+    /// something says whose rows they are: what it takes starts under a sign-off, which it leaves
+    /// with the name, or at the sender's own name row.
+    ///
+    /// - Parameter text: the message's lines as they came, not joined into paragraphs
+    ///   (`TextProcessing.unwrapEmailLineBreaks`), which puts a phone and an address in one row.
+    static func removeSignatureForListLine(from text: String, sender: SignatureSender) -> String? {
+        let normalized = TextProcessing.normalizeLineEndings(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let kept = removeSignature(from: normalized, sender: sender)
+        guard !kept.isEmpty, kept.utf16.count < normalized.utf16.count, normalized.hasPrefix(kept) else { return nil }
+        func rows(_ text: Substring) -> [String] {
+            text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        let opensUnderASignOff = rows(kept[...]).suffix(2).contains(where: isSignOffLineForSignatureContext)
+        let opensAtTheSender = rows(normalized.dropFirst(kept.count)).first.map(sender.isOwnNameRow) ?? false
+        return opensUnderASignOff || opensAtTheSender ? kept : nil
+    }
+
     /// A marker inside a reply is not a footer when ordinary body text follows it.
     /// Soft-wrapped legal paragraphs may continue onto a lowercase line without a
     /// paragraph break; a later body paragraph must still stop the truncation.

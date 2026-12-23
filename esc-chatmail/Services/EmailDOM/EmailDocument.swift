@@ -116,23 +116,17 @@ final class EmailDocument {
     }
 
     /// Whether an element's own tag hides it from someone reading the email: the `hidden`
-    /// attribute, a style that keeps it from being drawn, or one of the three class names
-    /// templates give a preheader. The meaningful-content check's three tests
-    /// (`HiddenElementRule.meaningfulContentRules`) but for `mso-hide:all`, which hides an
-    /// element from Outlook for Windows alone. What is doubtful is visible: a wrong answer here
-    /// takes the author's words out of the bubble.
+    /// attribute, or a style that keeps it from being drawn. Not `mso-hide:all`, which hides an
+    /// element from Outlook for Windows alone, and not the class names templates give a preheader,
+    /// which the meaningful-content check counts (`HiddenElementRule.meaningfulContentRules`): a
+    /// class hides nothing by itself, and some senders draw the text it is on. What is doubtful is
+    /// visible: a wrong answer here takes the author's words out of the bubble.
+    ///
+    /// HONEST SCOPE: a preheader that only the email's own style sheet hides stays in the bubble.
     private static func isKeptFromTheEye(_ element: Element) -> Bool {
         if element.hasAttr("hidden") { return true }
-        if let style = try? element.attr("style"), !style.isEmpty,
-           HiddenElementStyle.hides(element: element.tagNameNormal(), style: style, counting: .drawnByWebKit) {
-            return true
-        }
-        guard let className = try? element.attr("class"), !className.isEmpty else { return false }
-        return namesHiddenClass(className)
-    }
-
-    private static func namesHiddenClass(_ className: String) -> Bool {
-        className.lowercased().range(of: #"\bm-hide\b|\bpreheader\b|\bpreview-text\b"#, options: .regularExpression) != nil
+        guard let style = try? element.attr("style"), !style.isEmpty else { return false }
+        return HiddenElementStyle.hides(element: element.tagNameNormal(), style: style, counting: .drawnByWebKit)
     }
 
     // MARK: - Inline content IDs
@@ -558,7 +552,8 @@ final class EmailDocument {
             return true
         }
 
-        return Self.namesHiddenClass((try? element.attr("class")) ?? "")
+        let className = ((try? element.attr("class")) ?? "").lowercased()
+        return className.range(of: #"\bm-hide\b|\bpreheader\b|\bpreview-text\b"#, options: .regularExpression) != nil
     }
 
     private static func styleDeclarationRemovesRenderableContent(_ style: String) -> Bool {

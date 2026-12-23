@@ -58,7 +58,7 @@ final class SignatureVocabularyTests: XCTestCase {
 
     /// As long as the sections above, but it opens with a name.
     ///
-    /// Revert-check: `cuts` asking `firstWithinTypedBound` alone fails both.
+    /// Revert-check: `cuts` asking the size alone fails both.
     func testDelimiter_overASignatureWithALongDisclaimer_cutsIt() {
         XCTAssertGreaterThan(Self.longSignature.joined().count, 2_000, "Fixture: longer than a typed passage may be")
         for delimiter in ["-- ", "--", "---", "___"] {
@@ -67,6 +67,23 @@ final class SignatureVocabularyTests: XCTestCase {
         }
         let html = "<p>Viele Grüße</p><p>-- </p>" + Self.longSignature.map { "<p>\($0)</p>" }.joined()
         XCTAssertEqual(MessageProcessor.deriveHTMLChatPreview(from: html, sender: .unknown), "Viele Grüße")
+    }
+
+    /// Below the signature lies the thread, under a header in a language the quote rules do not
+    /// read. The delimiter is all that hides it, whatever its length.
+    ///
+    /// Revert-check: a bound on what a delimiter cuts over a field row fails both.
+    func testDelimiter_overASignatureAndAThreadNoQuoteRuleReads_cutsBoth() {
+        let thread = ["Anna Kowalska", "Kierownik", "+48 22 555 01 00", "", "Od: Jan Nowak", "Wysłano: 5 stycznia 2026", "Do: Anna Kowalska",
+                      "Temat: Umowa"] + (0..<40).map {
+                "Akapit \($0) wcześniejszej wiadomości, którą odbiorca już zna i której nie trzeba powtarzać, bo nic się w niej od tamtej pory nie zmieniło."
+            }
+        XCTAssertGreaterThan(thread.joined().count, 5_000, "Fixture: longer than any signature")
+
+        let text = "Zgoda, dziękuję!\n\n-- \n" + thread.joined(separator: "\n")
+        XCTAssertEqual(PlainTextSignatureRemover.removeSignature(from: text, sender: .unknown), "Zgoda, dziękuję!")
+        let html = "<p>Zgoda, dziękuję!</p><p>-- </p>" + thread.map { "<p>\($0)</p>" }.joined()
+        XCTAssertEqual(MessageProcessor.deriveHTMLChatPreview(from: html, sender: .unknown), "Zgoda, dziękuję!")
     }
 
     /// Revert-check: `maximumTypedCharacters` at zero fails this.
@@ -80,14 +97,13 @@ final class SignatureVocabularyTests: XCTestCase {
         }
     }
 
-    /// Revert-check: `maximumSignatureCharacters` at a million fails this.
-    func testDelimiter_policy_bounds() {
+    func testDelimiter_policy_boundsATypedTailAlone() {
         let row = String(repeating: "x", count: 500)
         func cuts(_ first: String, rows: Int) -> Bool {
             SignatureDelimiterPolicy(rows: ["Body", "--", "", first] + Array(repeating: row, count: rows)).cuts(at: 1)
         }
-        XCTAssertTrue(cuts("Jane Doe", rows: 7))
-        XCTAssertFalse(cuts("Jane Doe", rows: 8))
+        XCTAssertTrue(cuts("Jane Doe", rows: 1))
+        XCTAssertTrue(cuts("Jane Doe", rows: 60))
         XCTAssertTrue(cuts("please see below", rows: 1))
         XCTAssertFalse(cuts("please see below", rows: 2))
         XCTAssertTrue(SignatureDelimiterPolicy(rows: ["Body", "--"]).cuts(at: 1))

@@ -29,14 +29,20 @@ enum HTMLCleanupFallback {
         // was found) cannot come out differently; skip the repeat check.
         var rejectedOutputs: [String] = []
         for mode in modes {
-            let cleaned = HTMLQuoteRemover.removeQuotes(from: html, mode: mode, sender: sender) ?? html
-            if rejectedOutputs.contains(where: { $0.utf8.elementsEqual(cleaned.utf8) }) {
-                continue
+            // A message that is only a signature loses all of it to the sender's evidence, and the
+            // next mode then kept the whole of it, where the line shapes alone had left the name.
+            // So a mode the sender emptied is asked again without one before it is given up.
+            let senders = sender.isUnknown || mode != .quotedAndSignatures ? [sender] : [sender, SignatureSender.unknown]
+            for sender in senders {
+                let cleaned = HTMLQuoteRemover.removeQuotes(from: html, mode: mode, sender: sender) ?? html
+                if rejectedOutputs.contains(where: { $0.utf8.elementsEqual(cleaned.utf8) }) {
+                    continue
+                }
+                if HTMLMeaningfulContentChecker.hasMeaningfulContent(cleaned) {
+                    return Result(html: cleaned, appliedMode: mode)
+                }
+                rejectedOutputs.append(cleaned)
             }
-            if HTMLMeaningfulContentChecker.hasMeaningfulContent(cleaned) {
-                return Result(html: cleaned, appliedMode: mode)
-            }
-            rejectedOutputs.append(cleaned)
         }
 
         return Result(html: html, appliedMode: nil)

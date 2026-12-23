@@ -38,11 +38,12 @@ struct ChatBubbleTextProcessorOptions: Sendable {
 struct ChatBubbleTextProcessingResult: Sendable {
     let mainText: String?
     /// The same derivation as one line, for the conversation list and its search
-    /// (`Message.cleanedSnippet`): the list shows what the bubble shows. Read before sign-off
-    /// formatting, which writes a comma of its own after a closing and is off for own mail, and
-    /// never capped: a long body's text past `ChatBubbleTextProcessor.extractedTextUTF16Limit`
-    /// follows, unless a quote or a signature was cut from the text before it, when everything
-    /// below that cut is quote or signature too.
+    /// (`Message.cleanedSnippet`): what the bubble shows, less a signature the bubble was not sure
+    /// of (`PlainTextSignatureRemover.removeSignatureForListLine`), so never a word the bubble
+    /// does not show. Read before sign-off formatting, which writes a comma of its own after a
+    /// closing and is off for own mail, and never capped: a long body's text past
+    /// `ChatBubbleTextProcessor.extractedTextUTF16Limit` follows, unless a quote or a signature
+    /// was cut from the text before it, when everything below that cut is quote or signature too.
     let listLine: String?
     let quotedParts: [QuotedPart]
     let hasRichContent: Bool
@@ -122,11 +123,18 @@ enum ChatBubbleTextProcessor {
     /// HONEST SCOPE: an appended remainder has had the HTML cleanup and no pass over its text.
     /// `droppedLinesInside` is for the one cleanup mode that takes attribution lines out of the
     /// middle, where the text's own end is compared instead of its length.
+    ///
+    /// `asReceived` is the same text with its lines as they came, for the signature the bubble
+    /// keeps and the list does not. It is used only where what it leaves is how the line begins.
     static func listLine(
-        of text: String, capped: String, remainder: String, droppedLinesInside: Bool = false
+        of text: String, capped: String, remainder: String, droppedLinesInside: Bool = false,
+        asReceived: String, sender: SignatureSender
     ) -> String? {
         var line = condensed(text)
-        if !remainder.isEmpty {
+        if let unsigned = PlainTextSignatureRemover.removeSignatureForListLine(from: asReceived, sender: sender).map(condensed),
+           !unsigned.isEmpty, line.hasPrefix(unsigned) {
+            line = unsigned
+        } else if !remainder.isEmpty {
             func visible(_ text: String) -> String { text.filter { !$0.isWhitespace } }
             let kept = visible(text), whole = visible(capped)
             let isWhole = droppedLinesInside ? whole.hasSuffix(kept.suffix(64)) : kept == whole
@@ -301,9 +309,8 @@ enum ChatBubbleTextProcessor {
                 // The rule found the signature in the formatted text, which may be what put its
                 // closing on a line of its own; then the list takes that text.
                 let unformatted = RepeatedSignatureRemover.removeSignature(from: extracted.unformatted, quotedText: quotedHistory)
-                listLine = Self.listLine(
-                    of: unformatted == extracted.unformatted ? withoutRepeat : unformatted, capped: "", remainder: ""
-                )
+                let text = unformatted == extracted.unformatted ? withoutRepeat : unformatted
+                listLine = Self.listLine(of: text, capped: "", remainder: "", asReceived: text, sender: sender)
             }
         }
 
@@ -344,7 +351,11 @@ enum ChatBubbleTextProcessor {
 
         return ChatBubbleTextProcessingResult(
             mainText: trimmed.isEmpty ? nil : trimmed,
-            listLine: listLine(of: extractionResult.mainContent, capped: capped, remainder: remainder),
+            listLine: listLine(
+                of: extractionResult.mainContent, capped: capped, remainder: remainder,
+                asReceived: PlainTextQuoteRemover.extractQuotes(from: capped, removingSignature: false, sender: .unknown).mainContent,
+                sender: sender
+            ),
             quotedParts: extractionResult.quotedParts,
             hasRichContent: false
         )

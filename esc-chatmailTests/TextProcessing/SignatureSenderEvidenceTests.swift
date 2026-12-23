@@ -231,16 +231,53 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         try assertKept(ordinary, sender: Self.jane, ordinary)
     }
 
-    /// The wider range takes in a colleague's card and is refused whole. Without the second scan
-    /// the author's own rows stayed, which shape alone removes.
+    /// What stands above the sender's own name is not the signature's: an answer of a word or two,
+    /// which is shaped like a name, or a colleague's card.
     ///
-    /// Revert-check: `truncateTrailingContactSignature` without its second scan fails both.
-    func testDOMScan_widerRangeRefused_removesWhatShapeAloneRemoves() throws {
+    /// Revert-check: the rewind to `atOwnName` fails each.
+    func testDOMScan_rowsAboveTheOwnName_stay() throws {
+        for answer in ["Approved", "Monday Works", "Grilled Salmon", "Congratulations"] {
+            let lines = ["Hi Bob,", answer, "Jane Smith", "Research Fellow", "555-123-4567", "jane@acme.example.com"]
+            try assertKept(lines, sender: Self.jane, ["Hi Bob,", answer])
+        }
         let colleague = ["Bob can help.", "Bob Jones", "bob@acme.example.com", "555-987-6543",
                          "Jane Smith, CPA", "Acme Corp", "jane@acme.example.com", "555-123-4567"]
-        try assertKept(colleague, sender: Self.jane, Array(colleague.prefix(5)))
+        try assertKept(colleague, sender: Self.jane, Array(colleague.prefix(4)))
         try assertKept(colleague, sender: .unknown, Array(colleague.prefix(5)))
+    }
 
+    /// Where shape alone starts the signature above the sender's name, it still starts there: a
+    /// firm's name over the person's.
+    ///
+    /// Revert-check: the rewind to `atOwnName` without its `topOfShape` term fails this.
+    func testDOMScan_firmOverTheOwnName_goesAsItDidWithNoSender() throws {
+        let lines = ["See you then.", "Acme Corp", "Jane Smith", "Director of Sales", "jane@acme.example.com", "555-123-4567"]
+
+        try assertKept(lines, sender: Self.jane, ["See you then."])
+        try assertKept(lines, sender: .unknown, ["See you then."])
+    }
+
+    /// A business's From name heads the details it writes for.
+    ///
+    /// Revert-check: `isSenderBracketField` without its test for a figure fails each.
+    func testDOMScan_detailsUnderABusinesssOwnName_stay() throws {
+        let sender = SignatureSender(displayName: "Harbor Dental", address: "office@harbordental.example.com")
+        for details in [
+            ["Friday, January 5", "10:30 AM"], ["Invoice 1042", "Amount Due $450.00"], ["Order #4821", "Total: $38.50"],
+            ["Check-in: Jan 5", "Confirmation 88213"], ["Ankunft Freitag, 18 Uhr"], ["IBAN: GB33 BUKB 2020 1555 5555 55"]
+        ] {
+            let lines = ["Hi Kevin,", "Thank you for booking.", "Harbor Dental"] + details
+                + ["123 Main Street", "(555) 123-4567", "office@harbordental.example.com"]
+            let kept = try kept(lines, sender: sender)
+            for detail in details { XCTAssertTrue(kept.contains(detail), "\(detail): \(kept)") }
+        }
+    }
+
+    /// The range from the sender's name is refused under a lead-in, and then shape alone decides:
+    /// without that scan the rows it removes stayed.
+    ///
+    /// Revert-check: `truncateTrailingContactSignature` without its last scan fails this.
+    func testDOMScan_rangeFromTheNameRefused_removesWhatShapeAloneRemoves() throws {
         let underALeadIn = ["New contact details:", "Jane Smith", "Research Fellow, Dept. of Physics", "Northwind Corp",
                             "jane@acme.example.com", "555-123-4567"]
         try assertKept(underALeadIn, sender: Self.jane, Array(underALeadIn.prefix(3)))

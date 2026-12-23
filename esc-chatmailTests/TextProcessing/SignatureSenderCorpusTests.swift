@@ -24,6 +24,8 @@ final class SignatureSenderCorpusTests: XCTestCase {
         let corpus = try corpus()
         return (corpus.htmlToBubbleTextCases + corpus.richHTMLDetectionCases).map { ($0.id, $0.inputHTML) }
             + [("fixture_exclaimer", ExclaimerSignatureFixture.html), ("fixture_front", FrontSignatureFixture.html)]
+            // Mail that is only a signature, as one sent with an attachment is.
+            + [("only_a_signature", "<div>Jane Smith, CPA</div><div>Partner</div><div>555-123-4567</div><div>jane@example.com</div>")]
     }
 
     /// Revert-check: any branch of the DOM scan or the plain contact pass that acts on a sender
@@ -56,9 +58,12 @@ final class SignatureSenderCorpusTests: XCTestCase {
     /// the evidence adds removals and keeps nothing. Tried with every name and address the body
     /// holds, which is where a scan goes further and can be refused.
     ///
-    /// Revert-check: `truncateTrailingContactSignature` without its second scan. HONEST SCOPE:
-    /// no corpus body is refused that way today, so that revert is caught by
-    /// `SignatureSenderEvidenceTests` alone; this one is for the shapes nobody thought of.
+    /// The bubble's text is held to it too, by its length: a cleanup the sender emptied was given
+    /// up for one that keeps the whole signature.
+    ///
+    /// Revert-check: `HTMLCleanupFallback` asking a mode only with the sender fails this. HONEST
+    /// SCOPE: no corpus body needs `truncateTrailingContactSignature`'s last scan, so
+    /// `SignatureSenderEvidenceTests` alone catches its revert.
     func testAnySenderABodyNames_removesAtLeastWhatNoSenderDoes() throws {
         var sendersTried = 0
         var bodiesChanged = Set<String>()
@@ -66,12 +71,17 @@ final class SignatureSenderCorpusTests: XCTestCase {
             let without = lines(TextProcessing.extractPlainText(from: try XCTUnwrap(
                 EmailDOMQuoteRemover.removeQuotes(from: html, sender: .unknown)
             )))
+            let bubbleWithout = MessageProcessor.deriveHTMLChatPreview(from: html, sender: .unknown)?.count ?? 0
             for sender in sendersNamed(in: TextProcessing.extractPlainText(from: html)) {
                 sendersTried += 1
                 let with = lines(TextProcessing.extractPlainText(from: try XCTUnwrap(
                     EmailDOMQuoteRemover.removeQuotes(from: html, sender: sender)
                 )))
                 assertIsAmong(with, without, "\(id) with \(sender.nameTokens) \(sender.address ?? "-")")
+                XCTAssertLessThanOrEqual(
+                    MessageProcessor.deriveHTMLChatPreview(from: html, sender: sender)?.count ?? 0,
+                    bubbleWithout, "\(id) with \(sender.nameTokens)"
+                )
                 if with != without { bodiesChanged.insert(id) }
             }
         }

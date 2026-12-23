@@ -60,16 +60,19 @@ extension ChatBubbleTextProcessor {
             ? PlainTextSignatureRemover.removeTrailingContactSignature(from: textBeforeUnwrap, sender: sender)
             : textBeforeUnwrap
         let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: contactCleaned)
-        let quoteRemoved: String
-        if applyPlainTextQuoteRemoval {
-            quoteRemoved = PlainTextQuoteRemover.extractQuotes(from: unwrapped, sender: sender).mainContent
-        } else {
-            let headerRemoved = removePlainTextHeaderQuoteBlocks(from: unwrapped)
+        func removingQuotes(from text: String, removingSignature: Bool) -> String {
+            guard !applyPlainTextQuoteRemoval else {
+                return PlainTextQuoteRemover.extractQuotes(
+                    from: text, removingSignature: removingSignature, sender: sender
+                ).mainContent
+            }
+            let headerRemoved = removePlainTextHeaderQuoteBlocks(from: text)
             let attributionRemoved = stripStandaloneQuoteAttributionLines
                 ? removeStandaloneQuoteAttributionLines(from: headerRemoved)
                 : headerRemoved
-            quoteRemoved = removeResidualHTMLTextQuoteMarkers(from: attributionRemoved)
+            return removeResidualHTMLTextQuoteMarkers(from: attributionRemoved)
         }
+        let quoteRemoved = removingQuotes(from: unwrapped, removingSignature: true)
         let formatted = formatSignOffLineBreaks
             ? TextProcessing.formatSignOffLineBreaks(in: quoteRemoved)
             : quoteRemoved
@@ -80,7 +83,8 @@ extension ChatBubbleTextProcessor {
             unformatted: quoteRemoved.trimmingCharacters(in: .whitespacesAndNewlines),
             listLine: listLine(
                 of: quoteRemoved, capped: decoded, remainder: remainder,
-                droppedLinesInside: stripStandaloneQuoteAttributionLines
+                droppedLinesInside: stripStandaloneQuoteAttributionLines,
+                asReceived: removingQuotes(from: contactCleaned, removingSignature: false), sender: sender
             )
         )
     }

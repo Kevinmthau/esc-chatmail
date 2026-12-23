@@ -162,9 +162,11 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         // The reply quote's two preparers: `QuotedMessage` cannot say the original was the
         // user's own, and what they return is sent.
         "esc-chatmail/Services/Compose/MimeBuilder/MimeBuilder+Reply.swift": 2,
-        // The second scan of a signature the first one, with the sender, was refused: what goes
-        // with a sender always includes what goes without one.
-        "esc-chatmail/Services/EmailDOM/EmailDOMQuoteRemover+Signatures.swift": 1,
+        // The scan by shape alone: asked first where it would start, and run where the scan with
+        // the sender removed nothing. What goes with a sender always includes what goes without.
+        "esc-chatmail/Services/EmailDOM/EmailDOMQuoteRemover+Signatures.swift": 2,
+        // The same rule for a whole body: a cleanup the sender emptied is asked again without one.
+        "esc-chatmail/Services/TextProcessing/HTMLCleanupFallback.swift": 1,
         // The reader's plain-text page folds quotes and removes no signature.
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+PlainTextHTML.swift": 1,
         // The original reader's cache keys and its preparation: its cleanup mode is `.none`.
@@ -179,9 +181,9 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         // The optimistic row's list line: the text the user has just typed.
         "esc-chatmail/Services/Send/GmailSendService+OffMainOptimisticGraph.swift": 1,
         "esc-chatmail/Services/Send/GmailSendService+OptimisticUpdates.swift": 1,
-        // The quoted-history projection for the repeated-signature rule: `removingSignature`
-        // is false, so no signature decision is made.
-        "esc-chatmail/Services/TextProcessing/ChatBubbleTextProcessor.swift": 1,
+        // The quoted-history projection for the repeated-signature rule, and the list line's text
+        // without its quotes: `removingSignature` is false, so no signature decision is made.
+        "esc-chatmail/Services/TextProcessing/ChatBubbleTextProcessor.swift": 2,
         // The forwarded row's lead-in and the forwarded body's snippet: the parser is given
         // text alone, the forwarded body's sender is not this message's, and the memo's key
         // holds no sender.

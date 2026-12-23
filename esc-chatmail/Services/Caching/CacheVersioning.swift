@@ -107,9 +107,9 @@ enum CacheVersioning {
     /// sender's own name row, up to four rows it heads that no rule places, and the sender's own
     /// address beside a name or title make a contact block a signature; before, a title in no
     /// list, a label in a cell of its own or a name that reads as a street left the block whole.
-    /// The list line is the preview on one line (`ChatBubbleTextProcessingResult.listLine`), and
-    /// neither holds text the email hides (`EmailDocument.visiblePlainText`). Titles are matched
-    /// as words, a line of dashes cuts no more than a signature's worth
+    /// The list line comes from the preview's derivation (`ChatBubbleTextProcessingResult.listLine`),
+    /// and neither holds text the email hides (`EmailDocument.visiblePlainText`). Titles are
+    /// matched as words, a line of dashes over typed text cuts no more than a short tail
     /// (`SignatureDelimiterPolicy`), and the line model reads a hiding style by its declarations.
     static let chatPreviewDerivationVersion = "2026-12-23-signature-sender-v1"
 
@@ -180,7 +180,7 @@ enum CacheVersioning {
     /// `style` by its declarations (`HiddenElementStyle`).
     /// 22: a signature its sender's own name or address identifies leaves the cleaned text, and
     /// so the sender is an input of the verdict (`RichContentVerdictInputs.sender`). A delimiter
-    /// line cuts no more than a signature's worth (`SignatureDelimiterPolicy`), and a hiding
+    /// line over typed text cuts no more than a short tail (`SignatureDelimiterPolicy`), and a hiding
     /// style is read by its declarations in the quote remover's line model and in the
     /// cover-letter test. The preview snapshot's version needs no bump: its key holds a digest of
     /// the HTML it drew.

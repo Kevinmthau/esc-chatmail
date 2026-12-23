@@ -2519,12 +2519,12 @@
     },
     {
       "id": "list_line_html_video_linked_image_after_signature_same_block_preserved",
-      "notes": "The list line is the bubble's text (2026-12-23). A signature the DOM scan keeps for the image beside it. The list line now shows it as the bubble does.",
+      "notes": "The list line is the bubble's text (2026-12-23). A signature the DOM scan keeps for the image beside it. It opens under a sign-off, so the list line leaves it out, as it always has.",
       "html": "<div>Current reply.</div><div>Best,<br>Jane Doe<br><a href=\"mailto:jane@example.test\">jane@example.test</a><br>415-555-1212<br><a href=\"https://www.youtube.com/watch?v=abc\"><img src=\"cid:thumb\" width=\"320\" height=\"180\"></a></div>",
       "plainText": null,
       "snippet": null,
       "isFromMe": false,
-      "expected": "Current reply. Best, Jane Doe jane@example.test 415-555-1212"
+      "expected": "Current reply. Best, Jane Doe"
     },
     {
       "id": "list_line_html_first_person_note_between_name_and_club_signature_kept",

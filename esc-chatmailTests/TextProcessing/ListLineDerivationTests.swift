@@ -2,8 +2,9 @@ import XCTest
 @testable import esc_chatmail
 
 /// The conversation list's line of a message (`Message.cleanedSnippet`) is the bubble's text on
-/// one line, from the same derivation (`ChatBubbleTextProcessingResult.listLine`). It had a
-/// cleanup of its own until 2026-12-23, and the two disagreed.
+/// one line, from the same derivation (`ChatBubbleTextProcessingResult.listLine`), less a
+/// signature the bubble was not sure of. It had a cleanup of its own until 2026-12-23, and the two
+/// disagreed both ways.
 final class ListLineDerivationTests: XCTestCase {
 
     private struct Corpus: Decodable {
@@ -24,11 +25,12 @@ final class ListLineDerivationTests: XCTestCase {
     }
 
     /// What ingest stores for each corpus body, against the preview it derives with no sign-off
-    /// formatting. Every body is under the cap.
+    /// formatting: the same line, or how it begins. Every body is under the cap.
     ///
     /// Revert-check: `cleanedSnippet` in `MessageProcessor.processGmailMessage` taken from any
     /// other derivation (the plain-text scorer over the cleaned HTML, as it was) fails this.
-    func testIngest_storesTheBubblesTextAsTheListLine_forEveryCorpusBody() async throws {
+    func testIngest_storesHowTheBubblesTextBegins_forEveryCorpusBody() async throws {
+        var shorter = Set<String>()
         let corpus = try corpus()
         let bodies = (corpus.htmlToBubbleTextCases + corpus.richHTMLDetectionCases).map { ($0.id, $0.inputHTML, "text/html") }
             + corpus.plainTextQuoteCleanupCases.map { ($0.id, $0.input, "text/plain") }
@@ -47,9 +49,16 @@ final class ListLineDerivationTests: XCTestCase {
             ).mainText
             guard let bubble else { continue }
             compared += 1
-            XCTAssertEqual(processed.cleanedSnippet, onOneLine(bubble), id)
+            let line = try XCTUnwrap(processed.cleanedSnippet, id), whole = try XCTUnwrap(onOneLine(bubble))
+            XCTAssertTrue(whole.hasPrefix(line), "\(id): \(line.debugDescription) is not how \(whole.debugDescription) begins")
+            if line != whole { shorter.insert(id) }
         }
         XCTAssertGreaterThan(compared, 180)
+        // The two bodies whose bubble keeps rows under a sign-off that the list leaves out.
+        XCTAssertEqual(shorter, [
+            "html_sender_named_signature_with_label_cells_removed",
+            "html_video_linked_image_after_signature_same_block_preserved"
+        ])
     }
 
     // MARK: - Hidden text
@@ -62,7 +71,6 @@ final class ListLineDerivationTests: XCTestCase {
         for hidden in [
             "<div style=\"display:none;max-height:0\">Preheader text</div>",
             "<p hidden>Preheader text</p>",
-            "<span class=\"preheader\">Preheader text</span>",
             "<div style=\"max-height:0;overflow:hidden\">Preheader text</div>"
         ] {
             let derived = derive("<html><body>\(hidden)<div>Your table is booked.</div></body></html>")
@@ -170,13 +178,11 @@ final class ListLineDerivationTests: XCTestCase {
         XCTAssertEqual(formatted.listLine, own.listLine)
     }
 
-    /// The user's own reply, typed with a signature the DOM scan keeps. The optimistic row's
-    /// line is the plain-text scorer's over the typed text and the echo's is the bubble's, so the
-    /// conversation's line grows by the rows the bubble has shown all along.
+    /// The user's own reply, typed with a signature the bubble shows. The conversation's line must
+    /// not change when Gmail's copy replaces the optimistic row.
     ///
-    /// HONEST SCOPE: this pins a difference, not a wish. Making the optimistic row derive its
-    /// line as the echo does is a change to the send path.
-    func testOwnMail_echoesListLineShowsWhatItsBubbleShows() {
+    /// Revert-check: `removeSignatureForListLine` answering nil fails this.
+    func testOwnMail_echoesListLineIsTheOptimisticRows() {
         let typed = ["I can do Tuesday.", "Best regards,", "Kevin Example", "Managing Partner | Example Capital", "www.example.com"]
         let optimistic = EmailTextProcessor.createCleanSnippet(from: typed.joined(separator: "\n"), maxLength: Int.max, sender: .unknown)
         let echo = ChatBubbleTextProcessor.htmlCompatibilityFallback(
@@ -185,8 +191,48 @@ final class ListLineDerivationTests: XCTestCase {
         )
 
         XCTAssertEqual(optimistic, "I can do Tuesday. Best regards, Kevin Example")
-        XCTAssertEqual(echo.listLine, typed.joined(separator: " "))
-        XCTAssertEqual(echo.listLine, onOneLine(echo.mainText))
+        XCTAssertEqual(echo.listLine, optimistic)
+        XCTAssertEqual(onOneLine(echo.mainText), typed.joined(separator: " "), "Fixture: the bubble keeps the rows")
+    }
+
+    // MARK: - Signatures the bubble keeps
+
+    private static let jane = SignatureSender(displayName: "Jane Smith", address: "jane@acme.example.com")
+
+    /// One phone under a closing, or a signature in plain text whose rows the bubble joins.
+    ///
+    /// Revert-check: `removeSignatureForListLine` answering nil fails each; reading it from the
+    /// unwrapped text in `processPlainText` fails the last.
+    func testListLine_leavesOutASignatureTheBubbleIsNotSureOf() {
+        func html(_ lines: [String], _ sender: SignatureSender) -> String? {
+            MessageProcessor.deriveHTMLCleanedSnippet(from: lines.map { "<div>\($0)</div>" }.joined(), sender: sender)
+        }
+        XCTAssertEqual(html(["See you then.", "Best,", "Jane Smith", "555-123-4567"], .unknown), "See you then. Best, Jane Smith")
+        XCTAssertEqual(html(["See you then.", "Thanks,", "Jane", "c: 555-123-4567"], .unknown), "See you then. Thanks, Jane")
+
+        let plain = "See you then.\n\nJane Smith\nDirector of Sales\n555-123-4567\njane@acme.example.com"
+        XCTAssertEqual(ChatBubbleTextProcessor.plainTextOnlyFallback(from: plain, sender: Self.jane).listLine, "See you then.")
+    }
+
+    /// People the author recommends are what the message says, and the scorer takes them for a
+    /// signature: no closing above them, and the first is not the sender.
+    ///
+    /// Revert-check: `removeSignatureForListLine` returning `kept` whatever opens it fails this.
+    func testListLine_keepsSomeoneElsesDetails() {
+        let body = "Here is the plumber I recommend.\n\nJohn Rivera\nMaster Plumber, Owner\njohn@plumbing.example.com\n415-555-1212"
+        let derived = ChatBubbleTextProcessor.plainTextOnlyFallback(from: body, sender: Self.jane)
+
+        XCTAssertEqual(derived.listLine, onOneLine(derived.mainText))
+        XCTAssertEqual(derived.listLine?.contains("John Rivera"), true)
+    }
+
+    /// Some templates draw the text a preheader's class is on, and a class hides nothing.
+    ///
+    /// Revert-check: a class test in `EmailDocument.isKeptFromTheEye` fails this.
+    func testBubble_readsTextWhoseClassAloneSaysPreheader() {
+        let derived = derive("<table><tr><td class=\"preheader\">Your package arrives Tuesday.</td></tr></table><p>Thanks for shopping.</p>")
+
+        XCTAssertEqual(derived.mainText?.contains("Your package arrives Tuesday."), true)
     }
 
     // MARK: - Helpers

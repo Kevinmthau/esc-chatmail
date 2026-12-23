@@ -894,7 +894,7 @@ class MessageProcessor: @unchecked Sendable {
         )
     }
 
-    /// The conversation list's line for an HTML body: the bubble's derivation as one line
+    /// The conversation list's line for an HTML body, from the bubble's derivation
     /// (`ChatBubbleTextProcessingResult.listLine`), or nil where that leaves no text, for ingest
     /// to try the plain part and Gmail's snippet. Ingest and the versioned repair
     /// (`ChatPreviewRepair.receivedHTMLRederivation`) read it off the derivation they make for
