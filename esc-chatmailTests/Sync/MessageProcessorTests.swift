@@ -1853,7 +1853,8 @@ final class GoldenCorpusReplayTests: XCTestCase {
                         sanitizeRawEmailSource: false,
                         decodeHTMLEntities: true,
                         formatSignOffLineBreaks: true,
-                        classifyRichContent: false
+                        classifyRichContent: false,
+                        sender: SignatureSender(displayName: scenario.senderName, address: scenario.senderEmail)
                     )
                 )
                 let formatted = result.mainText ?? ""
@@ -2233,6 +2234,9 @@ private struct HTMLToBubbleTextCase: Decodable {
     let inputHTML: String
     let expected: String
     let notes: String?
+    /// The From header's name and address, where the case is about who sent it.
+    let senderName: String?
+    let senderEmail: String?
 }
 
 private struct RawSourceHTMLRecoveryCase: Decodable {

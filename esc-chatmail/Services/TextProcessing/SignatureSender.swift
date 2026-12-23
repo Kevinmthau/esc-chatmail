@@ -265,6 +265,14 @@ struct SignatureSender: Sendable, Hashable {
         return !EmailDOMQuoteRemover.readsAsTypedText(row) && !EmailDOMQuoteRemover.isInTheAuthorsVoice(row)
     }
 
+    /// Whether `text` is the sender's own name row with nothing after the name but a pronoun
+    /// set: the row a sign-off keeps ("Thanks," over "Diane Lane").
+    func isOwnNameAlone(_ text: String) -> Bool {
+        guard isOwnNameRow(text) else { return false }
+        let name = SignatureSignOffPolicy.nameLineForNameTest(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        return Self.namePart(of: name) == name
+    }
+
     private func holdsOwnName(_ rowTokens: [String]) -> Bool {
         guard rowTokens.first == nameTokens.first, rowTokens.last == nameTokens.last else { return false }
         var matched = 0

@@ -1219,6 +1219,38 @@
       "notes": "A list of two doctors the author typed (code review of PR 764, names and numbers invented): the first a name with a credential that is also a state's code (\"Jane Smith, MD\") over a specialty, the second (\"Robert Lee, MD\") over an email address and an office phone. The second name sits under a title and over a contact row, so it passed both of the city row's neighbour tests and read as a city row; the scan ran on into the first record, and the bubble lost the first doctor's specialty and the second doctor's whole record. A name of two or more words before such a credential is no city row, and nothing goes. Revert-check: readsAsNameWithCredential in EmailDOMQuoteRemover.isCityStateRowUnderSignatureRow.",
       "inputHTML": "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body><div>Both are taking new patients.</div><div>Jane Smith, MD</div><div>Pediatric Cardiology</div><div>Robert Lee, MD</div><div><a href=\"mailto:robert@clinic.example\">robert@clinic.example</a></div><div>Office: 217-555-0199</div></body></html>",
       "expected": "Both are taking new patients.\n\nJane Smith, MD\n\nPediatric Cardiology\n\nRobert Lee, MD robert@clinic.example\n\nOffice: 217-555-0199"
+    },
+    {
+      "id": "html_sender_named_signature_with_unlisted_title_removed",
+      "notes": "The From name heads the block. Its title is in no list and there is no sign-off, so by shape alone the block stays (names and numbers invented). Revert-check: the own-name branch of EmailDOMQuoteRemover.removeTrailingContactSignature.",
+      "senderName": "Jane Smith",
+      "senderEmail": "jane@acme.example.com",
+      "inputHTML": "<div>The courier comes on Thursday.</div><div>Jane Smith</div><div>Research Fellow, Dept. of Physics</div><div>jane@acme.example.com</div><div>555-123-4567</div>",
+      "expected": "The courier comes on Thursday."
+    },
+    {
+      "id": "html_same_signature_from_another_sender_kept",
+      "notes": "The same body from someone the block does not name: the sender adds no removal, and what shape alone leaves stays.",
+      "senderName": "Priya Shah",
+      "senderEmail": "priya@example.com",
+      "inputHTML": "<div>The courier comes on Thursday.</div><div>Jane Smith</div><div>Research Fellow, Dept. of Physics</div><div>jane@acme.example.com</div><div>555-123-4567</div>",
+      "expected": "The courier comes on Thursday.\n\nJane Smith\n\nResearch Fellow, Dept. of Physics jane@acme.example.com 555-123-4567"
+    },
+    {
+      "id": "html_sender_named_signature_with_label_cells_removed",
+      "notes": "Under a sign-off, the From name over a table with each label and its number in two cells. The name stays with the sign-off, as it does for any signature. Revert-check: takesBracketRow in EmailDOMQuoteRemover.removeTrailingContactSignature.",
+      "senderName": "Smith, Jane",
+      "senderEmail": "jane@acme.example.com",
+      "inputHTML": "<div>The courier comes on Thursday.</div><div>Thanks,</div><div>Jane Smith</div><table><tbody><tr><td>Office:</td><td>212-555-0199</td></tr><tr><td>Mobile:</td><td>415-555-0100</td></tr></tbody></table>",
+      "expected": "The courier comes on Thursday.\n\nThanks,\n\nJane Smith"
+    },
+    {
+      "id": "html_senders_own_contact_rows_as_an_answer_kept",
+      "notes": "The sender's address is no evidence without a name or title row beside it: these rows are the answer. Revert-check: signatureSupportLineCount > 0 beside holdsOwnAddress in EmailDOMQuoteRemover.removeTrailingContactSignature.",
+      "senderName": "Jane Smith",
+      "senderEmail": "jane@acme.example.com",
+      "inputHTML": "<div>Sure, here is how to reach us</div><div>jane@acme.example.com</div><div>415-555-0100 (cell)</div><div>212-555-0199 (office)</div>",
+      "expected": "Sure, here is how to reach us jane@acme.example.com 415-555-0100 (cell) 212-555-0199 (office)"
     }
   ],
   "rawSourceHTMLRecoveryCases": [

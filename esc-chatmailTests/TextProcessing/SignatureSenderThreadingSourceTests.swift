@@ -162,6 +162,9 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         // The reply quote's two preparers: `QuotedMessage` cannot say the original was the
         // user's own, and what they return is sent.
         "esc-chatmail/Services/Compose/MimeBuilder/MimeBuilder+Reply.swift": 2,
+        // The second scan of a signature the first one, with the sender, was refused: what goes
+        // with a sender always includes what goes without one.
+        "esc-chatmail/Services/EmailDOM/EmailDOMQuoteRemover+Signatures.swift": 1,
         // The reader's plain-text page folds quotes and removes no signature.
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+PlainTextHTML.swift": 1,
         // The original reader's cache keys and its preparation: its cleanup mode is `.none`.
