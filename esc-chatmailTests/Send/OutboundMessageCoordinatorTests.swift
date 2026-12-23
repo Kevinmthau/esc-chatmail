@@ -710,8 +710,6 @@ final class OutboundMessageCoordinatorTests: XCTestCase {
         XCTAssertNotNil(submission)
         await fulfillment(of: [successExpectation], timeout: 1.0)
         XCTAssertEqual(successPayload?.optimisticMessageID, submission?.optimisticMessageID)
-        XCTAssertNotNil(successPayload?.sentMessageID)
-        XCTAssertNotNil(successPayload?.threadID)
     }
 
     func testSend_backgroundFailureTracksFailedMutationAndInvokesFailureHook() async throws {
@@ -2827,14 +2825,6 @@ private final class MockOutboundMessageSendService: OutboundMessageSendServicing
     @MainActor
     func fetchMessageSync(byID messageID: String) -> Message? {
         optimisticMessages[messageID]
-    }
-
-    @MainActor
-    func updateOptimisticMessage(_ message: Message, with result: GmailSendService.SendResult) {
-        optimisticMessages[message.id] = nil
-        message.id = result.messageId
-        message.gmThreadId = result.threadId
-        optimisticMessages[result.messageId] = message
     }
 
     @MainActor

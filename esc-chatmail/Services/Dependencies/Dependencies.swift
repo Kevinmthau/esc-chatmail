@@ -338,14 +338,6 @@ final class Dependencies: ObservableObject {
         MessageFormatBuilder(authSession: authSession)
     }
 
-    func makeMessageBubbleLoader() -> MessageBubbleLoader {
-        MessageBubbleLoader(
-            contactsResolver: contactsResolver,
-            htmlContentHandler: htmlContentHandler,
-            htmlContentRecoveryService: htmlContentRecoveryService
-        )
-    }
-
     // MARK: - Initialization
 
     /// Production initializer - uses all shared singleton instances.

@@ -62,7 +62,7 @@ final class GmailSendServiceAttachmentStateTests: XCTestCase {
         XCTAssertFalse(viewContext.hasChanges)
     }
 
-    func testHandleFailedOptimisticMessageByID_marksFallbackAttachmentsFailed() throws {
+    func testRetainDefinitelyUnsentOptimisticMessage_missingMessage_marksFallbackAttachmentsFailed() throws {
         let context: NSManagedObjectContext = viewContext
         let attachment = AttachmentBuilder()
             .withId("local_attachment_2")
@@ -73,7 +73,7 @@ final class GmailSendServiceAttachmentStateTests: XCTestCase {
             .build(in: context)
         try saveViewContext()
 
-        sendService.handleFailedOptimisticMessage(
+        sendService.retainDefinitelyUnsentOptimisticMessage(
             byID: "missing-optimistic-message",
             fallbackAttachmentReferences: [LocalAttachmentReference(objectID: attachment.objectID)]
         )

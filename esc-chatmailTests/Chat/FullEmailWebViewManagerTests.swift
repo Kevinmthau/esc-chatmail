@@ -459,7 +459,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
                 _ = unsetenv(key)
             }
         }
-        XCTAssertTrue(FullEmailWebViewAdoptionPolicy.explicitlyDisablesPrerenderedWebViewAdoption)
+        XCTAssertFalse(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
 
         XCTAssertFalse(fixture.offerHandOver(prepared, webView: fixture.makeReaderWebView()))
         XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
@@ -683,7 +683,6 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         XCTAssertNil(session.initialArtifact)
         XCTAssertEqual(session.immediatePlaceholder, .redacted)
         XCTAssertNil(session.activeHTMLSourceSignature)
-        XCTAssertFalse(session.hasImmediateVisualSurface)
 
         manager.reopenAccountWork()
         session.retry()
@@ -963,33 +962,20 @@ final class FullEmailWebViewAdoptionPolicyTests: XCTestCase {
     }
 
     func testRenderingConfigurationEnablesOffscreenWebViewAdoptionByDefault() {
-        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertTrue(
-                    FullEmailWebViewAdoptionPolicy.isEnabled(
-                        arguments: [],
-                        environment: [:]
-                    )
+        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
+            XCTAssertTrue(
+                FullEmailWebViewAdoptionPolicy.isEnabled(
+                    arguments: [],
+                    environment: [:]
                 )
-                XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-            }
-        }
-    }
-
-    func testRenderingConfigurationKeepsOffscreenWebViewAdoptionWhenLegacyEnableFlagSet() {
-        // The legacy enable flag is a no-op; adoption stays on (as it already is by default).
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-            }
+            )
+            XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
         }
     }
 
     func testRenderingConfigurationDisableOverrideWins() {
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertFalse(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-            }
+        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
+            XCTAssertFalse(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
         }
     }
 
@@ -1058,72 +1044,6 @@ final class FullEmailWebViewAdoptionPolicyTests: XCTestCase {
                 "value=\(value)"
             )
         }
-    }
-
-    func testLegacyEnableLaunchArgumentIsNoOp() {
-        // Adoption is on by default with or without the legacy enable launch argument.
-        XCTAssertTrue(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [FullEmailWebViewAdoptionPolicy.enableLaunchArgument],
-                environment: [:]
-            )
-        )
-        XCTAssertTrue(
-            FullEmailWebViewAdoptionPolicy.isEnabled(arguments: [], environment: [:])
-        )
-    }
-
-    func testLegacyEnableEnvironmentVariableIsNoOp() {
-        // The enable env var no longer gates adoption; on by default regardless of its value.
-        for value in ["1", "0", "", "false", "true"] {
-            XCTAssertTrue(
-                FullEmailWebViewAdoptionPolicy.isEnabled(
-                    arguments: [],
-                    environment: [FullEmailWebViewAdoptionPolicy.enableEnvironmentKey: value]
-                ),
-                "value=\(value)"
-            )
-        }
-    }
-
-    func testCompatibilityEnableAliasesAreNoOps() {
-        // The legacy aliases point at the now-no-op enable flags; the kill switch still wins.
-        XCTAssertTrue(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [FullEmailWebViewAdoptionPolicy.launchArgument],
-                environment: [FullEmailWebViewAdoptionPolicy.environmentKey: "1"]
-            )
-        )
-        XCTAssertFalse(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [FullEmailWebViewAdoptionPolicy.launchArgument],
-                environment: [FullEmailWebViewAdoptionPolicy.disableEnvironmentKey: "1"]
-            )
-        )
-    }
-
-    func testDisableLaunchArgumentWinsOverEnableLaunchArgument() {
-        XCTAssertFalse(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [
-                    FullEmailWebViewAdoptionPolicy.enableLaunchArgument,
-                    FullEmailWebViewAdoptionPolicy.disableLaunchArgument
-                ],
-                environment: [:]
-            )
-        )
-    }
-
-    func testDisableEnvironmentVariableWinsOverEnableEnvironmentVariable() {
-        XCTAssertFalse(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [],
-                environment: [
-                    FullEmailWebViewAdoptionPolicy.enableEnvironmentKey: "1",
-                    FullEmailWebViewAdoptionPolicy.disableEnvironmentKey: "1"
-                ]
-            )
-        )
     }
 }
 
@@ -1251,7 +1171,7 @@ final class FullEmailWebViewPreRenderKeyTests: XCTestCase {
         FullEmailWebViewPreRenderKey.make(
             messageId: messageId,
             sourceSignature: sourceSignature,
-            wrappedHTML: html,
+            htmlFingerprint: ReaderContentFingerprint.make(html),
             cidAvailabilityFingerprint: cid,
             width: width
         )

@@ -17,23 +17,9 @@ struct FullEmailWebViewPreRenderKey: Hashable, Sendable {
     let cidAvailabilityFingerprint: String
     let widthBucket: Int
 
-    static func make(
-        messageId: String,
-        sourceSignature: String,
-        wrappedHTML: String,
-        cidAvailabilityFingerprint: String,
-        width: CGFloat
-    ) -> FullEmailWebViewPreRenderKey {
-        make(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            htmlFingerprint: ReaderContentFingerprint.make(wrappedHTML),
-            cidAvailabilityFingerprint: cidAvailabilityFingerprint,
-            width: width
-        )
-    }
-
-    /// With the wrapped HTML's fingerprint already computed (`FullEmailOpenPayload.htmlFingerprint`).
+    /// Takes the wrapped HTML's fingerprint, already computed
+    /// (`FullEmailOpenPayload.htmlFingerprint`), never the HTML: hashing it here ran on the main
+    /// thread.
     static func make(
         messageId: String,
         sourceSignature: String,

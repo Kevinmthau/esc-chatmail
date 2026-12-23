@@ -62,7 +62,10 @@ final class GmailSendServiceOptimisticStampTests: XCTestCase {
         XCTAssertEqual(fixture.conversation.lastMessageDate, message.internalDate)
         XCTAssertNil(fixture.conversation.archivedAt, "Precondition: the send unarchived the chat")
 
-        sendService.handleFailedOptimisticMessage(message)
+        sendService.rollbackOptimisticMessageBeforeTransmission(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
 
         XCTAssertEqual(fixture.conversation.archivedAt, fixture.archivedAt)
         XCTAssertTrue(fixture.conversation.hidden)
@@ -82,7 +85,7 @@ final class GmailSendServiceOptimisticStampTests: XCTestCase {
         try viewContext.save()
         XCTAssertNil(fixture.conversation.archivedAt, "Precondition: the send unarchived the chat")
 
-        sendService.handleFailedOptimisticMessage(
+        sendService.rollbackOptimisticMessageBeforeTransmission(
             byID: handle.optimisticMessageID,
             fallbackAttachmentReferences: []
         )

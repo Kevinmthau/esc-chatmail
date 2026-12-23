@@ -135,51 +135,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         super.tearDown()
     }
 
-    func testHandleFailedOptimisticMessage_withoutLocalAttachments_deletesOptimisticMessage() throws {
-        let context: NSManagedObjectContext = viewContext
-        let conversation = ConversationBuilder()
-            .visible()
-            .recentlyActive()
-            .build(in: context)
-
-        let messageID = "optimistic-no-attachments"
-        let message = MessageBuilder()
-            .withId(messageID)
-            .fromMe()
-            .inConversation(conversation)
-            .build(in: context)
-
-        try saveViewContext()
-        XCTAssertNotNil(sendService.fetchMessageSync(byID: messageID))
-
-        sendService.handleFailedOptimisticMessage(message)
-
-        XCTAssertNil(sendService.fetchMessageSync(byID: messageID))
-    }
-
-    func testHandleFailedOptimisticMessage_withoutLocalAttachments_deletesNewEmptyOptimisticConversation() async throws {
-        let context: NSManagedObjectContext = viewContext
-        let recipient = "new-thread@example.com"
-        let participantHash = calculateParticipantHash(from: [normalizedEmail(recipient)])
-
-        let handle = try await sendService.createOptimisticMessage(
-            to: [recipient],
-            body: "This send will fail",
-            optimisticConversation: .participantHash(participantHash)
-        )
-
-        let message = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
-        let conversation = try XCTUnwrap(message.conversation)
-        XCTAssertFalse(conversation.isInserted)
-        XCTAssertEqual(try conversationCount(in: context), 1)
-
-        sendService.handleFailedOptimisticMessage(message)
-
-        XCTAssertNil(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
-        XCTAssertEqual(try conversationCount(in: context), 0)
-    }
-
-    func testHandleFailedOptimisticMessage_afterOptimisticUnarchive_restoresArchivedConversationState() async throws {
+    func testRollbackBeforeTransmission_afterOptimisticUnarchive_restoresArchivedConversationState() async throws {
         let context: NSManagedObjectContext = viewContext
         let recipient = "archived-thread@example.com"
         let participantHash = calculateParticipantHash(from: [normalizedEmail(recipient)])
@@ -215,11 +171,14 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             body: "Failed reply",
             optimisticConversation: .participantHash(participantHash)
         )
-        let optimisticMessage = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
+        XCTAssertNotNil(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         XCTAssertNil(archivedConversation.archivedAt)
         XCTAssertFalse(archivedConversation.hidden)
 
-        sendService.handleFailedOptimisticMessage(optimisticMessage)
+        sendService.rollbackOptimisticMessageBeforeTransmission(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
 
         XCTAssertNil(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         XCTAssertEqual(archivedConversation.archivedAt, archivedAt)
@@ -230,7 +189,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertEqual(archivedConversation.snippet, "Previous received message")
     }
 
-    func testHandleFailedOptimisticMessage_keepsNewerRemainingMessageRollupAndVisibility() async throws {
+    func testRollbackBeforeTransmission_keepsNewerRemainingMessageRollupAndVisibility() async throws {
         let context: NSManagedObjectContext = viewContext
         let recipient = "newer-message-thread@example.com"
         let participantHash = calculateParticipantHash(from: [normalizedEmail(recipient)])
@@ -271,7 +230,10 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
             .inConversation(archivedConversation)
             .build(in: context)
 
-        sendService.handleFailedOptimisticMessage(optimisticMessage)
+        sendService.rollbackOptimisticMessageBeforeTransmission(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
 
         XCTAssertNil(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         XCTAssertNotNil(sendService.fetchMessageSync(byID: "newer-remaining-message"))
@@ -281,7 +243,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertEqual(archivedConversation.snippet, newerMessage.conversationPreviewText)
     }
 
-    func testHandleFailedOptimisticMessage_afterPersistedOptimisticUnarchive_restoresDurableConversationSnapshot() async throws {
+    func testRollbackBeforeTransmission_afterPersistedOptimisticUnarchive_restoresDurableConversationSnapshot() async throws {
         let context: NSManagedObjectContext = viewContext
         let recipient = "persisted-archived-thread@example.com"
         let participantHash = calculateParticipantHash(from: [normalizedEmail(recipient)])
@@ -326,7 +288,10 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertFalse(persistedConversation.hidden)
         XCTAssertEqual(try optimisticMutationRecordCount(in: context), 1)
 
-        sendService.handleFailedOptimisticMessage(optimisticMessage)
+        sendService.rollbackOptimisticMessageBeforeTransmission(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
 
         XCTAssertNil(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         XCTAssertEqual(persistedConversation.archivedAt, archivedAt)
@@ -338,7 +303,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertEqual(try optimisticMutationRecordCount(in: context), 0)
     }
 
-    func testUpdateOptimisticMessage_retainsCommittedRouteUntilExactSync() async throws {
+    func testRemoteCommittedSend_retainsCommittedRouteUntilExactSync() async throws {
         let context: NSManagedObjectContext = viewContext
         let recipient = "success-clear@example.com"
 
@@ -349,13 +314,12 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
                 calculateParticipantHash(from: [normalizedEmail(recipient)])
             )
         )
-        let optimisticMessage = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
+        XCTAssertNotNil(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         XCTAssertEqual(try optimisticMutationRecordCount(in: context), 1)
 
-        sendService.updateOptimisticMessage(
-            optimisticMessage,
-            with: GmailSendService.SendResult(messageId: "gmail-success-id", threadId: "gmail-thread-id")
-        )
+        let result = GmailSendService.SendResult(messageId: "gmail-success-id", threadId: "gmail-thread-id")
+        try sendService.recordRemoteCommittedSend(optimisticMessageID: handle.optimisticMessageID, result: result)
+        try sendService.reconcileRemoteCommittedSend(optimisticMessageID: handle.optimisticMessageID, result: result)
 
         XCTAssertEqual(try optimisticMutationRecordCount(in: context), 1)
         let retained = try XCTUnwrap(
@@ -1376,7 +1340,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         try sendService.recordAmbiguousRemoteSend(optimisticMessageID: handle.optimisticMessageID)
         let store = ChatReplyDraftStore(context: viewContext)
         let ambiguousMessage = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
-        XCTAssertThrowsError(try store.recover(ambiguousMessage, conversation: conversation, currentUserEmail: "me@example.com"))
+        XCTAssertThrowsError(try store.recover(ambiguousMessage, conversation: conversation))
 
         try backdateAdmission(id: handle.optimisticMessageID, by: 2 * 60 * 60)
         let api = MockGmailAPIClient()
@@ -1391,7 +1355,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         let message = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         XCTAssertEqual(OutboundSendDeliveryState.resolve(for: message), .notSent)
         let conversationID = conversation.id
-        _ = try store.recover(message, conversation: conversation, currentUserEmail: "me@example.com")
+        _ = try store.recover(message, conversation: conversation)
         let (draft, _) = try XCTUnwrap(store.load(conversationID: conversationID))
         XCTAssertEqual(draft.text, "Saturday works")
         XCTAssertEqual(draft.recoveredEnvelope?.threadId, "plans-thread")
@@ -1935,50 +1899,7 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         XCTAssertEqual(apiClient.sendMessageCallCount, 0)
     }
 
-    func testHandleFailedOptimisticMessage_withLocalAttachments_marksOnlyLocalAttachmentsFailed() throws {
-        let context: NSManagedObjectContext = viewContext
-        let conversation = ConversationBuilder()
-            .withDisplayName("Active Thread")
-            .visible()
-            .recentlyActive()
-            .build(in: context)
-
-        let messageID = "optimistic-with-attachments"
-        let message = MessageBuilder()
-            .withId(messageID)
-            .fromMe()
-            .withAttachments()
-            .inConversation(conversation)
-            .build(in: context)
-
-        let localAttachmentID = "local_attachment_1"
-        _ = AttachmentBuilder()
-            .withId(localAttachmentID)
-            .downloading()
-            .forMessage(message)
-            .build(in: context)
-
-        let remoteAttachmentID = "gmail_attachment_1"
-        _ = AttachmentBuilder()
-            .withId(remoteAttachmentID)
-            .downloaded()
-            .forMessage(message)
-            .build(in: context)
-
-        try saveViewContext()
-
-        sendService.handleFailedOptimisticMessage(message)
-
-        let persisted = try XCTUnwrap(sendService.fetchMessageSync(byID: messageID))
-        let localAttachment = try XCTUnwrap(persisted.attachmentsArray.first { $0.id == localAttachmentID })
-        let remoteAttachment = try XCTUnwrap(persisted.attachmentsArray.first { $0.id == remoteAttachmentID })
-
-        XCTAssertEqual(localAttachment.state, .failed)
-        XCTAssertEqual(remoteAttachment.state, .downloaded)
-        XCTAssertEqual(conversation.displayName, "Active Thread")
-    }
-
-    func testHandleFailedOptimisticMessage_withLocalAttachments_keepsFailedBubbleAndRecomputesRollup() async throws {
+    func testRetainDefinitelyUnsentOptimisticMessage_withLocalAttachments_keepsFailedBubbleAndItsRollup() async throws {
         let context: NSManagedObjectContext = viewContext
         let attachmentBuilder = OutboundAttachmentContextBuilder(viewContext: context)
         let attachment = AttachmentBuilder()
@@ -2001,7 +1922,10 @@ final class GmailSendServiceOptimisticFailureTests: XCTestCase {
         let message = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         let messageDate = message.internalDate
 
-        sendService.handleFailedOptimisticMessage(message)
+        sendService.retainDefinitelyUnsentOptimisticMessage(
+            byID: handle.optimisticMessageID,
+            fallbackAttachmentReferences: []
+        )
 
         let persisted = try XCTUnwrap(sendService.fetchMessageSync(byID: handle.optimisticMessageID))
         let persistedConversation = try XCTUnwrap(persisted.conversation)

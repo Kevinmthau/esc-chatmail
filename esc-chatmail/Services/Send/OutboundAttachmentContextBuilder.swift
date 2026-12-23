@@ -47,13 +47,6 @@ struct OutboundAttachmentContextBuilder {
         return attachments.map(makeAttachmentInfo)
     }
 
-    func buildAttachmentReferences(
-        from attachments: [Attachment]
-    ) throws -> [LocalAttachmentReference] {
-        try ensurePermanentObjectIDs(for: attachments)
-        return attachments.map { LocalAttachmentReference(objectID: $0.objectID) }
-    }
-
     private func makeAttachmentInfo(from attachment: Attachment) -> GmailSendService.AttachmentInfo {
         GmailSendService.AttachmentInfo(
             localURL: attachment.readableLocalURLValue,

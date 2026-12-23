@@ -20,11 +20,7 @@ final class OutboundSendMutationTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.failedMutations.isEmpty)
 
         tracker.reconcileSuccess(
-            .init(
-                optimisticMessageID: "optimistic-1",
-                sentMessageID: "sent-1",
-                threadID: "thread-1"
-            )
+            .init(optimisticMessageID: "optimistic-1")
         )
 
         XCTAssertEqual(tracker.pendingMutationCount, 0)

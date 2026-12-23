@@ -209,8 +209,6 @@ struct OutboundMessageResult {
 struct OutboundMessageReconciliationHooks: Sendable {
     struct Success: Sendable {
         let optimisticMessageID: String
-        let sentMessageID: String
-        let threadID: String
     }
 
     struct Failure: Sendable {

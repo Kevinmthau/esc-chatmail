@@ -79,7 +79,6 @@ extension GmailSendService {
 
     /// Errors that can occur during message sending.
     enum SendError: LocalizedError, Sendable {
-        case invalidMimeData
         case apiError(String)
         case authenticationFailed
         case optimisticCreationFailed
@@ -102,8 +101,6 @@ extension GmailSendService {
 
         var errorDescription: String? {
             switch self {
-            case .invalidMimeData:
-                return "Failed to create message data"
             case .apiError(let message):
                 return message
             case .authenticationFailed:

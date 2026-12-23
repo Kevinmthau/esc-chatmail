@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-/// Manages recipient list validation, deduplication, and setup for different compose modes
+/// Manages recipient list validation and deduplication
 @MainActor
 final class RecipientManager: ObservableObject {
     @Published var recipients: [Recipient] = []
@@ -38,12 +38,6 @@ final class RecipientManager: ObservableObject {
         }
         recipientInput = ""
         return true
-    }
-
-    func setupRecipients(_ recipients: [Recipient]) {
-        for recipient in recipients {
-            addRecipient(recipient)
-        }
     }
 
     func clear() {

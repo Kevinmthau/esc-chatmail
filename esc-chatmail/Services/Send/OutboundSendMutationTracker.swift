@@ -1,10 +1,5 @@
 import Foundation
 
-extension Notification.Name {
-    static let outboundSendMutationChanged = Notification.Name("com.esc.inboxchat.outboundSendMutationChanged")
-    static let outboundSendFailed = Notification.Name("com.esc.inboxchat.outboundSendFailed")
-}
-
 @MainActor
 protocol OutboundSendMutationTracking: AnyObject {
     func trackPendingMutation(_ mutation: OutboundSendMutationTracker.PendingMutation)
@@ -58,14 +53,11 @@ final class OutboundSendMutationTracker: OutboundSendMutationTracking {
     func trackPendingMutation(_ mutation: PendingMutation) {
         pendingMutationsByID[mutation.id] = mutation
         failedMutationsByID[mutation.id] = nil
-        NotificationCenter.default.post(name: .outboundSendMutationChanged, object: nil)
     }
 
     func reconcileSuccess(_ success: OutboundMessageReconciliationHooks.Success) {
-        let removedPending = pendingMutationsByID.removeValue(forKey: success.optimisticMessageID)
-        let removedFailed = failedMutationsByID.removeValue(forKey: success.optimisticMessageID)
-        guard removedPending != nil || removedFailed != nil else { return }
-        NotificationCenter.default.post(name: .outboundSendMutationChanged, object: nil)
+        pendingMutationsByID.removeValue(forKey: success.optimisticMessageID)
+        failedMutationsByID.removeValue(forKey: success.optimisticMessageID)
     }
 
     func reconcileFailure(_ failure: OutboundMessageReconciliationHooks.Failure) {
@@ -77,14 +69,10 @@ final class OutboundSendMutationTracker: OutboundSendMutationTracking {
             failedAt: Date(),
             errorDescription: failure.errorDescription
         )
-        NotificationCenter.default.post(name: .outboundSendMutationChanged, object: nil)
-        NotificationCenter.default.post(name: .outboundSendFailed, object: nil)
     }
 
     func reconcileAmbiguous(_ ambiguous: OutboundMessageReconciliationHooks.Ambiguous) {
-        let removedPending = pendingMutationsByID.removeValue(forKey: ambiguous.optimisticMessageID)
-        let removedFailed = failedMutationsByID.removeValue(forKey: ambiguous.optimisticMessageID)
-        guard removedPending != nil || removedFailed != nil else { return }
-        NotificationCenter.default.post(name: .outboundSendMutationChanged, object: nil)
+        pendingMutationsByID.removeValue(forKey: ambiguous.optimisticMessageID)
+        failedMutationsByID.removeValue(forKey: ambiguous.optimisticMessageID)
     }
 }

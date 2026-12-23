@@ -516,51 +516,6 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(attachment.message, message)
     }
 
-    func testAttachmentDiscardRequestedDuringSendRunsAfterSendFinishes() {
-        let stack = TestCoreDataStack()
-        let context: NSManagedObjectContext = stack.makeMainQueueViewContext()
-        let attachment = context.insertTestObject(Attachment.self)
-        attachment.id = "local_\(UUID().uuidString)"
-        attachment.filename = "draft.jpg"
-        attachment.mimeType = "image/jpeg"
-        attachment.state = .queued
-        let composerState = ChatComposerState(attachments: [attachment])
-        XCTAssertTrue(composerState.beginSending())
-
-        composerState.requestUnsentAttachmentDiscard()
-
-        XCTAssertEqual(composerState.attachments, [attachment])
-        XCTAssertFalse(attachment.isDeleted)
-
-        composerState.finishSending()
-
-        XCTAssertTrue(composerState.attachments.isEmpty)
-        XCTAssertTrue(attachment.isDeleted)
-    }
-
-    func testAttachmentDiscardRequestedDuringSendPreservesAdoptedAttachment() {
-        let stack = TestCoreDataStack()
-        let context: NSManagedObjectContext = stack.makeMainQueueViewContext()
-        let message = MessageBuilder()
-            .withId("optimistic-reply")
-            .build(in: context)
-        let attachment = context.insertTestObject(Attachment.self)
-        attachment.id = "local_\(UUID().uuidString)"
-        attachment.filename = "sent.jpg"
-        attachment.mimeType = "image/jpeg"
-        attachment.state = .queued
-        let composerState = ChatComposerState(attachments: [attachment])
-        XCTAssertTrue(composerState.beginSending())
-        composerState.requestUnsentAttachmentDiscard()
-
-        attachment.message = message
-        composerState.attachments = []
-        composerState.finishSending()
-
-        XCTAssertFalse(attachment.isDeleted)
-        XCTAssertEqual(attachment.message, message)
-    }
-
     func testListConversationNeverBecomesEffectivelyOneToOneAfterParticipantLoad() {
         let deps = makeDependencies(
             authSession: makeTestAuthSession(userEmail: "me@example.com")

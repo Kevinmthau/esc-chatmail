@@ -794,7 +794,6 @@ extension GmailSendService {
         var didRecord = false
         var replacedObjectIDs: [NSManagedObjectID] = []
         var updatedObjectIDs: [NSManagedObjectID] = []
-        let myEmail = authSession.userEmail ?? ""
         // The marker's main-actor commit and its merge into the view context (`AppSignposts`).
         let markerInterval = AppSignposts.begin("SendMarkerSave")
         defer { AppSignposts.end(markerInterval) }
@@ -952,7 +951,7 @@ extension GmailSendService {
                         ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
                     } else {
                         Self.finalizeOptimisticFailureCleanup(
-                            cleanup, restoreRollupFields: true, in: context, myEmail: myEmail
+                            cleanup, restoreRollupFields: true, in: context
                         )
                     }
                     if !conversation.isDeleted {
@@ -1187,23 +1186,6 @@ extension GmailSendService {
         ConversationRollupUpdater().applyRollupSnapshot(to: conversation)
     }
 
-    /// Fetches a message by its ID (async to avoid blocking main thread).
-    func fetchMessage(byID messageID: String) async -> Message? {
-        await viewContext.perform { [viewContext] in
-            let request = Message.fetchRequest()
-            request.predicate = MessagePredicates.id(messageID)
-            request.fetchLimit = 1
-            request.fetchBatchSize = 1
-
-            do {
-                return try viewContext.fetch(request).first
-            } catch {
-                Log.error("Failed to fetch message", category: .message, error: error)
-                return nil
-            }
-        }
-    }
-
     /// Fetches a message by its ID synchronously (for use on MainActor where viewContext is safe).
     @MainActor
     func fetchMessageSync(byID messageID: String) -> Message? {
@@ -1217,20 +1199,6 @@ extension GmailSendService {
         } catch {
             Log.error("Failed to fetch message", category: .message, error: error)
             return nil
-        }
-    }
-
-    /// Records a successful send and keeps its optimistic graph until exact sync convergence.
-    @MainActor
-    func updateOptimisticMessage(_ message: Message, with result: SendResult) {
-        do {
-            try recordRemoteCommittedSend(
-                optimisticMessageID: message.id,
-                result: result
-            )
-            try reconcileRemoteCommittedSend(optimisticMessageID: message.id, result: result)
-        } catch {
-            Log.error("Failed to reconcile successful send", category: .message, error: error)
         }
     }
 
@@ -1290,58 +1258,13 @@ extension GmailSendService {
         }
     }
 
-    /// Handles optimistic message cleanup after a send failure.
-    ///
-    /// Messages with local attachments are retained and marked failed so the bubble
-    /// can show an inline "Send failed" indicator. Messages without local attachments
-    /// are removed to avoid leaving an unsent bubble that appears delivered.
-    @MainActor
-    func handleFailedOptimisticMessage(_ message: Message) {
-        let optimisticMessageID = message.id
-        let persistedSnapshot = fetchOptimisticSendMutationSnapshot(messageID: optimisticMessageID)
-        let localAttachments = message.attachmentsArray.filter(\.isLocalAttachment)
-        guard !localAttachments.isEmpty else {
-            deleteOptimisticMessage(message)
-            return
-        }
-
-        let conversationCleanup = OptimisticFailureConversationCleanup(
-            message: message,
-            persistedSnapshot: persistedSnapshot
-        )
-        for attachment in localAttachments {
-            attachment.state = .failed
-        }
-        finalizeOptimisticFailureCleanup(conversationCleanup, restoreRollupFields: false)
-        deleteOptimisticSendMutationRecord(messageID: optimisticMessageID)
-        saveOptimisticFailureCleanup()
-    }
-
-    @MainActor
-    func handleFailedOptimisticMessage(
-        byID messageID: String,
-        fallbackAttachmentReferences: [LocalAttachmentReference]
-    ) {
-        if let message = fetchMessageSync(byID: messageID) {
-            handleFailedOptimisticMessage(message)
-            return
-        }
-
-        restoreConversationStateForMissingOptimisticMessage(messageID: messageID)
-
-        let fallbackAttachments = resolveAttachments(from: fallbackAttachmentReferences)
-        guard !fallbackAttachments.isEmpty else { return }
-        markAttachmentsAsFailed(fallbackAttachments)
-    }
-
     @MainActor
     private func finalizeOptimisticFailureCleanup(
         _ cleanup: OptimisticFailureConversationCleanup?,
         restoreRollupFields: Bool
     ) {
         Self.finalizeOptimisticFailureCleanup(
-            cleanup, restoreRollupFields: restoreRollupFields,
-            in: viewContext, myEmail: authSession.userEmail ?? ""
+            cleanup, restoreRollupFields: restoreRollupFields, in: viewContext
         )
     }
 
@@ -1349,8 +1272,7 @@ extension GmailSendService {
     private static func finalizeOptimisticFailureCleanup(
         _ cleanup: OptimisticFailureConversationCleanup?,
         restoreRollupFields: Bool,
-        in context: NSManagedObjectContext,
-        myEmail: String
+        in context: NSManagedObjectContext
     ) {
         guard let cleanup,
               let conversation = cleanup.conversation,

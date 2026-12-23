@@ -66,10 +66,6 @@ final class MessageBubbleViewModel: ObservableObject {
             }
     }
 
-    convenience init(deps: Dependencies) {
-        self.init(loader: deps.makeMessageBubbleLoader())
-    }
-
     func loadIfNeeded(using context: MessageBubbleLoadContext) async {
         if hasLoadedContent,
            loadingMessageID == context.messageID,
