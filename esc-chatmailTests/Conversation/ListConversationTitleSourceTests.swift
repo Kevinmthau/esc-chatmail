@@ -156,6 +156,62 @@ final class ListConversationTitleSourceTests: XCTestCase {
         XCTAssertEqual(conversation.listTitleSource, .listId)
     }
 
+    // A club's Mailchimp list posts as the club and as one of its desks, and
+    // the chat's title was the list's account token (reported 2026-12-23;
+    // names changed). The token names nobody, so the sender who posts most
+    // does, and a second sender does not bring the token back.
+    //
+    // Revert-check: `mostFrequentSenderDisplayName` answering nil fails all
+    // three titles.
+    func testUpdateDisplayNameOnly_machineTokenListId_twoSenders_takesTheMostFrequentName() throws {
+        let stored = makeMachineTokenConversation()
+        addPost(id: "club-1", from: "news@club.example", name: "Harbor Club", at: 100, to: stored)
+        addPost(id: "desk-1", from: "desk@club.example", name: "Events Desk", at: 200, to: stored)
+        addPost(id: "club-2", from: "news@club.example", name: "Harbor Club", at: 300, to: stored)
+        addPost(id: "desk-2", from: "desk@club.example", name: "Events Desk", at: 400, to: stored)
+        addPost(id: "club-3", from: "news@club.example", name: "Harbor Club", at: 500, to: stored)
+        try context.save()
+
+        updater.updateDisplayNameOnly(for: stored, myEmail: Self.myEmail)
+        XCTAssertEqual(stored.displayName, "Harbor Club", "a stored token title is repaired")
+        XCTAssertEqual(stored.listTitleSource, .singleSender)
+
+        // One post each: the name the chat has stays.
+        let new = makeMachineTokenConversation()
+        addPost(id: "new-desk", from: "desk@club.example", name: "Events Desk", at: 100, to: new)
+        try context.save()
+        updater.updateDisplayNameOnly(for: new, myEmail: Self.myEmail)
+        addPost(id: "new-club-1", from: "news@club.example", name: "Harbor Club", at: 200, to: new)
+        try context.save()
+        updater.updateDisplayNameOnly(for: new, myEmail: Self.myEmail)
+        XCTAssertEqual(new.displayName, "Events Desk")
+
+        addPost(id: "new-club-2", from: "news@club.example", name: "Harbor Club", at: 300, to: new)
+        try context.save()
+        updater.updateDisplayNameOnly(for: new, myEmail: Self.myEmail)
+        XCTAssertEqual(new.displayName, "Harbor Club")
+        XCTAssertEqual(new.listTitleSource, .singleSender)
+    }
+
+    // The user's own posts do not name the chat.
+    //
+    // Revert-check: `.subtracting(normalizedSelfAddresses)` in
+    // `mostFrequentSenderDisplayName`.
+    func testUpdateDisplayNameOnly_machineTokenListId_ownPostsAreNotCounted() throws {
+        let conversation = makeMachineTokenConversation()
+        addPost(id: "club", from: "news@club.example", name: "Harbor Club", at: 100, to: conversation)
+        addPost(id: "desk", from: "desk@club.example", name: "Events Desk", at: 200, to: conversation)
+        addPost(id: "club-again", from: "news@club.example", name: "Harbor Club", at: 300, to: conversation)
+        for index in 0..<4 {
+            addPost(id: "mine-\(index)", from: Self.myEmail, name: "Me Myself", at: 400 + Double(index), to: conversation)
+        }
+        try context.save()
+
+        updater.updateDisplayNameOnly(for: conversation, myEmail: Self.myEmail)
+
+        XCTAssertEqual(conversation.displayName, "Harbor Club")
+    }
+
     // HONEST SCOPE: this pins behavior the change keeps (the early return for
     // a human title), so no hunk of this change makes it fail; routing a
     // `.listPhrase` title into the single-sender branch would.
@@ -358,6 +414,17 @@ final class ListConversationTitleSourceTests: XCTestCase {
             .withListId(Self.groupListId)
             .withDisplayName(Self.groupListId)
             .withDisplayNameSource(source)
+            .build(in: context)
+    }
+
+    /// Mailchimp's List-Id: an account token for a first label.
+    private func makeMachineTokenConversation() -> Conversation {
+        let listId = "d90192af1525703adec3d3919.657565.list-id.mcsv.net"
+        return ConversationBuilder()
+            .asList()
+            .withListId(listId)
+            .withDisplayName(listId)
+            .withDisplayNameSource(.listId)
             .build(in: context)
     }
 

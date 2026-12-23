@@ -2,7 +2,7 @@ import Foundation
 import CoreData
 
 /// What a conversation's stored title reads of its messages' senders: every
-/// sender address, and each sanitized From name an address was given with
+/// sender address with its message count, and each sanitized From name an address was given with
 /// that name's newest occurrence. `ConversationRollupUpdater` builds it by
 /// walking a small conversation's messages (`walking(_:)`), and
 /// `ConversationRollupBoundedReader` from a grouped query for a large one
@@ -22,6 +22,8 @@ struct ConversationSenderSummary: Equatable {
     private(set) var candidatesByEmail: [String: [String: Newest]] = [:]
     /// Every normalized sender address, with or without a usable name.
     private(set) var senderEmails: Set<String> = []
+    /// How many messages each normalized sender address sent.
+    private(set) var messageCountsByEmail: [String: Int] = [:]
 
     static func walking(_ messages: some Sequence<Message>) -> ConversationSenderSummary {
         var summary = ConversationSenderSummary()
@@ -36,14 +38,22 @@ struct ConversationSenderSummary: Equatable {
         return summary
     }
 
-    /// Adds one message's sender. Returns the address and sanitized name it
-    /// recorded a candidate under, nil when the message gave no usable name.
+    /// Adds the sender of `messageCount` messages, the newest dated `date`
+    /// (0 for a message counted already). Returns the address and sanitized name
+    /// it recorded a candidate under, nil when the message gave no usable name.
     @discardableResult
-    mutating func add(senderEmail: String?, senderName: String?, date: Date, id: String) -> (email: String, name: String)? {
+    mutating func add(
+        senderEmail: String?,
+        senderName: String?,
+        date: Date,
+        id: String,
+        messageCount: Int = 1
+    ) -> (email: String, name: String)? {
         guard let senderEmail else { return nil }
         let normalizedEmail = EmailNormalizer.normalize(senderEmail)
         guard !normalizedEmail.isEmpty else { return nil }
         senderEmails.insert(normalizedEmail)
+        messageCountsByEmail[normalizedEmail, default: 0] += messageCount
         guard let displayName = PersonDisplayNameResolver.sanitizedExplicitDisplayName(
             senderName,
             forEmail: normalizedEmail
@@ -64,10 +74,11 @@ struct ConversationSenderSummary: Equatable {
         candidatesByEmail[email, default: [:]][name] = candidate
     }
 
-    /// Folds `other` in: its addresses, and each of its candidates that is
-    /// newer than the one held.
+    /// Folds `other`, a summary of other messages, in: its addresses and
+    /// counts, and each of its candidates that is newer than the one held.
     mutating func merge(_ other: ConversationSenderSummary) {
         senderEmails.formUnion(other.senderEmails)
+        messageCountsByEmail.merge(other.messageCountsByEmail, uniquingKeysWith: +)
         for (email, candidates) in other.candidatesByEmail {
             for (name, newest) in candidates {
                 record(newest, email: email, name: name)

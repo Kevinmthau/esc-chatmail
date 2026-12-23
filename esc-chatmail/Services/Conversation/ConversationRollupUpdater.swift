@@ -1132,6 +1132,17 @@ struct ConversationRollupUpdater: Sendable {
                     }
                     return
                 }
+                // Two or more senders and a List-Id that names nothing.
+                if let frequentName = Self.mostFrequentSenderDisplayName(
+                    for: conversation,
+                    normalizedSelfAddresses: allSelfAddresses,
+                    senders: summary
+                ) {
+                    if conversation.displayName != frequentName {
+                        conversation.displayName = frequentName
+                    }
+                    return
+                }
                 // Two or more senders under different names (or one with no
                 // real name): a discussion, so back to the List-Id.
                 let distinctSenderCount = summary.senderEmails.subtracting(allSelfAddresses).count
@@ -1162,6 +1173,10 @@ struct ConversationRollupUpdater: Sendable {
 
             if storedTitleIsIdentifierDerived {
                 if let senderName = singleSenderDisplayName(
+                    for: conversation,
+                    normalizedSelfAddresses: allSelfAddresses,
+                    senders: senderSummary()
+                ) ?? Self.mostFrequentSenderDisplayName(
                     for: conversation,
                     normalizedSelfAddresses: allSelfAddresses,
                     senders: senderSummary()
@@ -1260,6 +1275,27 @@ struct ConversationRollupUpdater: Sendable {
             }
         }
         return sharedName
+    }
+
+    /// For a list whose List-Id is a machine token, the real From name most of
+    /// its non-self messages were sent under, or nil when none resolves. Nil
+    /// for any other list, whose List-Id is a title a person can read. Of
+    /// names with as many messages the current title is kept, else the first in
+    /// alphabetical order, so the title does not change with each post.
+    private static func mostFrequentSenderDisplayName(
+        for conversation: Conversation,
+        normalizedSelfAddresses: Set<String>,
+        senders: ConversationSenderSummary
+    ) -> String? {
+        guard ParsedListId.isMachineToken(conversation.listId) else { return nil }
+        var messageCounts: [String: Int] = [:]
+        for email in senders.senderEmails.subtracting(normalizedSelfAddresses) {
+            guard let name = resolvedSenderDisplayName(email: email, of: conversation, senders: senders) else { continue }
+            messageCounts[name, default: 0] += senders.messageCountsByEmail[email] ?? 0
+        }
+        let mostMessages = messageCounts.values.max()
+        let names = messageCounts.filter { $0.value == mostMessages }.keys
+        return names.first { $0 == conversation.displayName } ?? names.min()
     }
 
     /// One sender's resolved From name (its newest header name, else its

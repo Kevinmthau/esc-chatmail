@@ -123,6 +123,15 @@ struct ParsedListId: Equatable, Sendable {
         }
     }
 
+    /// Whether the List-Id opens with a machine token (Mailchimp's
+    /// "d90192af1525703adec3d3919.657565.list-id.mcsv.net"), so that shown as a
+    /// title it names nothing. The parts of "offers.example.com" are words.
+    static func isMachineToken(_ listId: String?) -> Bool {
+        guard let labels = listId?.split(separator: "."), let first = labels.first else { return false }
+        return isOpaqueIdentifierKey(alphanumericKey(String(first)))
+            || isKnownProviderIdentifierLabel(at: labels.startIndex, in: labels)
+    }
+
     private static func isKnownProviderIdentifierLabel(
         at index: Int,
         in labels: [Substring]

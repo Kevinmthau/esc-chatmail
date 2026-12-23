@@ -1209,7 +1209,24 @@ final class ConversationRollupUpdaterTests: XCTestCase {
 
         updater.updateDisplayNameOnly(for: conversation, myEmail: "me@example.com")
 
-        XCTAssertEqual(conversation.displayName, machineTitle)
+        // One post each: a sender's name and not the token, and the same one
+        // whoever posts next.
+        XCTAssertEqual(conversation.displayName, "First Sender")
+        MessageBuilder()
+            .withId("mailchimp-list-sender-1-again")
+            .withSender(email: "first@example.com", name: "First Sender")
+            .withDate(Date(timeIntervalSince1970: 300))
+            .inConversation(conversation)
+            .build(in: context)
+        MessageBuilder()
+            .withId("mailchimp-list-sender-2-again")
+            .withSender(email: "second@example.com", name: "Second Sender")
+            .withDate(Date(timeIntervalSince1970: 400))
+            .inConversation(conversation)
+            .build(in: context)
+        try context.save()
+        updater.updateDisplayNameOnly(for: conversation, myEmail: "me@example.com")
+        XCTAssertEqual(conversation.displayName, "First Sender")
     }
 
     func testUpdateDisplayNameOnly_listBareListIdTitleIgnoresOwnRepliesWhenCountingSenders() throws {
