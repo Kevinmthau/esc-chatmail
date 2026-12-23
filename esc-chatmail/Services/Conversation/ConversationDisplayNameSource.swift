@@ -28,6 +28,8 @@ enum ConversationDisplayNameSource: String, Sendable {
     /// newsletter rule: "TBPN" instead of `tbpn.mail.beehiiv.com`). It
     /// follows that sender's name while every non-self sender goes by one
     /// name (a newsletter may post from a second address under its brand),
-    /// and goes back to the List-Id once senders under two names post.
+    /// and goes back to the List-Id once senders under two names post. Where
+    /// that List-Id is a machine token (`ParsedListId.isMachineToken`), it is
+    /// the name of the sender who posts most instead.
     case singleSender
 }

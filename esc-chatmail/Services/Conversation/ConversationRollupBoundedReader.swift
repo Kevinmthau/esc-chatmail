@@ -307,7 +307,13 @@ enum ConversationRollupBoundedReader {
             guard let senderEmail = row["senderEmail"] as? String,
                   let date = row["newestDate"] as? Date else { continue }
             rawAddresses[EmailNormalizer.normalize(senderEmail), default: []].insert(senderEmail)
-            stored.add(senderEmail: senderEmail, senderName: row["senderName"] as? String, date: date, id: "")
+            stored.add(
+                senderEmail: senderEmail,
+                senderName: row["senderName"] as? String,
+                date: date,
+                id: "",
+                messageCount: row["messageCount"] as? Int ?? 0
+            )
         }
 
         let unsaved = ConversationSenderSummary.walking(overlay?.messages ?? [])
@@ -346,7 +352,8 @@ enum ConversationRollupBoundedReader {
                         senderEmail: row["senderEmail"] as? String,
                         senderName: row["senderName"] as? String,
                         date: date,
-                        id: id
+                        id: id,
+                        messageCount: 0
                     )
                 }
             }
@@ -356,7 +363,8 @@ enum ConversationRollupBoundedReader {
     }
 
     /// The conversation's senders grouped by stored address and name, with
-    /// each group's newest date (`newestDate`).
+    /// each group's newest date (`newestDate`) and size (`messageCount`,
+    /// counted on a column the query reads anyway).
     static func groupedSenderRows(
         of conversationID: NSManagedObjectID,
         excluding excluded: [NSManagedObjectID],
@@ -366,6 +374,10 @@ enum ConversationRollupBoundedReader {
         newestDate.name = "newestDate"
         newestDate.expression = NSExpression(forFunction: "max:", arguments: [NSExpression(forKeyPath: "internalDate")])
         newestDate.expressionResultType = .dateAttributeType
+        let messageCount = NSExpressionDescription()
+        messageCount.name = "messageCount"
+        messageCount.expression = NSExpression(forFunction: "count:", arguments: [NSExpression(forKeyPath: "senderEmail")])
+        messageCount.expressionResultType = .integer64AttributeType
         let request = NSFetchRequest<NSDictionary>(entityName: "Message")
         request.resultType = .dictionaryResultType
         request.predicate = excludingPredicate(
@@ -373,7 +385,7 @@ enum ConversationRollupBoundedReader {
             excluded
         )
         request.propertiesToGroupBy = ["senderEmail", "senderName"]
-        request.propertiesToFetch = ["senderEmail", "senderName", newestDate]
+        request.propertiesToFetch = ["senderEmail", "senderName", newestDate, messageCount]
         return try context.fetch(request)
     }
 

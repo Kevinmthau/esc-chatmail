@@ -108,6 +108,9 @@ final class ConversationRollupBoundedReaderTests: XCTestCase {
         XCTAssertEqual(bounded.snapshot, walked.snapshot, "snapshot", file: file, line: line)
         XCTAssertEqual(bounded.senders.senderEmails, walked.senders.senderEmails, "sender addresses", file: file, line: line)
         XCTAssertEqual(
+            bounded.senders.messageCountsByEmail, walked.senders.messageCountsByEmail, "message counts", file: file, line: line
+        )
+        XCTAssertEqual(
             bounded.senders.headerDisplayNamesByEmail,
             walked.senders.headerDisplayNamesByEmail,
             "header names",
