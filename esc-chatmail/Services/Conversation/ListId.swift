@@ -126,10 +126,14 @@ struct ParsedListId: Equatable, Sendable {
     /// Whether the List-Id opens with a machine token (Mailchimp's
     /// "d90192af1525703adec3d3919.657565.list-id.mcsv.net"), so that shown as a
     /// title it names nothing. The parts of "offers.example.com" are words.
+    ///
+    /// Mailchimp and Brevo, on Brevo's own domain and on its customers', put a
+    /// "list-id" label after the token. The label is what tells there: a stored
+    /// List-Id is lowercased, so Brevo's base64 can no longer be decoded.
     static func isMachineToken(_ listId: String?) -> Bool {
         guard let labels = listId?.split(separator: "."), let first = labels.first else { return false }
         return isOpaqueIdentifierKey(alphanumericKey(String(first)))
-            || isKnownProviderIdentifierLabel(at: labels.startIndex, in: labels)
+            || labels.dropFirst().contains("list-id")
     }
 
     private static func isKnownProviderIdentifierLabel(
