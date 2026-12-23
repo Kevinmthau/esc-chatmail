@@ -20,7 +20,7 @@ final class AttachmentGridEchoHostedTests: XCTestCase {
                                userDefaults: UserDefaults(suiteName: "GridEcho.\(UUID().uuidString)")!,
                                clearConversationCaches: {}, cleanupDownloads: {}, resetCoreDataStore: {}, clearAttachmentCache: {})
         let downloader = AttachmentDownloader(apiClient: MockGmailAPIClient(), coreDataStack: coreDataStack)
-        let dependencies = Dependencies(coreDataStack: coreDataStack, keychainService: MockKeychainService(),
+        let dependencies = Dependencies(coreDataStack: coreDataStack,
                                         authSession: auth, tokenManager: token,
                                         gmailAPIClient: GmailAPIClient(tokenManager: token), attachmentDownloader: downloader)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

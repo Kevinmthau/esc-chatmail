@@ -24,8 +24,4 @@ actor StaticRemoteConfigProvider: RemoteConfigProvider {
     func isEnabled(_ flag: RemoteConfigFlag) async -> Bool {
         flags[flag] ?? true
     }
-
-    func setEnabled(_ flag: RemoteConfigFlag, _ isEnabled: Bool) {
-        flags[flag] = isEnabled
-    }
 }

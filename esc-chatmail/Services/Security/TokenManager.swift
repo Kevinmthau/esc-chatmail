@@ -185,7 +185,6 @@ final class TokenManager: ObservableObject, TokenManagerProtocol, @unchecked Sen
     @MainActor static let shared: TokenManager = TokenManager()
 
     @MainActor @Published var isRefreshing = false
-    @MainActor @Published var lastRefreshError: Error?
 
     let keychainService: KeychainServiceProtocol
     private let authSession: AuthSession
@@ -407,7 +406,6 @@ final class TokenManager: ObservableObject, TokenManagerProtocol, @unchecked Sen
 
             await MainActor.run {
                 self.isRefreshing = true
-                self.lastRefreshError = nil
             }
 
             return try await self.performTokenRefresh(

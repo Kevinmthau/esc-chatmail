@@ -35,12 +35,6 @@ final class AppNetworkMonitor: NetworkMonitorProtocol {
         self.queue = DispatchQueue(label: "com.esc-chatmail.NetworkMonitor", qos: .utility)
     }
 
-    /// Testable initializer
-    init(monitor: NWPathMonitor, queue: DispatchQueue) {
-        self.monitor = monitor
-        self.queue = queue
-    }
-
     func start() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }

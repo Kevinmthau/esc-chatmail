@@ -110,7 +110,7 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         try await waitUntil { await slots.occupancy().waiting == 1 }
 
         waiting.cancel()
-        let outcome = await withDeadline(seconds: 5) { await waiting.result }
+        let outcome = await withSoftTimeout(seconds: 5) { await waiting.result }
 
         let result = try XCTUnwrap(outcome, "the cancelled wait did not end")
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
@@ -240,7 +240,7 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         try await waitUntil { await started.isSet }
         run.cancel()
 
-        let outcome = await withDeadline(seconds: 5) { await run.result }
+        let outcome = await withSoftTimeout(seconds: 5) { await run.result }
 
         let result = try XCTUnwrap(outcome, "the cancelled run did not end")
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
@@ -276,7 +276,7 @@ final class AttachmentDownloadSlotsTests: XCTestCase {
         try await waitUntil { await started.isSet }
         run.cancel()
 
-        let outcome = await withDeadline(seconds: 5) { await run.result }
+        let outcome = await withSoftTimeout(seconds: 5) { await run.result }
 
         let result = try XCTUnwrap(outcome, "the cancelled run did not end")
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }

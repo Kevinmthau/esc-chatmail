@@ -143,7 +143,6 @@ func makeMacComposeFieldModel(coordinator: MockOutboundMessageCoordinator) -> Co
     let stack = CoreDataStack(persistentContainerForTesting: TestCoreDataStack().persistentContainer)
     let base = Dependencies(
         coreDataStack: stack,
-        keychainService: MockKeychainService(),
         outboundMessageCoordinator: coordinator
     ).makeComposeDependencies()
     let cards = [("Bob", "bob@example.com"), ("Friend", "friend@example.com")].map { name, email in

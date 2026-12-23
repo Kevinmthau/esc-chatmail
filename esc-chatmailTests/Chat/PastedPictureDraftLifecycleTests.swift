@@ -48,7 +48,7 @@ import CoreData
                                clearConversationCaches: {}, cleanupDownloads: {}, resetCoreDataStore: {}, clearAttachmentCache: {})
         auth.isAuthenticated = true
         auth.userEmail = "fixture@example.invalid"
-        let deps = Dependencies(coreDataStack: core, keychainService: keychain, authSession: auth, tokenManager: token,
+        let deps = Dependencies(coreDataStack: core, authSession: auth, tokenManager: token,
                                 gmailAPIClient: GmailAPIClient(tokenManager: token, session: StubURLProtocol.makeSession()),
                                 contactsResolver: NobodyContactsResolver())
         let context = deps.viewContext

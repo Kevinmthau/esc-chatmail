@@ -223,8 +223,8 @@ final class AuthSessionTests: XCTestCase {
     // The four removal paths run one body, in one order, inside quiescence
     // (`AuthSession.removeAccountState`; architecture review 2026-11, invariant-enforcement#1):
     // every step of it is recorded, from the drain of the outbound sends to the downloads'
-    // cleanup, then the destructive cleanup. The session, the account's sync defaults, the
-    // sign-in flag and the continuation state are read at the Google sign-out (all still there)
+    // cleanup, then the destructive cleanup. The session, the account's sync defaults and
+    // the continuation state are read at the Google sign-out (all still there)
     // and at the sweep in the body (all gone), which pins their clears between the two: the sweep
     // must run after `isAuthenticated` is false. The disconnect's token is captured between the
     // drains and the Google sign-out, and revoked once the cleanup's answer is known and before
@@ -242,8 +242,8 @@ final class AuthSessionTests: XCTestCase {
             "pending-retries-reset(held)",
             "sync-storage-reset",
             "participant-caches-cleared(held)",
-            "google-sign-out[signed-in, sync-defaults, sign-in-flag, continuation]",
-            "sweep[signed-out, no-sync-defaults, no-sign-in-flag, no-continuation]",
+            "google-sign-out[signed-in, sync-defaults, continuation]",
+            "sweep[signed-out, no-sync-defaults, no-continuation]",
             "conversation-caches-cleared",
             "alias-caches-invalidated(held)",
             "downloads-cleaned(held)",
@@ -257,7 +257,6 @@ final class AuthSessionTests: XCTestCase {
             // What the body clears, set before it runs. `BackgroundSyncStateManager`'s key is
             // private, so it is spelled out.
             defaults.set(Date(), forKey: SyncConfig.lastSuccessfulSyncTimeKey)
-            defaults.set(true, forKey: "hasCompletedSignIn")
             defaults.set(Data([1]), forKey: "backgroundSync.continuationState")
             let outbound = OutboundTaskRegistry(admissionOpen: true)
             let reservation = try XCTUnwrap(outbound.reserve())
@@ -275,7 +274,6 @@ final class AuthSessionTests: XCTestCase {
                 [
                     holder.session?.isAuthenticated == true ? "signed-in" : "signed-out",
                     defaults.object(forKey: SyncConfig.lastSuccessfulSyncTimeKey) != nil ? "sync-defaults" : "no-sync-defaults",
-                    defaults.bool(forKey: "hasCompletedSignIn") ? "sign-in-flag" : "no-sign-in-flag",
                     defaults.object(forKey: "backgroundSync.continuationState") != nil ? "continuation" : "no-continuation",
                 ].joined(separator: ", ")
             }
@@ -366,19 +364,6 @@ final class AuthSessionTests: XCTestCase {
                 "\(path): \(events)"
             )
         }
-    }
-
-    func testWithFreshToken_reusesSingleInjectedTokenManagerInstance() async throws {
-        let factory = AuthSessionTokenManagerFactory()
-        let session = makeAuthSession(tokenManagerProvider: { factory.makeDistinctTokenManager() })
-
-        let firstToken = try await session.withFreshToken()
-        let secondToken = try await session.withFreshToken()
-
-        XCTAssertEqual(firstToken, "token-1")
-        XCTAssertEqual(secondToken, "token-1")
-        XCTAssertEqual(factory.createdManagers.count, 1)
-        XCTAssertEqual(factory.createdManagers.first?.getCurrentTokenCallCount, 2)
     }
 
     func testNormalizedLoginHint_trimsWhitespace() {
@@ -2155,7 +2140,6 @@ final class AuthSessionTests: XCTestCase {
 
     func testRestorePreviousSignInResumesMarkedCleanupWithoutGoogleSession() async throws {
         let defaults = makeDefaults()
-        defaults.set(true, forKey: "hasCompletedSignIn")
         defaults.set(2, forKey: SyncConfig.consecutiveFailuresKey)
         let keychain = MockKeychainService()
         keychain.preloadStrings([
@@ -2189,7 +2173,6 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertFalse(
             keychain.exists(for: KeychainService.Key.localStoreResetRequired.rawValue)
         )
-        XCTAssertNil(defaults.object(forKey: "hasCompletedSignIn"))
         XCTAssertNil(defaults.object(forKey: SyncConfig.consecutiveFailuresKey))
         XCTAssertTrue(cleanup.storeReset)
         XCTAssertTrue(cleanup.conversationCachesCleared)
@@ -3744,7 +3727,6 @@ final class AuthSessionTests: XCTestCase {
         defaults.set(["old-message"], forKey: SyncConfig.persistentFailedIdsKey)
         defaults.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastSuccessfulSyncTimeKey)
         defaults.set(Date().timeIntervalSince1970, forKey: SyncConfig.lastReconciliationTimeKey)
-        defaults.set(true, forKey: "hasCompletedSignIn")
         let tokenManager = MockTokenManager()
         let keychain = MockKeychainService()
         keychain.preloadStrings([
@@ -3784,7 +3766,6 @@ final class AuthSessionTests: XCTestCase {
             defaults.object(forKey: SyncConfig.lastReconciliationTimeKey),
             "A failed remote revocation must still have completed the local account-scoped defaults clear"
         )
-        XCTAssertNil(defaults.object(forKey: "hasCompletedSignIn"))
         XCTAssertEqual(tokenManager.clearTokensCallCount, 1)
         XCTAssertFalse(keychain.exists(for: KeychainService.Key.googleUserEmail.rawValue))
         XCTAssertTrue(cleanup.storeReset)
@@ -5329,18 +5310,6 @@ private final class AuthSessionSequencedInteractiveSignInGate {
 }
 
 @MainActor
-private final class AuthSessionTokenManagerFactory: @unchecked Sendable {
-    private(set) var createdManagers: [MockTokenManager] = []
-
-    func makeDistinctTokenManager() -> TokenManagerProtocol {
-        let manager = MockTokenManager()
-        manager.currentToken = "token-\(createdManagers.count + 1)"
-        createdManagers.append(manager)
-        return manager
-    }
-}
-
-@MainActor
 private final class TokenManagerProvider: @unchecked Sendable {
     var tokenManager: TokenManager!
 }
@@ -5470,11 +5439,4 @@ private final class EmailReadFailingKeychain: KeychainServiceProtocol {
         return try base.loadString(for: key)
     }
 
-    func saveCodable<T: Codable>(_ object: T, for key: String, withAccess access: KeychainService.AccessLevel) throws {
-        try base.saveCodable(object, for: key, withAccess: access)
-    }
-
-    func loadCodable<T: Codable>(_ type: T.Type, for key: String) throws -> T {
-        try base.loadCodable(type, for: key)
-    }
 }

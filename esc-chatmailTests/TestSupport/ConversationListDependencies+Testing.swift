@@ -126,8 +126,6 @@ extension ConversationListDependencies {
         return MessagingDependencies(
             makeMessageActions: { messageActions },
             makeOutboundMessageCoordinator: shared.makeOutboundMessageCoordinator,
-            makeOutboundReplyContextBuilder: shared.makeOutboundReplyContextBuilder,
-            makeComposeForwardModeContextBuilder: shared.makeComposeForwardModeContextBuilder,
             makeOutboundAttachmentContextBuilder: shared.makeOutboundAttachmentContextBuilder
         )
     }

@@ -840,7 +840,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             }
             return restoredUser.restoreOutcome
         }
-        publishAuthenticatedSession(user, recordsCompletedSignIn: false)
+        publishAuthenticatedSession(user)
         await pendingActionAuthenticationDidRecover()
         return .authenticated
     }
@@ -888,7 +888,7 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
             }
             await syncRunCoordinator.endQuiescence()
             releasedQuiescence = true
-            publishAuthenticatedSession(user, recordsCompletedSignIn: true)
+            publishAuthenticatedSession(user)
             await pendingActionAuthenticationDidRecover()
         } catch {
             if !releasedQuiescence {
@@ -1290,12 +1290,6 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         if let disconnectError {
             throw disconnectError
         }
-    }
-
-    nonisolated func withFreshToken() async throws -> String {
-        // Delegate to TokenManager for centralized token management
-        let tokenManager = await MainActor.run { self.tokenManager }
-        return try await tokenManager.getCurrentToken()
     }
 
     nonisolated static func normalizedLoginHint(_ value: String?) -> String? {
@@ -1719,17 +1713,11 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         return grantedScopes.contains(GoogleConfig.gmailModifyScope)
     }
 
-    private func publishAuthenticatedSession(
-        _ user: GIDGoogleUser,
-        recordsCompletedSignIn: Bool
-    ) {
+    private func publishAuthenticatedSession(_ user: GIDGoogleUser) {
         currentUser = user
         userEmail = user.profile?.email
         userName = user.profile?.name
         accessToken = user.accessToken.tokenString
-        if recordsCompletedSignIn {
-            userDefaults.set(true, forKey: "hasCompletedSignIn")
-        }
         requiresReauthentication = false
         heldAccount = nil
         isAuthenticated = true
@@ -1791,7 +1779,6 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
 
         signOutGoogleSession()
         clearAuthState()
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
         clearAccountScopedSyncDefaults()
         // Every caller concludes signed out with credentials cleared, so any
         // pending BGTask request is the same perpetual no-op wake sign-out
@@ -2143,8 +2130,6 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
         // account's sync strikes or its "we synced recently" timestamps.
         clearAccountScopedSyncDefaults()
 
-        // Clear the sign-in flag
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
         BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
         // Disarm pending background sync wakes. This runs after
         // isAuthenticated is false and inside quiescence, so neither the
@@ -2206,7 +2191,6 @@ final class AuthSession: ObservableObject, @unchecked Sendable {
 
         signOutGoogleSession()
         clearAuthState()
-        userDefaults.removeObject(forKey: "hasCompletedSignIn")
         clearAccountScopedSyncDefaults()
         BackgroundSyncStateManager.clearContinuationState(in: userDefaults)
         cancelBackgroundTaskRequests()

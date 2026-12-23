@@ -8,16 +8,6 @@ protocol RetryStrategy: Sendable {
     var maxDelay: TimeInterval { get }
 
     func shouldRetry(error: Error, attempt: Int) -> Bool
-    func delay(forAttempt attempt: Int) -> TimeInterval
-}
-
-// MARK: - Default Implementation
-
-extension RetryStrategy {
-    func delay(forAttempt attempt: Int) -> TimeInterval {
-        let delay = initialDelay * pow(2.0, Double(attempt))
-        return min(delay, maxDelay)
-    }
 }
 
 // MARK: - Network Retry Strategy

@@ -176,11 +176,6 @@ final class MockKeychainService: KeychainServiceProtocol, @unchecked Sendable {
         let data = try JSONEncoder().encode(object)
         try save(data, for: key, withAccess: access)
     }
-
-    func loadCodable<T: Codable>(_ type: T.Type, for key: String) throws -> T {
-        let data = try load(for: key)
-        return try JSONDecoder().decode(type, from: data)
-    }
 }
 
 // MARK: - Test Helpers

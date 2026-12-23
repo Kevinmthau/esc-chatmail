@@ -15,7 +15,6 @@ struct FreshInstallHandler {
 
     private static let installationKey = "AppInstallationID"
     private static let installTimestampKey = SyncConfig.mailboxStartTimestampKey
-    private static let isFreshInstallKey = "isFreshInstall"
 
     /// Consecutive indeterminate keychain reads, accumulated across bootstrap
     /// retries. Static because AppStartupBootstrap constructs a fresh handler
@@ -145,7 +144,6 @@ struct FreshInstallHandler {
         // (`SyncConfig.mailboxStartsAtNextSignInKey`).
         userDefaults.set(true, forKey: SyncConfig.mailboxStartsAtNextSignInKey)
         userDefaults.set(newID, forKey: Self.installationKey)
-        userDefaults.set(true, forKey: Self.isFreshInstallKey)
         userDefaults.synchronize()
 
         Log.debug("Install timestamp recorded: \(installTimestamp) (\(Date()))", category: .auth)
@@ -155,7 +153,6 @@ struct FreshInstallHandler {
             Log.warning("UserDefaults write failed, retrying...", category: .auth)
             userDefaults.set(installTimestamp, forKey: Self.installTimestampKey)
             userDefaults.set(newID, forKey: Self.installationKey)
-            userDefaults.set(true, forKey: Self.isFreshInstallKey)
             userDefaults.synchronize()
         }
 

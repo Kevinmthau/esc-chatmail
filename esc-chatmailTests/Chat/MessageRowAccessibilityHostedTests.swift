@@ -564,7 +564,6 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
             let tokenManager = MockTokenManager()
             dependencies = Dependencies(
                 coreDataStack: coreDataStack,
-                keychainService: MockKeychainService(),
                 authSession: AuthSession(
                     tokenManagerProvider: { MockTokenManager() },
                     keychainService: MockKeychainService(),

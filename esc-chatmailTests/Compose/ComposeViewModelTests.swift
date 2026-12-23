@@ -158,7 +158,6 @@ final class ComposeViewModelTests: XCTestCase {
         let tokenManager = MockTokenManager()
         let dependencies = Dependencies(
             coreDataStack: stack,
-            keychainService: MockKeychainService(),
             authSession: makeTestAuthSession(),
             tokenManager: tokenManager,
             gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),

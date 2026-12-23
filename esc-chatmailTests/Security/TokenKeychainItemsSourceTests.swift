@@ -14,8 +14,8 @@ final class TokenKeychainItemsSourceTests: XCTestCase {
     private static let tokenKeys = ["googleAccessToken", "googleRefreshToken"]
 
     // Revert-check: fails if `TokenManager.adoptTokens(access:expirationDate:ifCacheEpochMatches:)`
-    // saves the token again (`keychainService.saveCodable(…, for: KeychainService.Key.googleAccessToken.rawValue, …)`),
-    // or if `getCurrentToken` reads the item again (`loadCodable(…, for: KeychainService.Key.googleAccessToken.rawValue)`).
+    // saves the token again (`keychainService.save(…, for: KeychainService.Key.googleAccessToken.rawValue, …)`),
+    // or if `getCurrentToken` reads the item again (`load(for: KeychainService.Key.googleAccessToken.rawValue)`).
     // Also fails if `AuthSession.swift` names a key the probe's way outside the probe's own
     // list (a `for key in [KeychainService.Key.googleAccessToken, .googleRefreshToken,]` loop
     // that writes both items, say), which an allowance by line text alone let through.

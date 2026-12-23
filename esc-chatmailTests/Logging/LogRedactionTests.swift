@@ -325,8 +325,8 @@ final class LogRedactionTests: XCTestCase {
     /// attachment's is its Gmail ID. A raw `\(path)` no longer compiles in a warning; this
     /// keeps the two files off `unredacted:` for a name too.
     ///
-    /// Revert-check: put `FileSystemErrorHandler.createDirectory(atPath:)`'s warning back
-    /// on `\(unredacted: path)` and this fails.
+    /// Revert-check: put `FileSystemErrorHandler.createDirectory(at:)`'s warning back
+    /// on `\(unredacted: url.path)` and this fails.
     func testFileOperationWarnings_nameFilesOnlyByHash() throws {
         let files = [
             "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift",
@@ -345,7 +345,7 @@ final class LogRedactionTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(warnings, 9, "Every warning of the two files was read")
+        XCTAssertEqual(warnings, 5, "Every warning of the two files was read")
     }
 
     /// Revert-check: fails if `logStatements` reads one line at a time again (the value on
@@ -553,7 +553,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/CoreData/CoreDataRecoveryHandler.swift|Log.info(\"Created backup before store reset: \\(backupURL.path)\", category: .coreData)",
         "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.debug(\"  - Detail: \\(detailedError.localizedDescription)\", category: .coreData)",
         "esc-chatmail/Services/EmailDOM/ParsedEmail.swift|Log.diagnostic( .htmlPreview, level: .debug, \"ParsedEmailProvider event=parse-failure message=\\(key.messageId) sourceSignature=\\(key.sourceSignature) duration=\\(String(format: \"%.3f\", duration))s failures=\\(parseFailureCount)\", category: .ui )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to get file size for \\(url.lastPathComponent)\", category: category)",
         "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to list contents of \\(url.lastPathComponent)\", category: category)",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): no canonical content\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): sourceKind=\\(content.sourceKind.rawValue) sourceLocation=\\(content.sourceLocation.rawValue) hasHTML=\\(content.hasHTMLSource)\", category: .ui )",

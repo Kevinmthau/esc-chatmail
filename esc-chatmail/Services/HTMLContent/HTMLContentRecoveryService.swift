@@ -268,8 +268,8 @@ actor HTMLContentRecoveryService: HTMLContentRecovering {
     }
 
     /// Races an already-registered recovery task against its deadline and the
-    /// caller's cancellation. Unlike `withDeadline`, ownership of `task`
-    /// remains with the actor so a later account transition can still drain it.
+    /// caller's cancellation. Ownership of `task` remains with the actor so a
+    /// later account transition can still drain it.
     private nonisolated static func awaitResult(
         of task: Task<RecoveryAttemptResult, Never>,
         timeout: TimeInterval

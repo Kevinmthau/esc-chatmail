@@ -168,9 +168,4 @@ extension GmailAPIClient {
         // cannot establish whether Gmail committed the request.
         return !ConnectionErrorDetector.isPreTransmissionError(error)
     }
-
-    /// Archives messages by removing the INBOX label.
-    nonisolated func archiveMessages(ids: [String]) async throws {
-        try await batchModify(ids: ids, removeLabelIds: ["INBOX"])
-    }
 }

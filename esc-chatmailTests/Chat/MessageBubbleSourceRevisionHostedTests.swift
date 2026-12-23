@@ -46,7 +46,6 @@ final class MessageBubbleSourceRevisionHostedTests: XCTestCase {
         let tokenManager = MockTokenManager()
         let dependencies = Dependencies(
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-            keychainService: MockKeychainService(),
             authSession: AuthSession(
                 tokenManagerProvider: { MockTokenManager() },
                 keychainService: MockKeychainService(),

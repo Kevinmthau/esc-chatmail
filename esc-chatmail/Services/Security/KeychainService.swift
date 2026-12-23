@@ -6,7 +6,6 @@ enum KeychainError: LocalizedError {
     case unhandledError(status: OSStatus)
     case unexpectedData
     case itemNotFound
-    case duplicateItem
     case invalidParameters
 
     var errorDescription: String? {
@@ -17,8 +16,6 @@ enum KeychainError: LocalizedError {
             return "Unexpected data format in keychain"
         case .itemNotFound:
             return "Item not found in keychain"
-        case .duplicateItem:
-            return "Item already exists in keychain"
         case .invalidParameters:
             return "Invalid keychain parameters"
         }
@@ -35,8 +32,6 @@ protocol KeychainServiceProtocol {
     func clearAll() throws
     func saveString(_ string: String, for key: String, withAccess access: KeychainService.AccessLevel) throws
     func loadString(for key: String) throws -> String
-    func saveCodable<T: Codable>(_ object: T, for key: String, withAccess access: KeychainService.AccessLevel) throws
-    func loadCodable<T: Codable>(_ type: T.Type, for key: String) throws -> T
 }
 
 // MARK: - Keychain Service Implementation
@@ -44,29 +39,19 @@ final class KeychainService: KeychainServiceProtocol {
     static let shared = KeychainService()
 
     private let service: String
-    private let accessGroup: String?
     private let itemOperations: KeychainItemOperations
 
     // MARK: - Access Levels
     enum AccessLevel: Equatable {
-        case whenUnlocked
         case whenUnlockedThisDeviceOnly
-        case afterFirstUnlock
         case afterFirstUnlockThisDeviceOnly
-        case whenPasscodeSetThisDeviceOnly
 
         var attribute: String {
             switch self {
-            case .whenUnlocked:
-                return kSecAttrAccessibleWhenUnlocked as String
             case .whenUnlockedThisDeviceOnly:
                 return kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
-            case .afterFirstUnlock:
-                return kSecAttrAccessibleAfterFirstUnlock as String
             case .afterFirstUnlockThisDeviceOnly:
                 return kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
-            case .whenPasscodeSetThisDeviceOnly:
-                return kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly as String
             }
         }
     }
@@ -96,11 +81,9 @@ final class KeychainService: KeychainServiceProtocol {
     // MARK: - Initialization
     init(
         service: String? = nil,
-        accessGroup: String? = nil,
         itemOperations: KeychainItemOperations = .system
     ) {
         self.service = service ?? Bundle.main.bundleIdentifier ?? "com.esc.inboxchat"
-        self.accessGroup = accessGroup
         self.itemOperations = itemOperations
     }
 
@@ -185,9 +168,8 @@ final class KeychainService: KeychainServiceProtocol {
     }
 
     func clearAll() throws {
-        // Clear all keychain items for this service. Unlike `baseQuery(for:)`,
-        // this sets no access group, so it matches the service's items in any
-        // group.
+        // Clear all keychain items for this service. The query sets no access
+        // group, so it matches the service's items in any group.
         let query = serviceQuery()
 
         let status = itemOperations.delete(query as CFDictionary)
@@ -198,24 +180,6 @@ final class KeychainService: KeychainServiceProtocol {
         default:
             throw KeychainError.unhandledError(status: status)
         }
-    }
-
-    // MARK: - Typed Convenience Methods
-
-    func save(_ data: Data, for key: Key, withAccess access: AccessLevel = .whenUnlockedThisDeviceOnly) throws {
-        try save(data, for: key.rawValue, withAccess: access)
-    }
-
-    func load(for key: Key) throws -> Data {
-        try load(for: key.rawValue)
-    }
-
-    func delete(for key: Key) throws {
-        try delete(for: key.rawValue)
-    }
-
-    func exists(for key: Key) -> Bool {
-        exists(for: key.rawValue)
     }
 
     // MARK: - Private Helpers
@@ -242,10 +206,6 @@ final class KeychainService: KeychainServiceProtocol {
     private func baseQuery(for key: String) -> [String: Any] {
         var query = serviceQuery()
         query[kSecAttrAccount as String] = key
-
-        if let accessGroup = accessGroup {
-            query[kSecAttrAccessGroup as String] = accessGroup
-        }
 
         return query
     }

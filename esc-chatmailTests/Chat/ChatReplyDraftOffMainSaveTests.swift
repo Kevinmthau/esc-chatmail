@@ -817,7 +817,6 @@ final class ChatReplyDraftOffMainSaveTests: XCTestCase {
         let tokenManager = MockTokenManager()
         let dependencies = Dependencies(
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-            keychainService: MockKeychainService(),
             authSession: authSession,
             tokenManager: tokenManager,
             gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),

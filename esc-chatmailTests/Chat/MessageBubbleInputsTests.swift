@@ -154,7 +154,6 @@ final class MessageBubbleInputsTests: XCTestCase {
         let coreDataStack = CoreDataStack(persistentContainerForTesting: stack.persistentContainer)
         let dependencies = Dependencies(
             coreDataStack: coreDataStack,
-            keychainService: MockKeychainService(),
             authSession: AuthSession(tokenManagerProvider: { MockTokenManager() }, keychainService: MockKeychainService(),
                 userDefaults: UserDefaults(suiteName: "bubble-mac-\(UUID().uuidString)")!,
                 clearConversationCaches: {}, cleanupDownloads: {}, resetCoreDataStore: {}, clearAttachmentCache: {}),

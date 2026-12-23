@@ -41,47 +41,13 @@ struct GoogleConfig {
         return value
     }
 
-    /// Indicates whether all required Google configuration is present
-    static var isConfigured: Bool {
-        return optionalConfig("GOOGLE_CLIENT_ID") != nil &&
-               optionalConfig("GOOGLE_API_KEY") != nil &&
-               optionalConfig("GOOGLE_PROJECT_NUMBER") != nil &&
-               optionalConfig("GOOGLE_PROJECT_ID") != nil &&
-               optionalConfig("GOOGLE_REDIRECT_URI") != nil
-    }
-
-    /// Returns a list of missing configuration keys (for error display)
-    static var missingKeys: [String] {
-        var missing: [String] = []
-        if optionalConfig("GOOGLE_CLIENT_ID") == nil { missing.append("GOOGLE_CLIENT_ID") }
-        if optionalConfig("GOOGLE_API_KEY") == nil { missing.append("GOOGLE_API_KEY") }
-        if optionalConfig("GOOGLE_PROJECT_NUMBER") == nil { missing.append("GOOGLE_PROJECT_NUMBER") }
-        if optionalConfig("GOOGLE_PROJECT_ID") == nil { missing.append("GOOGLE_PROJECT_ID") }
-        if optionalConfig("GOOGLE_REDIRECT_URI") == nil { missing.append("GOOGLE_REDIRECT_URI") }
-        return missing
-    }
-
     static let clientId: String = requiredConfig("GOOGLE_CLIENT_ID")
-    static let apiKey: String = requiredConfig("GOOGLE_API_KEY")
-    static let projectNumber: String = requiredConfig("GOOGLE_PROJECT_NUMBER")
-    static let projectId: String = requiredConfig("GOOGLE_PROJECT_ID")
-    static let redirectURI: String = requiredConfig("GOOGLE_REDIRECT_URI")
-
-    /// Base OIDC scopes granted during sign-in.
-    static let baseScopes = [
-        "openid",
-        "email",
-        "profile"
-    ]
 
     /// Gmail API scope required for sync and message actions.
     static let gmailModifyScope = "https://www.googleapis.com/auth/gmail.modify"
 
     /// Scopes requested in addition to base profile scopes.
     static let additionalScopes = [gmailModifyScope]
-
-    /// Full scope set tracked in token metadata.
-    static let scopes = baseScopes + additionalScopes
 }
 
 // MARK: - Sync Configuration
@@ -138,15 +104,6 @@ struct SyncConfig {
     /// Unmeasured: chosen so ordinary newsletters (tens to a few hundred KB)
     /// never wait, while a batch of multi-megabyte bodies is not derived six at once.
     static let oversizedPreparationBodyBytes = 1_048_576
-
-    /// Delay before retrying failed message fetches (in seconds)
-    static let retryDelaySeconds: UInt64 = 1_000_000_000
-
-    /// Timeout for individual message fetch operations (in seconds)
-    static let messageFetchTimeout: TimeInterval = 15.0
-
-    /// Timeout for batch operations (in seconds)
-    static let batchOperationTimeout: TimeInterval = 60.0
 
     /// Maximum number of consecutive sync failures before advancing historyId anyway
     /// This prevents sync from getting permanently stuck on unfetchable messages
@@ -419,23 +376,8 @@ struct CacheConfig {
     /// Maximum items in profile photo cache
     static let photoCacheSize = 500
 
-    /// Maximum items in HTML content cache
-    static let htmlCacheSize = 1000
-
     /// Time-to-live for cached profile photos (24 hours)
     static let photoCacheTTL: TimeInterval = 86400
-
-    /// Time-to-live for disk image cache (7 days)
-    static let diskImageCacheTTL: TimeInterval = 604800
-
-    /// Maximum disk cache size in bytes (100 MB)
-    static let maxDiskCacheSize: Int = 100 * 1024 * 1024
-
-    /// Maximum memory cache size for thumbnails in bytes (50 MB)
-    static let maxThumbnailCacheSize: Int = 50 * 1024 * 1024
-
-    /// Maximum memory cache size for full images in bytes (100 MB)
-    static let maxFullImageCacheSize: Int = 100 * 1024 * 1024
 }
 
 // MARK: - Attachment Configuration

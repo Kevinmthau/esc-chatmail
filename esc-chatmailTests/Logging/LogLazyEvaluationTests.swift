@@ -9,7 +9,7 @@ final class LogLazyEvaluationTests: XCTestCase {
     /// configuration the test run uses.
     ///
     /// Revert-check: the `@autoclosure () -> String` type of the `message`
-    /// parameter of `Log.log(level:message:category:error:file:function:line:)`
+    /// parameter of `Log.log(level:message:category:error:file:line:)`
     /// and its `message()` evaluation after the level and category guards;
     /// restoring the eager `String` parameter evaluates the counter closure
     /// and fails this test.

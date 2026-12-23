@@ -650,4 +650,3 @@ final class MessageFetcher: @unchecked Sendable {
         return baseDelay + jitter
     }
 }
-// Note: withTimeout function is defined in GmailAPIClient.swift
