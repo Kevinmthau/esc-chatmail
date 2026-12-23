@@ -168,7 +168,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
     }
 
     /// The test above cannot see a read of the standard defaults, or a `removeObject` of a key
-    /// they do not hold, so the four files on the incremental path are also pinned from their
+    /// they do not hold, so the five files on the incremental path are also pinned from their
     /// source: none may name `UserDefaults.standard` in code. A default argument spelled
     /// `.standard` is how production gets it and is not matched.
     ///
@@ -186,8 +186,11 @@ final class IncrementalSyncCursorTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("esc-chatmail/Services/Sync", isDirectory: true)
+        // `PagedSyncListingAttempt.swift` is the page loop history recovery shares with
+        // initial sync: it reads no defaults, and must not start to.
         let files = [
             "IncrementalSyncOrchestrator.swift",
+            "PagedSyncListingAttempt.swift",
             "SyncReconciliation.swift",
             "SyncTimeCalculator.swift",
             "Phases/ReconciliationPhase.swift"
@@ -1687,9 +1690,9 @@ final class IncrementalSyncCursorTests: XCTestCase {
     ///
     /// Revert-check: the re-tracking after a failed
     /// `updateRollupsForModifiedConversations` in a page's save
-    /// (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the recovery's
-    /// `pageCompletion` in `IncrementalSyncOrchestrator.performHistoryRecoverySync`
-    /// asks for).
+    /// (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the page
+    /// completion of `PagedSyncListingAttempt.listRemainingPages` asks for,
+    /// for the recovery as for initial sync).
     /// Without it the final save skips the conversation and `hasInbox` stays
     /// true.
     @MainActor
@@ -3826,12 +3829,13 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// what it had not saved and advances, in the save that clears the
     /// window and its progress, to the first attempt's pre-scan watermark.
     ///
-    /// Revert-check: drop the `recoveryWindowCheckpointStore.stageFreeze`
-    /// call from the recovery page completion in
-    /// `IncrementalSyncOrchestrator.performHistoryRecoverySync` and the
-    /// second run lists and fetches "r1" and "r2" again.
+    /// Revert-check: drop the `windowCheckpointStore.stageFreeze` call from
+    /// the page completion of `PagedSyncListingAttempt.listRemainingPages`
+    /// and the second run lists and fetches "r1" and "r2" again.
     /// Revert-check: advance to `profile.historyId` in place of
-    /// `cursorHistoryId` there and the cursor is "8888".
+    /// `cursorHistoryId` in
+    /// `IncrementalSyncOrchestrator.performHistoryRecoverySync` and the
+    /// cursor is "8888".
     @MainActor
     func testCancelledRecoveryResumesFromStagedPageTokenWithoutRefetchingSavedPages() async throws {
         apiClient.listHistoryError = APIError.historyIdExpired
@@ -3909,10 +3913,13 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// watermark (sync-engine#5).
     ///
     /// Revert-check: use `listedResult` alone in place of
-    /// `prior?.merging(into: listedResult)` in `performHistoryRecoverySync`
-    /// and the resumed recovery advances to "7777" with "r1" never stored.
-    /// Drop the held branch's `progress: .heldCompletion(…)` and the held
-    /// window has no progress and the third attempt lists both pages again.
+    /// `prior?.merging(into: listedResult)` in
+    /// `PagedSyncListingAttempt.listRemainingPages` and the resumed recovery
+    /// advances to "7777" with "r1" never stored. Drop the
+    /// `progress: .heldCompletion(…)` of
+    /// `PagedSyncListingAttempt.stageHeldCompletion` and the held window has
+    /// no progress and the third attempt lists both pages again; so it does
+    /// with `listRemainingPages`' early return for an ended listing removed.
     @MainActor
     func testRecoveryFailureBeforeAKillHoldsTheResumedRecovery() async throws {
         apiClient.listHistoryError = APIError.historyIdExpired
@@ -3998,8 +4005,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     /// advanced past "r1", which was never stored (the review of sync-engine#5).
     ///
     /// Revert-check: stage `.heldCompletion` whatever `failuresReachedTheLedger` says in
-    /// `performHistoryRecoverySync`'s held branch (the second attempt lists nothing and
-    /// advances to "7777").
+    /// `PagedSyncListingAttempt.stageHeldCompletion` (the second attempt lists nothing
+    /// and advances to "7777").
     @MainActor
     func testHeldRecoveryWhoseFailuresWereNotStaged_listsItsWindowAgain() async throws {
         apiClient.listHistoryError = APIError.historyIdExpired
@@ -4186,8 +4193,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
     ///
     /// Revert-check: remove `SyncContextPageObjectRelease.release` from a
     /// page's save (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the
-    /// recovery page completion asks for) and all 12 recovered messages stay
-    /// realized.
+    /// page completion of `PagedSyncListingAttempt.listRemainingPages` asks
+    /// for) and all 12 recovered messages stay realized.
     @MainActor
     func testRecoveryReleasesEachSavedPageFromTheSyncContext() async throws {
         apiClient.listHistoryError = APIError.historyIdExpired

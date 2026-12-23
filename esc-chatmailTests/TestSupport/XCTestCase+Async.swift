@@ -19,6 +19,36 @@ extension XCTestCase {
         return true
     }
 
+    /// Polls `condition` until it holds or `timeout` elapses, and returns whether it held:
+    /// the shared wait for a suite that cannot await the task of the work it waits for.
+    ///
+    /// The condition is asked first, then once more after the deadline. A loop that tested
+    /// the deadline before the condition, with no last check, failed a condition that
+    /// already held whenever a stalled runner woke the test after its deadline; the private
+    /// copies of this loop had that fault fixed in 33 places at once (2026-10-20), and one
+    /// written since had it again. The condition runs on the caller's actor (`isolation`),
+    /// as it did in each suite's private copy, so a `@MainActor` test reads main-actor state
+    /// in it directly.
+    ///
+    /// The default bound is generous on purpose: a passing test returns as soon as the
+    /// condition holds, and CI's runners stall for seconds at a time. Pass a shorter
+    /// `timeout` only where the bound itself is what the test asserts.
+    ///
+    /// Assert the answer, with what was waited for: `XCTAssertTrue(held, "the cache stored…")`.
+    func pollUntil(
+        timeout: TimeInterval = 30,
+        pollIntervalNanoseconds: UInt64 = 5_000_000,
+        isolation: isolated (any Actor)? = #isolation,
+        _ condition: () async throws -> Bool
+    ) async rethrows -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if try await condition() { return true }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+        return try await condition()
+    }
+
     /// Waits for an async operation to complete within a timeout.
     /// - Parameters:
     ///   - timeout: Maximum time to wait (default: 5 seconds)

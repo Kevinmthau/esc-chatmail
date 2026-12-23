@@ -32,11 +32,12 @@ Only replace those values if you intentionally want to build against a different
 - **xcconfig files**: Store build-time configuration values outside of code
 - **Info.plist**: References configuration values using `$(VARIABLE_NAME)`
 - **Constants.swift**: Reads values from Info.plist at runtime
-- **Git**: `Debug.xcconfig` and `Release.xcconfig` are tracked on purpose — they hold public OAuth client identifiers, not secrets. User credentials and tokens are never committed; they live in the Keychain
+- **Git**: `Debug.xcconfig` and `Release.xcconfig` are tracked on purpose — they hold public OAuth client identifiers, not secrets. User credentials and tokens are never committed: the account's address lives in the Keychain, the session in GoogleSignIn's own Keychain item, and the access token in memory
 
 ### Keychain Service
 The `KeychainService` provides centralized, secure storage for:
-- OAuth tokens
+- The signed-in account's address (the app's own keys for OAuth tokens are only deleted
+  now, never written: see Token Manager below)
 - User credentials
 - Installation IDs
 - Sensitive preferences
@@ -50,15 +51,18 @@ Features:
 ### Token Manager
 The `TokenManager` handles OAuth token lifecycle:
 - Automatic token refresh before expiration
-- Exponential backoff for retry logic
+- Retries a failed refresh up to three times with exponential backoff
 - Thread-safe token access
 - Integration with Google Sign-In
 
 Features:
-- Prevents multiple simultaneous refresh attempts
+- Prevents multiple simultaneous refresh attempts (`TokenRefreshCoordinator`)
 - Handles network errors gracefully
 - Maintains token freshness
-- Secure storage in Keychain
+- Keeps the access token in memory only. Its cache is the only copy the app holds:
+  nothing writes a token to the Keychain, where GoogleSignIn's own item holds the
+  session across launches, and a cold cache refreshes. The full rules are in
+  `docs/contracts/account-boundary.md`.
 
 ## Usage Examples
 
@@ -75,13 +79,20 @@ let token = try await tokenManager.getCurrentToken()
 ```
 
 ### Making Authenticated API Calls
+Make Gmail calls through `GmailAPIClient`, never with a token of your own: its
+`authenticatedRequest` gets the token, and its retry engine is the only place that
+answers a 401.
+
 ```swift
-// TokenManager automatically handles refresh
-let token = try await tokenManager.withTokenRetry { token in
-    // Make API call with token
-    return try await performAPICall(token: token)
-}
+let profile = try await GmailAPIClient.shared.getProfile()
 ```
+
+A 401 is answered with `refreshToken(rejecting:)`, never with plain
+`refreshToken()`: it asks Google again where GoogleSignIn hands back the token
+Gmail has just rejected. It can still return that token, and the client then sends
+nothing more with it. Do not write a retry wrapper around a token: `messages.send`
+in particular is not idempotent and keeps at most one refresh-and-resend, inside
+the client.
 
 ## Security Best Practices
 

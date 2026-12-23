@@ -269,10 +269,12 @@ final class ConversationManager: Sendable {
     }
 
     /// Merges duplicate ACTIVE conversations with same participantHash.
+    /// `loadExcluded` is required, as it is on the merger: see
+    /// `ConversationMerger.mergeActiveConversationDuplicates`.
     @discardableResult
     func mergeActiveConversationDuplicates(
         in context: NSManagedObjectContext,
-        loadExcluded: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
+        loadExcluded: @escaping @Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool
     ) async -> Set<NSManagedObjectID>? {
         await merger.mergeActiveConversationDuplicates(in: context, loadExcluded: loadExcluded)
     }

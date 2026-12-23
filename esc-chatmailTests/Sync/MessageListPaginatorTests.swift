@@ -410,6 +410,57 @@ final class MessageListPaginatorTests: XCTestCase {
         XCTAssertEqual(pages.last?.persistenceFailedIds, ["bad-save"])
         XCTAssertEqual(pages.last?.resolvedTrackedIds, ["t-ok"])
     }
+
+    /// The fraction initial sync and history recovery both scale into their
+    /// progress bars: an unfinished listing is measured against what is
+    /// listed so far and one more page, and stays below 1 however far it has
+    /// come; an ended one is measured against what it listed, and alone
+    /// reaches 1. The cases are built from the page size, so tuning it does
+    /// not fail them.
+    ///
+    /// Revert-check: drop `+ SyncConfig.pagedListingPageSize` from
+    /// `PagedSyncCheckpoint.listingProgressFraction` and the first case reads
+    /// 0.98; drop its 0.98 cap (`min(1.0, progress)`) and the second reads
+    /// 0.99; add the page to an ended listing's denominator too and the last
+    /// two cases read 0.75 and a third.
+    func testListingProgressFraction_unfinishedListing_countsOneMorePageAndOnlyAnEndedOneReachesOne() {
+        let page = SyncConfig.pagedListingPageSize
+        func fraction(listed: Int, processed: Int, ended: Bool) -> Double {
+            PagedSyncCheckpoint(
+                pageIndex: 1,
+                listedCount: listed,
+                processedCount: processed,
+                successfulCount: processed,
+                failedCount: 0,
+                nextPageToken: ended ? nil : "next"
+            ).listingProgressFraction
+        }
+
+        XCTAssertEqual(
+            fraction(listed: page, processed: page, ended: false), 0.5, accuracy: 1e-9,
+            "One page listed and processed, with one more counted"
+        )
+        XCTAssertEqual(
+            fraction(listed: 99 * page, processed: 99 * page, ended: false), 0.98, accuracy: 1e-9,
+            "An unfinished listing stays below 1"
+        )
+        XCTAssertEqual(
+            fraction(listed: 0, processed: 0, ended: false), 0, accuracy: 1e-9,
+            "Nothing listed yet"
+        )
+        XCTAssertEqual(
+            fraction(listed: 0, processed: 0, ended: true), 0, accuracy: 1e-9,
+            "A listing that ended with nothing listed divides by one, not zero"
+        )
+        XCTAssertEqual(
+            fraction(listed: 3 * page, processed: 3 * page, ended: true), 1, accuracy: 1e-9,
+            "Only an ended listing reaches 1"
+        )
+        XCTAssertEqual(
+            fraction(listed: 2 * page, processed: page, ended: true), 0.5, accuracy: 1e-9,
+            "An ended listing counts no further page"
+        )
+    }
 }
 
 private actor OrderedIDCollector {

@@ -441,7 +441,7 @@ final class ConversationMergerTests: XCTestCase {
         record.conversationId = pendingID
         try saveViewContext()
 
-        await merger.mergeActiveConversationDuplicates(in: context)
+        await merger.mergeActiveConversationDuplicates(in: context, loadExcluded: DuplicateMergeExclusions.none)
 
         let conversations = try context.fetch(Conversation.fetchRequest())
         XCTAssertEqual(conversations.count, 2, "The pending-send conversation must not be merged away")
@@ -493,7 +493,7 @@ final class ConversationMergerTests: XCTestCase {
         record.conversationId = pendingID
         try saveViewContext()
 
-        await merger.mergeActiveConversationDuplicates(in: context)
+        await merger.mergeActiveConversationDuplicates(in: context, loadExcluded: DuplicateMergeExclusions.none)
 
         let conversations = try context.fetch(Conversation.fetchRequest())
         XCTAssertEqual(conversations.count, 2)
@@ -548,7 +548,7 @@ final class ConversationMergerTests: XCTestCase {
             .build(in: context)
         try saveViewContext()
 
-        await merger.mergeActiveConversationDuplicates(in: context)
+        await merger.mergeActiveConversationDuplicates(in: context, loadExcluded: DuplicateMergeExclusions.none)
 
         let verificationContext = testStack.newBackgroundContext()
         let state = try await verificationContext.perform {

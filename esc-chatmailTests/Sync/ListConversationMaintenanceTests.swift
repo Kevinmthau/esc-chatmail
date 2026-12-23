@@ -106,7 +106,10 @@ final class ListConversationMaintenanceTests: XCTestCase {
         try context.save()
 
         let merger = ConversationMerger(coreDataStack: coreDataStack)
-        await merger.mergeActiveConversationDuplicates(in: coreDataStack.newBackgroundContext())
+        await merger.mergeActiveConversationDuplicates(
+            in: coreDataStack.newBackgroundContext(),
+            loadExcluded: DuplicateMergeExclusions.none
+        )
 
         let states = try fetchConversationStates()
         XCTAssertEqual(states.count, 1)

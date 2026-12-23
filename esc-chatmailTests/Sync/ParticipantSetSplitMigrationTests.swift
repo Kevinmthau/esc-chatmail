@@ -855,7 +855,10 @@ final class ParticipantSetSplitMigrationTests: XCTestCase {
         let merger = ConversationMerger(coreDataStack: coreDataStack)
 
         await merger.removeDuplicateConversations(in: coreDataStack.newBackgroundContext())
-        _ = await merger.mergeActiveConversationDuplicates(in: coreDataStack.newBackgroundContext())
+        _ = await merger.mergeActiveConversationDuplicates(
+            in: coreDataStack.newBackgroundContext(),
+            loadExcluded: DuplicateMergeExclusions.none
+        )
 
         let states = try fetchConversationStates()
         XCTAssertEqual(states.count, 2)

@@ -151,11 +151,14 @@ struct ConversationMerger: Sendable {
     ///   since, and merged on its stored hash it became that person's chat
     ///   (contacts-person#3's review, by a probe). A contact pass gives it its
     ///   hash in place now (contacts-person#3's near-miss); a store an earlier
-    ///   build left can still hold one.
+    ///   build left can still hold one. Required, with no default: a merge is
+    ///   permanent, and a caller that left the argument out merged on the
+    ///   stored hash alone, which is the state those fixes removed. A caller
+    ///   with nothing to leave out says so.
     @discardableResult
     func mergeActiveConversationDuplicates(
         in context: NSManagedObjectContext,
-        loadExcluded: (@Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool)? = nil
+        loadExcluded: @escaping @Sendable (NSManagedObjectContext) throws -> (Conversation) -> Bool
     ) async -> Set<NSManagedObjectID>? {
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -193,7 +196,7 @@ struct ConversationMerger: Sendable {
                 pendingActionsByConversationID = try PendingAction.referencesByConversationID(
                     in: context
                 )
-                isExcluded = try loadExcluded?(context) ?? { _ in false }
+                isExcluded = try loadExcluded(context)
             } catch {
                 Log.error(
                     "Failed to fetch protected references before active conversation merge",

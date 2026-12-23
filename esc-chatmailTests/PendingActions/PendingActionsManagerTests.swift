@@ -897,8 +897,8 @@ final class PendingActionsManagerTests: XCTestCase {
 
     // Revert-check: fails if the `isWaitingForCredentialRecovery` latch loses
     // either end — the assignment in clearPendingTask's `.credentialsRevoked`
-    // arm or the `guard !isWaitingForCredentialRecovery` at the top of
-    // scheduleProcessing(): the enqueue made during revocation immediately
+    // arm or the `isWaitingForCredentialRecovery` line of `closedProcessingGate`,
+    // which scheduleProcessing() asks first: the enqueue made during revocation immediately
     // rescans, so "queued-during-reauth" executes before recovery. It equally
     // fails if authenticationDidRecover() stops clearing the latch and
     // rescanning, since the queue then never drains.
@@ -1547,9 +1547,10 @@ final class PendingActionsManagerTests: XCTestCase {
         XCTAssertTrue(try context.fetch(PendingAction.fetchRequest()).isEmpty)
     }
 
-    // Revert-check: fails if the transient gate in
-    // `PendingActionsManager.processAllPendingActions` (or `scheduleProcessing`)
-    // is removed: a foreground start or an enqueue would retry the head at once.
+    // Revert-check: fails if the transient-wait line of
+    // `PendingActionsManager.closedProcessingGate`, which `processAllPendingActions`
+    // and `scheduleProcessing` both ask, is removed: a foreground start or an
+    // enqueue would retry the head at once.
     func testTransientRetryWait_gatesDirectRequestsAndEnqueues() async throws {
         let executor = TransientFailureActionExecutor(error: APIError.serverError(500))
         let recorder = TransientRetryRecorder(blocks: true)
