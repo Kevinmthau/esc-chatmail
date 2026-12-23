@@ -208,23 +208,6 @@ actor RenderedMessageCache: MemoryWarningHandler {
         )
     }
 
-    func chatBubbleText(
-        messageId: String,
-        sourceSignature: String,
-        variantKey: RenderedMessageVariantKey,
-        producer: @escaping @Sendable () async -> RenderedMessageChatBubbleText?
-    ) async -> RenderedMessageChatBubbleText? {
-        await cachedOrProduce(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            artifactType: .chatBubbleText,
-            variantKey: variantKey,
-            lookup: { $0.chatBubbleTextByVariant[variantKey] },
-            store: { $0.chatBubbleTextByVariant[variantKey] = $1 },
-            producer: producer
-        )
-    }
-
     func cachedChatBubbleText(
         messageId: String,
         sourceSignature: String,
@@ -296,37 +279,6 @@ actor RenderedMessageCache: MemoryWarningHandler {
             store: { $0.richContentClassificationByVariant[variantKey] = $1 },
             producer: producer
         )
-    }
-
-    func cachedRichContentClassification(
-        messageId: String,
-        sourceSignature: String,
-        variantKey: RenderedMessageVariantKey
-    ) -> Bool? {
-        cachedValue(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            artifactType: .richContentClassification,
-            variantKey: variantKey,
-            lookup: { $0.richContentClassificationByVariant[variantKey] }
-        )
-    }
-
-    func storeRichContentClassification(
-        _ value: Bool,
-        messageId: String,
-        sourceSignature: String,
-        variantKey: RenderedMessageVariantKey
-    ) {
-        storeValue(
-            value,
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            artifactType: .richContentClassification,
-            variantKey: variantKey
-        ) { artifacts, value in
-            artifacts.richContentClassificationByVariant[variantKey] = value
-        }
     }
 
     func previewSource(
@@ -489,14 +441,6 @@ actor RenderedMessageCache: MemoryWarningHandler {
             variantKey: variantKey,
             lookup: { $0.snapshotMetadataByVariant[variantKey] }
         )
-    }
-
-    /// Returns the most recently rendered preview snapshot metadata for a message across all cached
-    /// source signatures and variants. Used by the full-view "Original Email" reader to show the
-    /// already-rendered preview bitmap instantly while the live WebView paints, without having to
-    /// reconstruct the exact (width/dark-mode/source-signature) snapshot cache key.
-    func latestSnapshotMetadata(messageId: String) -> RenderedMessageSnapshotMetadata? {
-        snapshotMetadataNewestFirst(messageId: messageId).first
     }
 
     /// The snapshots recorded for the message's newest source, newest first, each key once: the

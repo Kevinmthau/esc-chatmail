@@ -817,7 +817,7 @@ final class ChatBubbleTextProcessorTests: XCTestCase {
         """
 
         let extracted = TextProcessing.extractPlainText(from: html)
-        let snippet = TextSnippetCreator.createSnippet(from: extracted, maxLength: Int.max, firstSentenceOnly: false)
+        let snippet = TextSnippetCreator.createSnippet(from: extracted, maxLength: Int.max)
 
         XCTAssertEqual(snippet, "Great. Will do! Have a nice weekend!")
     }

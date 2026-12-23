@@ -70,7 +70,7 @@ struct EmailRenderQualityEvaluator {
             primaryContentHints: EmailRenderQualityHints.primaryContentHints
         ) ?? .empty
         let visibleTextSource = parsedRenderQuality?.visibleText
-            ?? renderableDocument?.plainText(preserveParagraphs: true)
+            ?? renderableDocument?.plainText()
             ?? TextProcessing.extractPlainText(from: renderableHTML)
         let visibleHTMLText = normalizedText(visibleTextSource)
         let normalizedPlainText = normalizedText(plainText ?? "")

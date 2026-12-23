@@ -498,23 +498,6 @@ class EmailNormalizer {
         return firstBareEmailMatch(in: string)?.email
     }
 
-    static func extractAllEmails(from string: String) -> [String] {
-        var emails: [String] = []
-        
-        // Split by comma to handle multiple recipients
-        let recipients = string.split(separator: ",")
-        
-        for recipient in recipients {
-            let recipientStr = String(recipient).trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if let email = extractEmail(from: recipientStr) {
-                emails.append(email)
-            }
-        }
-        
-        return emails
-    }
-    
     /// The display name of the first mailbox in an address header value: the
     /// text before the `<` that `extractEmail` read the address from, so an
     /// address inside a quoted name stays in the name (where

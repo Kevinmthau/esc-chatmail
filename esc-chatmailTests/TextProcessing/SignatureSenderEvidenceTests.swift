@@ -199,8 +199,8 @@ final class SignatureSenderEvidenceTests: XCTestCase {
     ///
     /// Revert-check: keeping the address flag outside `ScanState` fails this.
     func testDOMScan_ownAddressAboveARowGivenBack_isNoLongerASignal() throws {
-        let lines = ["See you then.", "jane@acme.example.com", "The Harbor Club of Springfield", "12 Elm St",
-                     "217-555-0100", "www.harborclub.example.com"]
+        let lines = ["See you then.", "jane@acme.example.com", "The Harbor Club of Springfield", "Northwind Traders",
+                     "Elm House", "217-555-0100", "www.harborclub.example.com"]
 
         try assertKept(lines, sender: Self.jane, lines)
     }

@@ -4,11 +4,6 @@ import Foundation
 /// Handles soft line breaks and =XX hex escapes. Whether a part is decoded at all is
 /// `TransferEncodingDecoder`'s question, never this decoder's.
 struct QuotedPrintableDecoder {
-    static func decode(_ text: String) -> String {
-        let data = decodeToData(text)
-        return String(decoding: data, as: UTF8.self)
-    }
-
     static func decodeToData(_ text: String) -> Data {
         decodeToData(Array(text.utf8))
     }

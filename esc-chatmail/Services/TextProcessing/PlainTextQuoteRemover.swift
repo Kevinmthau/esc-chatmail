@@ -337,11 +337,6 @@ enum PlainTextQuoteRemover {
         return (content, remainingQuotedRegion)
     }
 
-    /// Finds the earliest match of any quote indicator pattern
-    private static func findEarliestPatternMatch(in text: String) -> Int {
-        return findEarliestPatternMatchWithAttribution(in: text).0
-    }
-
     /// Finds the earliest match of any quote indicator pattern, returning both index and attribution.
     /// `skipsPatternsMissingTheirLiteral` is false only in the test that shows the
     /// `requiredLiteralByPattern` shortcut changes no answer.

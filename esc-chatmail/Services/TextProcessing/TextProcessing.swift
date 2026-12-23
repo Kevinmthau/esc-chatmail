@@ -51,7 +51,7 @@ enum TextProcessing {
                     return visible
                 }
             }
-            let text = document.plainText(preserveParagraphs: true, divsAsLineBreaks: true)
+            let text = document.plainText(divsAsLineBreaks: true)
             if !text.isEmpty {
                 return skippingHidden ? "" : text
             }

@@ -428,7 +428,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
     private func waitForSnapshot(messageID: String) async -> RenderedMessageSnapshotMetadata? {
         let deadline = Date().addingTimeInterval(20)
         repeat {
-            if let snapshot = await RenderedMessageCache.shared.latestSnapshotMetadata(messageId: messageID) {
+            if let snapshot = await RenderedMessageCache.shared.snapshotMetadataNewestFirst(messageId: messageID).first {
                 return snapshot
             }
             try? await Task.sleep(nanoseconds: 10_000_000)

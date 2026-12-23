@@ -51,7 +51,6 @@ enum MessagePreviewText {
         let snippet = TextSnippetCreator.createSnippet(
             from: text,
             maxLength: Int.max,
-            firstSentenceOnly: false,
             sender: .unknown
         )
         return nonEmpty(snippet)

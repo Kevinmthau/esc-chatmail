@@ -444,39 +444,7 @@ final class HTMLContentLoader {
         return result ?? HTMLLoadResult(html: nil, source: .notFound)
     }
 
-    /// Loads canonical HTML content without preview/full-message wrapping.
-    /// Chat newsletter previews use this to derive native cards from the original message content
-    /// instead of scaling the full email DOM inside the thread list.
-    func loadCanonicalHTML(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String? = nil,
-        allowRecovery: Bool = true
-    ) async -> String? {
-        await loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery
-        )?.html
-    }
-
     /// Loads typed canonical content without applying preview/full-message presentation wrappers.
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String? = nil,
-        allowRecovery: Bool = true
-    ) async -> CanonicalEmailContent? {
-        await loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery,
-            expectedAccountGeneration: nil
-        )
-    }
-
     func loadCanonicalEmailContent(
         messageId: String,
         bodyStorageURI: String?,

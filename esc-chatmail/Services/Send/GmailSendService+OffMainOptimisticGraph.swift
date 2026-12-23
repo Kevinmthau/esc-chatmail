@@ -136,7 +136,6 @@ extension GmailSendService {
         let cleanedSnippet = EmailTextProcessor.createCleanSnippet(
             from: request.body,
             maxLength: Int.max,
-            firstSentenceOnly: false,
             sender: .unknown
         )
 

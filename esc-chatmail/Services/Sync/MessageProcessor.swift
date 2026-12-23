@@ -22,7 +22,6 @@ class MessageProcessor: @unchecked Sendable {
     /// Unmeasured; the review's number.
     static let embeddedHTMLProbeFetchBudget = 8
 
-    private let emailTextProcessor = EmailTextProcessor.self
     private let emailNormalizer = EmailNormalizer.self
     private let previewClassifier: EmailPreviewClassifier
     private let fetchAttachmentData: @Sendable (_ messageId: String, _ attachmentId: String) async throws -> Data
@@ -245,7 +244,6 @@ class MessageProcessor: @unchecked Sendable {
         // Sender patterns - strong indicators
         case senderNoreply = "sender_noreply"
         case senderNewsletter = "sender_newsletter"
-        case senderMarketing = "sender_marketing"
 
         // Sender patterns - weak indicators
         case senderNotifications = "sender_notifications"

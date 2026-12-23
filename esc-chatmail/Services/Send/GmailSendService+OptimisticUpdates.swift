@@ -381,7 +381,6 @@ extension GmailSendService {
         let cleanedSnippet = EmailTextProcessor.createCleanSnippet(
             from: body,
             maxLength: Int.max,
-            firstSentenceOnly: false,
             sender: .unknown
         )
         let gmThreadId = threadId ?? ""

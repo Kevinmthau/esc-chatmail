@@ -88,7 +88,7 @@ struct ParsedEmail: Equatable, Sendable {
         return ParsedEmailRenderQualityFacts(
             renderableHTML: renderableHTML,
             metrics: renderableMetrics,
-            visibleText: document.renderablePlainText(preserveParagraphs: true),
+            visibleText: document.renderablePlainText(),
             hiddenPrimaryContentCount: document.hiddenPrimaryContentCount(
                 primaryContentHints: EmailRenderQualityHints.primaryContentHints
             )
@@ -109,7 +109,7 @@ struct ParsedEmail: Equatable, Sendable {
         return ParsedEmail(
             key: ParsedEmailKey(messageId: messageId, sourceSignature: sourceSignature),
             canonicalHTML: canonicalHTML,
-            plainText: document.plainText(preserveParagraphs: true),
+            plainText: document.plainText(),
             previewPlainText: document.previewPlainText(),
             referencedInlineContentIDs: document.referencedInlineContentIDs(),
             htmlMetrics: EmailDocumentHTMLMetrics(classificationHTML: canonicalHTML),
@@ -269,22 +269,6 @@ extension ParsedEmailProviding {
         )
     }
 
-    func parsedEmail(
-        messageId: String,
-        sourceSignature: String,
-        canonicalHTML: String,
-        includeRenderQuality: Bool,
-        expectedAccountGeneration: ParsedEmailAccountGeneration?
-    ) async -> ParsedEmail? {
-        await parsedEmail(
-            messageId: messageId,
-            sourceSignature: sourceSignature,
-            canonicalHTML: canonicalHTML,
-            includeRenderQuality: includeRenderQuality,
-            includePreviewImages: false,
-            expectedAccountGeneration: expectedAccountGeneration
-        )
-    }
 }
 
 /// Parses received HTML into `ParsedEmail` facts and keeps them, keyed by message and source

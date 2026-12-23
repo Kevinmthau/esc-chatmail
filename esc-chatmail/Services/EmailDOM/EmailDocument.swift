@@ -28,12 +28,6 @@ struct EmailDocumentHTMLMetrics: Equatable, Sendable {
     let tableCount: Int
     let linkCount: Int
 
-    init(imageCount: Int, tableCount: Int, linkCount: Int) {
-        self.imageCount = imageCount
-        self.tableCount = tableCount
-        self.linkCount = linkCount
-    }
-
     init(classificationHTML html: String) {
         let lowercasedHTML = html.lowercased()
         self.imageCount = Self.countOccurrences(of: "<img", in: lowercasedHTML)
@@ -96,36 +90,15 @@ final class EmailDocument {
         }
     }
 
-    // MARK: - HTML output
-
-    /// Renders the full document HTML (including `<html><head><body>` wrappers
-    /// that SwiftSoup may have synthesized).
-    func outerHTML() -> String {
-        (try? document.outerHtml()) ?? ""
-    }
-
-    /// Renders just the body's inner HTML. Use this when the caller passed in
-    /// a fragment (no `<html>` wrapper) and wants a fragment back.
-    func bodyInnerHTML() -> String {
-        guard let body = document.body() else {
-            return outerHTML()
-        }
-        return (try? body.html()) ?? ""
-    }
-
     // MARK: - Plain text
 
     /// Returns plain text extracted from the document. SwiftSoup handles
     /// `<br>`, block elements, list items and whitespace collapsing.
-    /// If `preserveParagraphs` is true, block-level boundaries are emitted as
-    /// `\n\n`; otherwise SwiftSoup's default single-space joining is used.
+    /// Block-level boundaries are emitted as `\n\n`.
     /// `divsAsLineBreaks` keeps Gmail-style line-per-div HTML compatible with
     /// downstream email line unwrapping.
-    func plainText(preserveParagraphs: Bool = true, divsAsLineBreaks: Bool = false) -> String {
-        guard preserveParagraphs else {
-            return (try? document.text()) ?? ""
-        }
-        return EmailDOMTextExtractor.paragraphAwareText(
+    func plainText(divsAsLineBreaks: Bool = false) -> String {
+        EmailDOMTextExtractor.paragraphAwareText(
             from: document,
             divsAsLineBreaks: divsAsLineBreaks
         )
@@ -269,7 +242,7 @@ final class EmailDocument {
                 primaryContentHints: primaryContentHints
             ),
             footerLineRatio: Self.footerLineRatio(
-                in: plainText(preserveParagraphs: true),
+                in: plainText(),
                 hints: footerLineHints
             )
         )
@@ -282,16 +255,11 @@ final class EmailDocument {
         )
     }
 
-    func renderablePlainText(preserveParagraphs: Bool = true) -> String {
-        let text = EmailDOMTextExtractor.paragraphAwareText(
+    func renderablePlainText() -> String {
+        EmailDOMTextExtractor.paragraphAwareText(
             from: document,
             skipping: isNonRenderableContentElement
         )
-        guard !preserveParagraphs else {
-            return text
-        }
-        return RegexSanitizer.replace(in: text, regex: RegexSanitizer.whitespaceRunRegex, with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func renderableQualityMetrics(
@@ -314,18 +282,9 @@ final class EmailDocument {
                 primaryContentHints: primaryContentHints
             ),
             footerLineRatio: Self.footerLineRatio(
-                in: renderablePlainText(preserveParagraphs: true),
+                in: renderablePlainText(),
                 hints: footerLineHints
             )
-        )
-    }
-
-    func htmlMetrics() -> EmailDocumentHTMLMetrics {
-        let bodyRoot = document.body() ?? document
-        return EmailDocumentHTMLMetrics(
-            imageCount: selectedElements("img", root: bodyRoot).count,
-            tableCount: selectedElements("table", root: bodyRoot).count,
-            linkCount: selectedElements("a[href]", root: bodyRoot).count
         )
     }
 

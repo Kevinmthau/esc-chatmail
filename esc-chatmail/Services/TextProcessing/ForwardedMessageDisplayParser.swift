@@ -123,10 +123,6 @@ enum ForwardedMessageDisplayParser {
         )
     }
 
-    static func parseOutgoingForward(from text: String?) -> ForwardedMessageDisplayContent? {
-        parseForward(from: text)
-    }
-
     /// The forwarded message's own text, the header lines left out. Nil when `text` is not a
     /// forward. An empty string is a forward whose body is empty: the Forward sheet must not
     /// fall back to the whole block, headers included.
@@ -413,7 +409,6 @@ enum ForwardedMessageDisplayParser {
         let snippet = TextSnippetCreator.createSnippet(
             from: body,
             maxLength: 180,
-            firstSentenceOnly: false,
             sender: .unknown
         )
 

@@ -67,10 +67,9 @@ extension PlainTextSignatureRemover {
 extension TextSnippetCreator {
     static func createSnippet(
         from text: String?,
-        maxLength: Int = 5000,
-        firstSentenceOnly: Bool = false
+        maxLength: Int = 5000
     ) -> String {
-        createSnippet(from: text, maxLength: maxLength, firstSentenceOnly: firstSentenceOnly, sender: .unknown)
+        createSnippet(from: text, maxLength: maxLength, sender: .unknown)
     }
 }
 

@@ -20,7 +20,6 @@ private struct MessageUpdateResult {
     let shouldInvalidateRenderedContent: Bool
     let htmlSourceDidChange: Bool
     let changedHTMLSourceSignature: String?
-    let participantDisplayNameUpdateEmails: [String]
     let participantDisplayNameUpdateConversationIDs: Set<NSManagedObjectID>
     /// The conversations a consumed send echo touched, which the run must roll
     /// up (`consumeRemoteCommittedSendMutation`).
@@ -175,7 +174,6 @@ extension MessagePersister {
                     shouldInvalidateRenderedContent: false,
                     htmlSourceDidChange: false,
                     changedHTMLSourceSignature: nil,
-                    participantDisplayNameUpdateEmails: [],
                     participantDisplayNameUpdateConversationIDs: []
                 )
             }
@@ -188,7 +186,6 @@ extension MessagePersister {
                     shouldInvalidateRenderedContent: false,
                     htmlSourceDidChange: false,
                     changedHTMLSourceSignature: nil,
-                    participantDisplayNameUpdateEmails: [],
                     participantDisplayNameUpdateConversationIDs: []
                 )
             }
@@ -248,7 +245,6 @@ extension MessagePersister {
                         shouldInvalidateRenderedContent: false,
                         htmlSourceDidChange: false,
                         changedHTMLSourceSignature: nil,
-                        participantDisplayNameUpdateEmails: [],
                         participantDisplayNameUpdateConversationIDs: []
                     )
                 }
@@ -284,7 +280,6 @@ extension MessagePersister {
                     shouldInvalidateRenderedContent: false,
                     htmlSourceDidChange: false,
                     changedHTMLSourceSignature: nil,
-                    participantDisplayNameUpdateEmails: [],
                     participantDisplayNameUpdateConversationIDs: []
                 )
             }
@@ -683,7 +678,6 @@ extension MessagePersister {
                     verdictInputs.sender != previousVerdictInputs.sender,
                 htmlSourceDidChange: htmlSourceSignatureChanged,
                 changedHTMLSourceSignature: htmlSourceSignatureChanged ? incomingHTMLSourceSignature : nil,
-                participantDisplayNameUpdateEmails: displayNameUpdateEmails,
                 participantDisplayNameUpdateConversationIDs: displayNameUpdateConversationIDs,
                 echoConversationIDs: echoConversationIDs
             )

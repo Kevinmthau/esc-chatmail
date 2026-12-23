@@ -267,7 +267,4 @@ extension MimeBuilder {
         return range.lowerBound..<end
     }
 
-    static func base64UrlEncode(_ data: Data) -> String {
-        data.base64UrlEncodedString()
-    }
 }
