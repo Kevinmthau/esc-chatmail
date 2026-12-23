@@ -307,10 +307,11 @@ final class SignatureSenderEvidenceTests: XCTestCase {
             let lines = ["The forms are attached.", "Thanks,", note, "212-555-0142", "jane@acme.example.com", "www.example.com"]
             XCTAssertTrue(try kept(lines, sender: Self.jane).contains(note), note)
         }
-        let bold = "<div>The forms are attached.<br>Thanks,<br><b>Bring the blue folder</b><br>212-555-0142<br>" +
-            "jane@acme.example.com<br>www.example.com</div>"
+        // A row of its own, which is what makes bold text a banner line.
+        let bold = ["The forms are attached.", "Thanks,", "<b>See you Monday at noon</b>", "212-555-0142",
+                    "jane@acme.example.com", "www.example.com"].map { "<div>\($0)</div>" }.joined()
         let snippet = MessageProcessor.deriveHTMLCleanedSnippet(from: bold, sender: Self.jane)
-        XCTAssertTrue(snippet?.contains("Bring the blue folder") == true, snippet ?? "nil")
+        XCTAssertTrue(snippet?.contains("See you Monday at noon") == true, snippet ?? "nil")
     }
 
     /// The address row by itself, with a floor and with a ZIP+4.
