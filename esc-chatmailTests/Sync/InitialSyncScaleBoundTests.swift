@@ -190,8 +190,8 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     ///
     /// Revert-check: remove `SyncContextPageObjectRelease.release` from a
     /// page's save (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the
-    /// initial-sync page completion asks for) and every message of the run stays
-    /// realized in the context.
+    /// page completion of `PagedSyncListingAttempt.listRemainingPages` asks
+    /// for) and every message of the run stays realized in the context.
     @MainActor
     func testPerformSync_releasesEachSavedPageFromTheSyncContext() async throws {
         UserDefaults.standard.set(Date().timeIntervalSince1970 - 3600, forKey: "installTimestamp")
@@ -216,9 +216,9 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     /// attempt fetches only what it had not saved, and advances to the
     /// watermark the first attempt took before listing, not its own.
     ///
-    /// Revert-check: drop `try await stageProgress(page)` from the page
-    /// completion in `InitialSyncOrchestrator.fetchAndProcessMessages` and
-    /// the second attempt lists and fetches "m1" and "m2" again.
+    /// Revert-check: drop the `windowCheckpointStore.stageFreeze` call from
+    /// the page completion of `PagedSyncListingAttempt.listRemainingPages`
+    /// and the second attempt lists and fetches "m1" and "m2" again.
     /// Revert-check: advance to `profile.historyId` in place of
     /// `cursorHistoryId` in `performSync` and the cursor is "history-900".
     @MainActor
@@ -350,10 +350,12 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     ///
     /// Revert-check: use `listedResult` alone in place of
     /// `prior?.merging(into: listedResult)` in
-    /// `InitialSyncOrchestrator.performSync` and the resumed attempt
-    /// advances the cursor past "m1", which was never stored. Drop the held
-    /// branch's `progress: .heldCompletion(…)` and the held window has no
-    /// progress and the third attempt lists both pages again.
+    /// `PagedSyncListingAttempt.listRemainingPages` and the resumed attempt
+    /// advances the cursor past "m1", which was never stored. Drop the
+    /// `progress: .heldCompletion(…)` of
+    /// `PagedSyncListingAttempt.stageHeldCompletion` and the held window has
+    /// no progress and the third attempt lists both pages again; so it does
+    /// with `listRemainingPages`' early return for an ended listing removed.
     @MainActor
     func testPerformSync_failureOnFirstPageKillResume_cursorStaysFrozen() async throws {
         UserDefaults.standard.set(Date().timeIntervalSince1970 - 3600, forKey: "installTimestamp")
@@ -417,7 +419,7 @@ final class InitialSyncScaleBoundTests: XCTestCase {
     /// listed nothing, found no ledger row and advanced past "m1", which was never stored.
     ///
     /// Revert-check: stage `.heldCompletion` whatever `failuresReachedTheLedger` says in
-    /// `InitialSyncOrchestrator.performSync`'s held branch (the second attempt lists nothing
+    /// `PagedSyncListingAttempt.stageHeldCompletion` (the second attempt lists nothing
     /// and advances to "history-500").
     @MainActor
     func testPerformSync_heldCompletionWhoseFailuresWereNotStaged_listsTheWindowAgain() async throws {

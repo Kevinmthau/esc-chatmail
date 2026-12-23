@@ -204,43 +204,43 @@ final class InitialSyncOrchestrator {
             // again after this run's listing already resolved it.
             let deferredLedgerIds = Set(try await failureTracker.deferredMessageIds(in: context))
 
+            let attempt = PagedSyncListingAttempt(
+                listing: listing,
+                watermarkHistoryId: cursorHistoryId,
+                listingStartedAt: listingStartedAt,
+                accountEmail: profile.emailAddress,
+                windowCheckpointStore: windowCheckpointStore
+            )
+
             let messagesTimer = timing.start("fetchAndProcessMessages")
-            let result: BatchProcessingResult
-            if let prior = listing.progress, prior.isListingComplete {
-                // Killed after its last page: only the completion is left.
+            if attempt.resumesAtCompletion {
                 log.info("Initial sync listing already complete; resuming at its completion retry")
-                result = prior.completedListingResult
-            } else {
-                let prior = listing.progress
-                let watermark = cursorHistoryId
-                let windowCheckpointStore = self.windowCheckpointStore
-                let accountEmail = profile.emailAddress
-                let listedResult = try await fetchAndProcessMessages(
-                    query: listing.query,
-                    startPageToken: prior?.nextPageToken,
-                    trackedIds: deferredLedgerIds,
-                    labelIds: labelIds,
-                    runCommit: runCommit,
-                    stageProgress: { page in
-                        try await windowCheckpointStore.stageFreeze(
-                            windowStart: listing.windowStart,
-                            progress: .afterPage(
-                                page,
-                                prior: prior,
-                                watermarkHistoryId: watermark,
-                                listingStartedAt: listingStartedAt
-                            ),
-                            accountEmail: accountEmail,
-                            in: context
-                        )
-                    },
-                    progressHandler: { progress, status in
-                        // Map 0-1 to 0.2-0.85
-                        progressHandler(0.2 + progress * 0.65, status)
-                    }
-                )
-                result = prior?.merging(into: listedResult) ?? listedResult
             }
+            let result = try await attempt.listRemainingPages(
+                trackedIds: deferredLedgerIds,
+                messageFetcher: messageFetcher,
+                runCommit: runCommit,
+                progressHandler: { checkpoint in
+                    // The orchestrator is main-actor, and so is this closure, which is not `@Sendable`:
+                    // the handler is called directly, with no hop.
+                    progressHandler(
+                        // Map 0-1 to 0.2-0.85
+                        0.2 + checkpoint.listingProgressFraction * 0.65,
+                        "Processing messages... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
+                    )
+                },
+                messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
+                    // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
+                    try await messagePersister.saveMessages(
+                        messages,
+                        labelIds: labelIds,
+                        myAliases: myAliases,
+                        sendAsAliases: sendAsAliases,
+                        modificationTransaction: modificationTransaction,
+                        in: context
+                    )
+                }
+            )
             timing.finish(
                 messagesTimer,
                 detail: "processed=\(result.totalProcessed) success=\(result.successfulCount) failed=\(result.failedIds.count)"
@@ -274,21 +274,11 @@ final class InitialSyncOrchestrator {
                 stageCheckpointOrCursor: {
                     try await stageCompletionCursor(completion, in: context)
                     if completion.outcome.advancePlan?.shouldAdvance != true {
-                        // Held: the window stays, in this same final save. Its listing
-                        // is kept, ended, only where this run's failing set reached the
-                        // ledger (`PagedSyncProgress.heldCompletion`), so the retry lists
-                        // nothing, retries the ledger and advances to the first attempt's
-                        // watermark. Where it could not be staged (`hasUnstagedFailingSet`)
-                        // the window is frozen alone and listed again, as in the recovery.
-                        let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
-                        try await windowCheckpointStore.stageFreeze(
-                            windowStart: listing.windowStart,
-                            progress: failuresReachedTheLedger
-                                ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
-                                : nil,
-                            accountEmail: profile.emailAddress,
-                            in: context
-                        )
+                        // Held: the window stays, in this same final save, with its
+                        // listing kept, ended, only where this run's failing set reached
+                        // the ledger, as in the recovery
+                        // (`PagedSyncListingAttempt.stageHeldCompletion`).
+                        try await attempt.stageHeldCompletion(failureTracker: failureTracker, in: context)
                     }
                 },
                 beforeSave: {
@@ -422,60 +412,6 @@ final class InitialSyncOrchestrator {
     ) async throws {
         try await windowCheckpointStore.stageClear(in: context)
         try await messagePersister.setAccountHistoryId(historyId, in: context)
-    }
-
-    private func fetchAndProcessMessages(
-        query: String,
-        startPageToken: String?,
-        trackedIds: Set<String>,
-        labelIds: Set<String>,
-        runCommit: SyncRunCommit,
-        stageProgress: @escaping (MessageListPageProgress) async throws -> Void,
-        progressHandler: @escaping @MainActor @Sendable (Double, String) -> Void
-    ) async throws -> BatchProcessingResult {
-        let context = runCommit.context
-        let modificationTransaction = runCommit.modificationTransaction
-        return try await MessageListPaginator.fetchAndProcess(
-            query: query,
-            messageFetcher: messageFetcher,
-            trackedIds: trackedIds,
-            startPageToken: startPageToken
-        ) { checkpoint in
-            let progress = Self.streamingProgressFraction(for: checkpoint)
-            // The orchestrator is main-actor, and so is this closure, which is not `@Sendable`:
-            // the handler is called directly, with no hop.
-            progressHandler(
-                progress,
-                "Processing messages... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
-            )
-        } messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
-            // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
-            try await messagePersister.saveMessages(
-                messages,
-                labelIds: labelIds,
-                myAliases: myAliases,
-                sendAsAliases: sendAsAliases,
-                modificationTransaction: modificationTransaction,
-                in: context
-            )
-        } pageCompletion: { [runCommit] page in
-            // The page progress commits in the page's own save, so a resumed
-            // run starts after exactly the pages that were saved.
-            try await stageProgress(page)
-            // Each page's modified conversations are rolled up in its save, so
-            // an interrupted run keeps every saved page fully presentable; a
-            // failed rollup is tracked again, so a later page's claim, or the
-            // final save, rolls it up instead of leaving it as the page left it.
-            try await runCommit.saveIntermediate(.pageRollups)
-        }
-    }
-
-    nonisolated private static func streamingProgressFraction(for checkpoint: PagedSyncCheckpoint) -> Double {
-        let denominator = checkpoint.isComplete
-            ? max(checkpoint.listedCount, 1)
-            : max(checkpoint.listedCount + SyncConfig.pagedListingPageSize, 1)
-        let progress = Double(checkpoint.processedCount) / Double(denominator)
-        return min(checkpoint.isComplete ? 1.0 : 0.98, progress)
     }
 
     /// The run's completion and its staging, without the save: what `performSync`

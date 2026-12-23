@@ -21,6 +21,20 @@ struct PagedSyncCheckpoint: Equatable, Sendable {
     var isComplete: Bool {
         nextPageToken == nil
     }
+
+    /// How far the listing has come, from 0 to 1, for a progress bar. A
+    /// listing's length is not known until its last page, so an unfinished one
+    /// is measured against what is listed so far and one more page
+    /// (`SyncConfig.pagedListingPageSize`, the size `MessageListPaginator`
+    /// lists by) and stays below 1; only an ended listing reaches 1. Initial
+    /// sync and history recovery each scale it into their own share of the bar.
+    var listingProgressFraction: Double {
+        let denominator = isComplete
+            ? max(listedCount, 1)
+            : max(listedCount + SyncConfig.pagedListingPageSize, 1)
+        let progress = Double(processedCount) / Double(denominator)
+        return min(isComplete ? 1.0 : 0.98, progress)
+    }
 }
 
 /// What `MessageListPaginator` reports after each listed page is processed:

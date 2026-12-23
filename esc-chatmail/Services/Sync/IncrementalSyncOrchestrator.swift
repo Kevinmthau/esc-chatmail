@@ -1120,25 +1120,33 @@ final class IncrementalSyncOrchestrator {
             let prior = listing.progress
             let listingStartedAt = prior?.listingStartedAt ?? Date().timeIntervalSince1970
             let recoveryWindowCheckpointStore = self.recoveryWindowCheckpointStore
-            let result: BatchProcessingResult
-            if let prior, prior.isListingComplete {
+            // Listed as initial sync lists (`PagedSyncListingAttempt`): each
+            // page's progress commits in the page's own save, and the earlier
+            // attempts' failures are added to this attempt's.
+            let attempt = PagedSyncListingAttempt(
+                listing: listing,
+                watermarkHistoryId: cursorHistoryId,
+                listingStartedAt: listingStartedAt,
+                accountEmail: accountEmail,
+                windowCheckpointStore: recoveryWindowCheckpointStore
+            )
+            if attempt.resumesAtCompletion {
                 log.info("Recovery listing already complete; resuming at its deferred retry")
-                result = prior.completedListingResult
-            } else {
-                let listedResult = try await MessageListPaginator.fetchAndProcess(
-                    query: listing.query,
-                    messageFetcher: messageFetcher,
-                    trackedIds: deferredLedgerIds,
-                    startPageToken: prior?.nextPageToken
-                ) { checkpoint in
-                    let progress = 0.1 + Self.streamingRecoveryProgressFraction(for: checkpoint) * 0.7
+            }
+            let result = try await attempt.listRemainingPages(
+                trackedIds: deferredLedgerIds,
+                messageFetcher: messageFetcher,
+                runCommit: runCommit,
+                progressHandler: { checkpoint in
+                    let progress = 0.1 + checkpoint.listingProgressFraction * 0.7
                     // The orchestrator is main-actor, and so is this closure, which is not
                     // `@Sendable`: the handler is called directly, with no hop.
                     progressHandler(
                         progress,
                         "Recovering... \(checkpoint.processedCount)/\(checkpoint.listedCount)"
                     )
-                } messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
+                },
+                messageHandler: { [messagePersister, myAliases, sendAsAliases] messages in
                     // Capture dependencies strongly to prevent message loss if orchestrator is deallocated
                     try await messagePersister.saveMessages(
                         messages,
@@ -1148,27 +1156,8 @@ final class IncrementalSyncOrchestrator {
                         modificationTransaction: modificationTransaction,
                         in: context
                     )
-                } pageCompletion: { [runCommit] page in
-                    // The page progress commits in the page's own save, so a
-                    // resumed recovery starts after exactly the pages saved.
-                    try await recoveryWindowCheckpointStore.stageFreeze(
-                        windowStart: listing.windowStart,
-                        progress: .afterPage(
-                            page,
-                            prior: prior,
-                            watermarkHistoryId: cursorHistoryId,
-                            listingStartedAt: listingStartedAt
-                        ),
-                        accountEmail: accountEmail,
-                        in: context
-                    )
-                    // Each page's modified conversations are rolled up in its save
-                    // (mirrors initial sync); a failed rollup is tracked again, so a
-                    // later page's claim, or the recovery's final save, rolls it up.
-                    try await runCommit.saveIntermediate(.pageRollups)
                 }
-                result = prior?.merging(into: listedResult) ?? listedResult
-            }
+            )
 
             log.info(
                 "Recovery: processed=\(result.totalProcessed), success=\(result.successfulCount), failed=\(result.blockingFailureIds.count)"
@@ -1269,24 +1258,10 @@ final class IncrementalSyncOrchestrator {
                         )
                         try await messagePersister.setAccountHistoryId(cursorHistoryId, in: context)
                     } else {
-                        // A held recovery keeps its frozen window. Its listing is kept,
-                        // ended, only where this run's failing set reached the ledger
-                        // (`PagedSyncProgress.heldCompletion`): the retry then lists
-                        // nothing, retries the ledger and advances to the first
-                        // attempt's watermark. Where the ledger could not be read to
-                        // stage them (`hasUnstagedFailingSet`), nothing durable names
-                        // the failures, so the window is frozen alone and the retry
-                        // lists it again from its first page; this save's checkpoint
-                        // carries that across a relaunch, as the in-memory latch would not.
-                        let failuresReachedTheLedger = !(await failureTracker.hasUnstagedFailingSet)
-                        try await recoveryWindowCheckpointStore.stageFreeze(
-                            windowStart: listing.windowStart,
-                            progress: failuresReachedTheLedger
-                                ? .heldCompletion(watermarkHistoryId: cursorHistoryId, listingStartedAt: listingStartedAt)
-                                : nil,
-                            accountEmail: accountEmail,
-                            in: context
-                        )
+                        // A held recovery keeps its frozen window, with its listing
+                        // kept, ended, only where this run's failing set reached the
+                        // ledger (`PagedSyncListingAttempt.stageHeldCompletion`).
+                        try await attempt.stageHeldCompletion(failureTracker: failureTracker, in: context)
                         log.warning("Recovery had fetch failures - keeping previous historyId to retry safely")
                     }
                 },
@@ -1452,14 +1427,6 @@ final class IncrementalSyncOrchestrator {
             let newest = try context.fetch(request).first?["internalDate"] as? Date
             return newest?.timeIntervalSince1970
         }
-    }
-
-    nonisolated private static func streamingRecoveryProgressFraction(for checkpoint: PagedSyncCheckpoint) -> Double {
-        let denominator = checkpoint.isComplete
-            ? max(checkpoint.listedCount, 1)
-            : max(checkpoint.listedCount + SyncConfig.pagedListingPageSize, 1)
-        let progress = Double(checkpoint.processedCount) / Double(denominator)
-        return min(checkpoint.isComplete ? 1.0 : 0.98, progress)
     }
 
     /// Decides whether to skip label reconciliation for this sync.

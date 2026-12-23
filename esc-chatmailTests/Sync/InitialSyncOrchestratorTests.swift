@@ -126,7 +126,7 @@ final class InitialSyncOrchestratorPageDurabilityTests: XCTestCase {
     /// Revert-check: the re-tracking after a failed
     /// `updateRollupsForModifiedConversations` in a page's save
     /// (`SyncRunCommit.saveIntermediate(.pageRollups)`, which the page
-    /// completion of `InitialSyncOrchestrator.fetchAndProcessMessages` asks
+    /// completion of `PagedSyncListingAttempt.listRemainingPages` asks
     /// for). Without it the final
     /// save skips the page's conversations and the archived chat's `hasInbox`
     /// stays true.
