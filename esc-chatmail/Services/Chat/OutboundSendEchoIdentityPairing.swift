@@ -16,11 +16,13 @@ import Foundation
 ///
 /// The pairing reads one view-context change, the save that consumes the send:
 /// the optimistic rows it deleted (with the Gmail message ID their deleted
-/// mutation record names, where that record was loaded) and the user's own
-/// inserted rows whose Message-ID decodes to nothing. A record's Gmail ID pairs
-/// exactly; otherwise a change that deletes exactly one such optimistic row and
-/// inserts exactly one such echo pairs them, which is the swap's shape. Anything
-/// else pairs nothing and the rows keep their own identities, as before.
+/// mutation record names, where that record was loaded or its save's
+/// will-save was read, `VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn:)`)
+/// and the user's own inserted rows whose Message-ID decodes to nothing. A
+/// record's Gmail ID pairs exactly; otherwise a change that deletes exactly one
+/// such optimistic row and inserts exactly one such echo pairs them, which is
+/// the swap's shape. Anything else pairs nothing and the rows keep their own
+/// identities, as before.
 /// View identity only (`ChatMessageDisplayIdentity`): never key a cache or a row
 /// lookup by it.
 enum OutboundSendEchoIdentityPairing {
@@ -28,7 +30,8 @@ enum OutboundSendEchoIdentityPairing {
         /// The optimistic message ID (the row's `id`).
         let optimisticMessageID: String
         /// Gmail's message ID from the row's deleted mutation record, where the
-        /// change carried it readable.
+        /// change carried it readable or the will-save of the save that deleted
+        /// it was read (`VirtualScrollState.consumedSendEchoIDs`).
         let gmailMessageID: String?
     }
 

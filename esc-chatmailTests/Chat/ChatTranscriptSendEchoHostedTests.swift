@@ -23,6 +23,9 @@ import OSLog
 /// And where the echo is laid out taller than the reply, the transcript must still end at its
 /// end, whenever the echo comes (the second test).
 ///
+/// And where Gmail replaced the echoes' Message-IDs, two replies swapped in one save must
+/// each be paired with its own echo, which only the send records name (the third test).
+///
 /// Hygiene is the reveal suite's: a main-queue view context, `NobodyContactsResolver`, an
 /// `HTMLContentHandler` in a temporary directory, the test's own auth session, message IDs
 /// that carry a UUID, waits by wall-clock deadline, and a `MessageActions` over this test's
@@ -184,6 +187,132 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         XCTAssertLessThan(largestDistance, 2, "The transcript left its end after the echo was laid out")
     }
 
+    /// Two replies whose echoes sync stores in one save, each with the Message-ID Gmail gave it
+    /// in place of the app's, so neither echo's header names its send. Each reply's send
+    /// record is committed to its echo's Gmail message ID and deleted in that same save, as
+    /// sync's consumption does, and the mounted chat's view context holds neither the replies
+    /// nor the records, so the merge names the echoes' inserts and nothing else. The transcript
+    /// pairs each echo with its own reply by the pair its record named, read at the save's
+    /// will-save (`VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn:)`), where the swap's
+    /// shape has two rows out and two in and pairs nothing.
+    ///
+    /// This is the capture at work under what the unit tests cannot give it: the real
+    /// `ChatMessagesView`, Core Data's own automatic merge, and a save that runs on the sync
+    /// context's queue while the main thread is free. Which source paired is read from the
+    /// transcript's own diagnostic, the only place the mounted chat says it: the scroll state
+    /// is the view's own and no test can reach its rows.
+    ///
+    /// Revert-check: with the will-save sink in
+    /// `VirtualScrollState.startObservingViewContextChanges` keeping nothing, nothing is
+    /// paired and no pairing line is logged: the wait for it times out.
+    ///
+    /// HONEST SCOPE: that each bubble is the same view after the swap is not seen here. The
+    /// geometry assertions are the first test's and hold with the capture off too (measured:
+    /// two bubbles built again at the same heights move neither the content height nor the
+    /// offset); the view identity each echo's row takes from its pair is pinned on the row
+    /// models, by `VirtualScrollStateArrivalTests`' two-reply tests.
+    func testMountedTranscript_twoEchoesWithReplacedMessageIDsInOneSave_arePairedByTheirSendRecords() async throws {
+        reportTheTranscriptsDiagnosticsOnFailure()
+        // The pairing's diagnostic is an info line, and this test reads it. The teardown that
+        // call registered puts the configuration back.
+        if LoggerConfiguration.current.minimumLevel > .info {
+            LoggerConfiguration.current.minimumLevel = .info
+        }
+        let fixture = try makeFixture(messageCount: 30)
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let host = try mountInNavigationStack(
+            EchoHarness(
+                conversation: fixture.conversation,
+                viewModel: fixture.viewModel,
+                chatDependencies: fixture.chatDependencies,
+                onInitialReveal: { outcomes.append($0) }
+            )
+            .environmentObject(fixture.dependencies)
+        )
+        defer { unmount(host) }
+        await waitUntil(timeout: 10) { !outcomes.isEmpty }
+        guard case .confirmed? = outcomes.first else {
+            return XCTFail("The reveal was not confirmed: \(outcomes)")
+        }
+        let transcript = try XCTUnwrap(transcriptScrollView(in: host.view))
+
+        let firstGmailID = "send-echo-\(fixture.idSuffix)-first"
+        let secondGmailID = "send-echo-\(fixture.idSuffix)-second"
+        let first = try await storeOptimisticReply(
+            in: fixture, shownBy: transcript, restingFor: 0.5, committedTo: firstGmailID
+        )
+        let second = try await storeOptimisticReply(
+            in: fixture, shownBy: transcript, restingFor: 0.5, secondsAfterTheNewestSeeded: 120, committedTo: secondGmailID
+        )
+        // The premise, for both replies at once: the merge has nothing to name, neither a
+        // deleted reply nor a deleted record it could read the pair from.
+        let viewContext = fixture.viewContext
+        let unheld = [first.objectID, second.objectID] + [first, second].compactMap(\.recordObjectID)
+        XCTAssertEqual(unheld.count, 4)
+        await waitUntil(timeout: 5) {
+            autoreleasepool { unheld.allSatisfy { viewContext.registeredObject(for: $0) == nil } }
+        }
+        let heightBeforeEchoes = transcript.contentSize.height
+        let offsetBeforeEchoes = transcript.contentOffset.y
+
+        markTimeline("saving the echoes")
+        let sync = try await saveEchoesWithReplacedMessageIDs(of: [first, second], in: fixture)
+        markTimeline("echoes saved")
+
+        var largestHeightChange: CGFloat = 0
+        var largestOffsetChange: CGFloat = 0
+        let sampleUntil = Date().addingTimeInterval(1.0)
+        while Date() < sampleUntil {
+            sampleGeometry(of: transcript)
+            largestHeightChange = max(largestHeightChange, abs(transcript.contentSize.height - heightBeforeEchoes))
+            largestOffsetChange = max(largestOffsetChange, abs(transcript.contentOffset.y - offsetBeforeEchoes))
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        // The transcript's own word on the swap, waited for by name before anything is
+        // asserted of it: one change, two echoes, both paired by the will-save capture.
+        let conversationID = fixture.conversation.id.uuidString
+        let diagnosticsStart = self.diagnosticsStart
+        var pairingLines: [String] = []
+        await waitUntil(timeout: 10, pollIntervalNanoseconds: 100_000_000) {
+            pairingLines = Self.chatViewDiagnostics(since: diagnosticsStart).filter {
+                $0.contains("VirtualScroll paired") && $0.contains("conv=\(conversationID)")
+            }
+            return !pairingLines.isEmpty
+        }
+        let measurement = XCTAttachment(
+            string: "content height moved by at most \(largestHeightChange) pt, offset by at most \(largestOffsetChange) pt; \(pairingLines)"
+        )
+        measurement.name = "Two echoes swapped in one save"
+        measurement.lifetime = .keepAlways
+        add(measurement)
+
+        XCTAssertEqual(pairingLines.count, 1, "One change pairs both echoes: \(pairingLines)")
+        let pairingLine = pairingLines.first ?? ""
+        XCTAssertTrue(pairingLine.contains("paired 2 sync echo(es)"), pairingLine)
+        XCTAssertTrue(
+            pairingLine.contains("fromMergedRecords=0 fromWillSaveCapture=2 fromShape=0"),
+            "The pairs did not come from the will-save capture: \(pairingLine)"
+        )
+        XCTAssertLessThan(largestHeightChange, 1, "A row was laid out anew while the echoes replaced the replies")
+        XCTAssertLessThan(largestOffsetChange, 1, "The transcript scrolled while the echoes replaced the replies")
+        XCTAssertEqual(Self.distanceToBottom(of: transcript), 0, accuracy: 2)
+        // The swap did happen, and reached the transcript's store.
+        let optimisticIDs = [first.optimisticID, second.optimisticID]
+        let stored: (optimistic: Int, echoes: Int, records: Int) = try await sync.perform {
+            let request = Message.fetchRequest()
+            request.predicate = NSPredicate(format: "id IN %@", optimisticIDs)
+            let optimisticCount = try sync.count(for: request)
+            request.predicate = NSPredicate(format: "id IN %@", [firstGmailID, secondGmailID])
+            let echoCount = try sync.count(for: request)
+            let recordRequest = OutboundSendMutationRecord.fetchRequest()
+            recordRequest.predicate = NSPredicate(format: "id IN %@", optimisticIDs)
+            return (optimisticCount, echoCount, try sync.count(for: recordRequest))
+        }
+        XCTAssertEqual(stored.optimistic, 0)
+        XCTAssertEqual(stored.echoes, 2)
+        XCTAssertEqual(stored.records, 0)
+    }
+
     // MARK: - The reply and its echo
 
     private struct StoredReply {
@@ -191,6 +320,10 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         let rfcMessageID: String
         let objectID: NSManagedObjectID
         let date: Date
+        /// The reply's send record, where it was stored with one, and the Gmail message ID
+        /// that record is committed to: its echo's `Message.id`.
+        let recordObjectID: NSManagedObjectID?
+        let gmailID: String?
     }
 
     /// How far the transcript's visible bottom is above its content's end.
@@ -202,26 +335,44 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
     /// and waits until the transcript shows it, has rested at its end for `rest` with the
     /// bubble's late layout done, and the view context no longer holds the optimistic message:
     /// the premise, since a merge that deletes it then has nothing to report.
+    ///
+    /// - Parameters:
+    ///   - seconds: how long after the newest seeded message the reply is dated.
+    ///   - gmailID: where given, the reply's send record is stored with it, committed to that
+    ///     Gmail message ID as the API's success stores it, and the wait is for the view
+    ///     context to hold neither the message nor the record.
     private func storeOptimisticReply(
         in fixture: Fixture,
         shownBy transcript: UIScrollView,
-        restingFor rest: TimeInterval
+        restingFor rest: TimeInterval,
+        secondsAfterTheNewestSeeded seconds: TimeInterval = 60,
+        committedTo gmailID: String? = nil
     ) async throws -> StoredReply {
         let contentHeightBeforeReply = transcript.contentSize.height
         let optimisticID = UUID().uuidString
         let rfcMessageID = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
-        let replyDate = fixture.newestSeededDate.addingTimeInterval(60)
+        let replyDate = fixture.newestSeededDate.addingTimeInterval(seconds)
         let conversationObjectID = fixture.conversation.objectID
         let writer = fixture.stack.newBackgroundContext()
-        let optimisticObjectID = try await writer.perform {
+        let (optimisticObjectID, recordObjectID): (NSManagedObjectID, NSManagedObjectID?) = try await writer.perform {
             let conversation = try XCTUnwrap(
                 try writer.existingObject(with: conversationObjectID) as? Conversation
             )
             let message = Self.ownReply(id: optimisticID, date: replyDate, in: conversation, context: writer)
             message.messageId = rfcMessageID
             try writer.obtainPermanentIDs(for: [message])
+            var recordObjectID: NSManagedObjectID?
+            if let gmailID {
+                let record = writer.insertTestObject(OutboundSendMutationRecord.self)
+                record.id = optimisticID
+                record.conversationId = conversation.id
+                record.createdAt = replyDate
+                record.storeCommittedSend(GmailSendService.SendResult(messageId: gmailID, threadId: "send-echo-thread"))
+                try writer.obtainPermanentIDs(for: [record])
+                recordObjectID = record.objectID
+            }
             try writer.save()
-            return message.objectID
+            return (message.objectID, recordObjectID)
         }
         markTimeline("reply saved")
         await waitUntil(timeout: 10) {
@@ -241,13 +392,18 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         }
         let viewContext = fixture.viewContext
         await waitUntil(timeout: 5) {
-            autoreleasepool { viewContext.registeredObject(for: optimisticObjectID) == nil }
+            autoreleasepool {
+                viewContext.registeredObject(for: optimisticObjectID) == nil &&
+                    recordObjectID.map { viewContext.registeredObject(for: $0) == nil } != false
+            }
         }
         return StoredReply(
             optimisticID: optimisticID,
             rfcMessageID: rfcMessageID,
             objectID: optimisticObjectID,
-            date: replyDate
+            date: replyDate,
+            recordObjectID: recordObjectID,
+            gmailID: gmailID
         )
     }
 
@@ -268,6 +424,37 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             sync.delete(try sync.existingObject(with: optimisticObjectID))
             let echo = Self.ownReply(id: gmailID, date: replyDate, in: conversation, context: sync, body: body)
             echo.messageId = rfcMessageID
+            try sync.save()
+        }
+        return sync
+    }
+
+    /// Sync's save for several sends at once where Gmail replaced each Message-ID: every reply
+    /// and its committed send record out, and Gmail's copy of each in under the Gmail message
+    /// ID its record named, with a Message-ID that names no send. One save. Returns the
+    /// context that made it.
+    private func saveEchoesWithReplacedMessageIDs(
+        of replies: [StoredReply],
+        in fixture: Fixture
+    ) async throws -> NSManagedObjectContext {
+        let conversationObjectID = fixture.conversation.objectID
+        let replyObjectIDs = replies.map(\.objectID)
+        let recordObjectIDs = try replies.map { try XCTUnwrap($0.recordObjectID) }
+        let gmailIDs = try replies.map { try XCTUnwrap($0.gmailID) }
+        let dates = replies.map(\.date)
+        let replacedMessageIDs = replies.indices.map { "<CAsyntheticEcho\($0)@mail.gmail.com>" }
+        XCTAssertEqual(replacedMessageIDs.compactMap(MimeBuilder.optimisticMessageID(from:)), [], "A header names a send")
+        let sync = fixture.stack.newBackgroundContext()
+        try await sync.perform {
+            let conversation = try XCTUnwrap(
+                try sync.existingObject(with: conversationObjectID) as? Conversation
+            )
+            for index in replyObjectIDs.indices {
+                sync.delete(try sync.existingObject(with: replyObjectIDs[index]))
+                sync.delete(try sync.existingObject(with: recordObjectIDs[index]))
+                let echo = Self.ownReply(id: gmailIDs[index], date: dates[index], in: conversation, context: sync)
+                echo.messageId = replacedMessageIDs[index]
+            }
             try sync.save()
         }
         return sync

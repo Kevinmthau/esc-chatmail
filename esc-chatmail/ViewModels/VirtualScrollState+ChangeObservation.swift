@@ -1,6 +1,7 @@
 import Foundation
 import CoreData
 import Combine
+import os
 
 // MARK: - Core Data change observation and classification
 
@@ -41,6 +42,49 @@ extension VirtualScrollState {
                 return source.persistentStoreCoordinator === coordinator
             }
             .sink { _ in counter.withLock { $0 &+= 1 } }
+        }
+
+        if storeWillSaveCancellable == nil {
+            let coordinator = viewContext.persistentStoreCoordinator
+            let observedContext = viewContext
+            let box = consumedSendEchoIDs
+            let limit = Self.maxOutboundSendIdentityAliases
+            storeWillSaveCancellable = NotificationCenter.default.publisher(
+                for: .NSManagedObjectContextWillSave
+            )
+            .sink { notification in
+                // On the saving context's queue, inside its save and before its commit: the
+                // one place the send records this save deletes can be read ahead of the
+                // merge. A will-save precedes the commit and the merge follows it, where a
+                // did-save is not ordered against the merge. Values are read here, at post
+                // time, and only strings leave (`sendEchoIDs(ofRecordsDeletedIn:)`).
+                //
+                // This runs inside every save of the store by another context while the
+                // chat is open, the send's marker saves among them (inside the barrier's
+                // own save, never between it and the request). It only reads: one walk of
+                // that save's pending deletions with a type check.
+                //
+                // A sibling context's save only, never the view context's own (the list's
+                // save observer skips its own context's too): that order does not hold
+                // there. The view context's pending changes are processed, which posts the
+                // change `handleViewContextChange` hears, before its save posts will-save
+                // (the send's own reconcile deletes a committed record so,
+                // `reconcileRemoteCommittedSend`), so a pair read then comes after the
+                // change it belongs to. That change needs none: it names its own
+                // deletions, the record with them. No pairing depends on this term today,
+                // since a change that only deletes inserts no echo to pair; it keeps the
+                // box to the saves the ordering is true of, and what pins it is the box's
+                // own content after such a save (`VirtualScrollStateArrivalTests`).
+                guard let source = notification.object as? NSManagedObjectContext,
+                      source !== observedContext,
+                      let coordinator,
+                      source.persistentStoreCoordinator === coordinator else { return }
+                VirtualScrollState.keepConsumedSendEchoIDs(
+                    VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn: source),
+                    in: box,
+                    limit: limit
+                )
+            }
         }
 
         if syncCompletedCancellable == nil {
@@ -961,6 +1005,101 @@ extension VirtualScrollState {
         !SystemLabel.chatExcluded.contains(where: message.hasSystemLabel)
     }
 
+    /// Gmail message ID to optimistic message ID for every send record `context` is about
+    /// to delete that names the Gmail message its send became: the record sync matched an
+    /// echo by (`MessagePersister.remoteCommittedSendMutationResolutions`, its committed
+    /// route), which the echo's own save deletes with the optimistic row
+    /// (`consumeRemoteCommittedSendMutation`).
+    ///
+    /// Why: the transcript pairs a reply with an echo whose Message-ID Gmail replaced, and
+    /// the merge of the echo's save names neither the deleted row nor its record where the
+    /// view context holds neither, which is the usual case
+    /// (`unreportedOptimisticRowDeletions`). The pairing then went by the swap's shape, one
+    /// row out and one in, which pairs nothing for two replies swapped in one save and can
+    /// pair the wrong message where the row left in an earlier save. The record states the
+    /// pair, and its own save's will-save is where a transcript can read it in time.
+    ///
+    /// Call only on `context`'s queue, from its will-save. Fires no fault and reads no
+    /// other object: a record that is a fault is skipped, and so is one that still holds a
+    /// local marker, which names no Gmail message (`remoteCommittedGmailMessageID`; its
+    /// echo is matched by the Message-ID it kept, which gives the echo its identity
+    /// already). `MessagePersisterDispositionTests` pins against the real consume that the
+    /// record is readable there.
+    nonisolated static func sendEchoIDs(
+        ofRecordsDeletedIn context: NSManagedObjectContext
+    ) -> [String: String] {
+        var pairs: [String: String] = [:]
+        for object in context.deletedObjects {
+            guard let record = object as? OutboundSendMutationRecord,
+                  !record.isFault,
+                  let gmailMessageID = record.remoteCommittedGmailMessageID,
+                  !gmailMessageID.isEmpty,
+                  let optimisticMessageID = record.value(forKey: "id") as? String,
+                  !optimisticMessageID.isEmpty else {
+                continue
+            }
+            pairs[gmailMessageID] = optimisticMessageID
+        }
+        return pairs
+    }
+
+    /// Adds `pairs` (`sendEchoIDs(ofRecordsDeletedIn:)`) to `box`, which never holds more
+    /// than `limit`: where they do not fit, what it held is dropped first, and a save that
+    /// names more than `limit` by itself adds none. A reply whose pair was dropped pairs as
+    /// it did before the capture, by the merge's own record or the swap's shape. Called on
+    /// the saving context's queue; the lock is what the main actor's reads go through.
+    nonisolated static func keepConsumedSendEchoIDs(
+        _ pairs: [String: String],
+        in box: OSAllocatedUnfairLock<[String: String]>,
+        limit: Int
+    ) {
+        guard !pairs.isEmpty else { return }
+        box.withLock { stored in
+            if stored.count + pairs.count > limit {
+                stored.removeAll()
+            }
+            guard pairs.count <= limit else { return }
+            stored.merge(pairs) { _, new in new }
+        }
+    }
+
+    /// How many of a change's echo pairings each source gave, for the pairing's diagnostic
+    /// line. Counts only.
+    struct EchoPairSourceCounts: Equatable {
+        /// By the Gmail ID a deleted record in the merge's own change named.
+        var mergedRecords = 0
+        /// By the Gmail ID the will-save capture held (`consumedSendEchoIDs`).
+        var willSaveCapture = 0
+        /// By the swap's shape, for a row no record named.
+        var shape = 0
+    }
+
+    /// Which source gave each pair of `learned` (Gmail message ID to optimistic message
+    /// ID, `OutboundSendEchoIdentityPairing.aliases`' answer).
+    ///
+    /// - Parameters:
+    ///   - gmailMessageIDsByOptimisticID: the Gmail ID each deleted row's record named,
+    ///     from either source. A pair that is not one of these was made by the shape.
+    ///   - optimisticIDsNamedAtWillSave: the rows of it whose ID came from the will-save
+    ///     capture, the merge's change carrying no readable record of them.
+    nonisolated static func echoPairSourceCounts(
+        learned: [String: String],
+        gmailMessageIDsByOptimisticID: [String: String],
+        optimisticIDsNamedAtWillSave: Set<String>
+    ) -> EchoPairSourceCounts {
+        var counts = EchoPairSourceCounts()
+        for (gmailMessageID, optimisticID) in learned {
+            if gmailMessageIDsByOptimisticID[optimisticID] != gmailMessageID {
+                counts.shape += 1
+            } else if optimisticIDsNamedAtWillSave.contains(optimisticID) {
+                counts.willSaveCapture += 1
+            } else {
+                counts.mergedRecords += 1
+            }
+        }
+        return counts
+    }
+
     /// Learns from a change that replaced the user's optimistic reply with its
     /// sync echo which Gmail message ID the echo has, where the echo's
     /// Message-ID no longer names the send (`OutboundSendEchoIdentityPairing`
@@ -974,9 +1113,17 @@ extension VirtualScrollState {
     /// - Parameter unreportedOptimisticDeletionIDs: the optimistic rows the
     ///   change's save removed without the change naming them
     ///   (`unreportedOptimisticRowDeletions`), which is the usual way the swap
-    ///   arrives. Their records are not in the change either, so they pair by
-    ///   the swap's shape alone. No default: a caller that left them out would
+    ///   arrives. Their records are not in the change either: the Gmail ID each
+    ///   record named is taken from the will-save of the save that deleted it
+    ///   (`consumedSendEchoIDs`), and a row no record named there pairs by the
+    ///   swap's shape alone. No default: a caller that left them out would
     ///   pair only the swaps a test can make by holding the message.
+    ///
+    /// What the will-save capture does not reach: two replies whose echoes come in
+    /// two saves that both commit before the first one's merge runs. The first
+    /// change finds both rows gone (the store is asked what it has now) and pairs
+    /// its own echo exactly; the second then has no deleted row to pair, and its
+    /// echo keeps an identity of its own, as before the capture.
     ///
     /// A deleted row whose echo this change inserts with its Message-ID kept
     /// is left out of the pairing: that echo already carries the row's
@@ -1035,6 +1182,17 @@ extension VirtualScrollState {
             }
             gmailMessageIDsByOptimisticID[record.id] = gmailMessageID
         }
+        // The record of a row the change did not name is not in the change either. The
+        // save that deleted it named its Gmail message at its will-save
+        // (`consumedSendEchoIDs`), which is taken here, ahead of the pairing, so the
+        // swap's shape is left to a row no record named. A row whose record names another
+        // message than the one this change inserts is then never the shape's to pair.
+        var optimisticIDsNamedAtWillSave = Set<String>()
+        for (gmailMessageID, optimisticID) in consumedSendEchoIDs.withLock({ $0 })
+            where gmailMessageIDsByOptimisticID[optimisticID] == nil {
+            gmailMessageIDsByOptimisticID[optimisticID] = gmailMessageID
+            optimisticIDsNamedAtWillSave.insert(optimisticID)
+        }
 
         let learned = OutboundSendEchoIdentityPairing.aliases(
             deletedOptimisticRows: deletedOptimisticIDs.map {
@@ -1052,10 +1210,17 @@ extension VirtualScrollState {
             outboundSendIdentityAliases.removeAll()
         }
         outboundSendIdentityAliases.merge(learned) { _, new in new }
+        // Counts by source, so a log shows whether the will-save capture is what paired:
+        // for one reply the shape gives the same pair, and the line said nothing of which.
+        let sources = Self.echoPairSourceCounts(
+            learned: learned,
+            gmailMessageIDsByOptimisticID: gmailMessageIDsByOptimisticID,
+            optimisticIDsNamedAtWillSave: optimisticIDsNamedAtWillSave
+        )
         Log.diagnostic(
             .chatView,
             level: .info,
-            "VirtualScroll paired \(learned.count) sync echo(es) with their optimistic rows conv=\(conversationId)",
+            "VirtualScroll paired \(learned.count) sync echo(es) with their optimistic rows conv=\(conversationId) fromMergedRecords=\(sources.mergedRecords) fromWillSaveCapture=\(sources.willSaveCapture) fromShape=\(sources.shape)",
             category: .ui
         )
     }

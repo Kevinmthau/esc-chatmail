@@ -1025,6 +1025,128 @@ final class MessagePersisterDispositionTests: XCTestCase {
         XCTAssertEqual(state.chatPreviewText, authoredBody)
     }
 
+    /// What one will-save of the sync context read, as values.
+    private struct WillSaveReading: Equatable, Sendable {
+        /// `VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn:)`'s answer there.
+        let sendEchoIDs: [String: String]
+        /// Whether each send record among the pending deletions was a fault, before the
+        /// reader ran and after it.
+        let deletedRecordsWereFaultsBefore: [Bool]
+        let deletedRecordsWereFaultsAfter: [Bool]
+        /// The IDs of the messages the save inserts.
+        let insertedMessageIDs: [String]
+        /// The object-ID URIs of the messages the save deletes, read without touching a
+        /// property of them.
+        let deletedMessageObjectURIs: [String]
+    }
+
+    /// The Core Data behaviour the open chat's exact echo pairing rests on, measured against
+    /// the real consume (`consumeRemoteCommittedSendMutation`), with nothing of it faked:
+    /// when sync stores the echo of a send whose record is committed to the echo's Gmail ID,
+    /// and Gmail replaced the echo's Message-ID, the will-save of the save that carries the
+    /// echo can read the pair off the record that save deletes. The record is among the
+    /// context's pending deletions there and is no fault, so
+    /// `VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn:)` names (Gmail ID → optimistic ID)
+    /// and fires none; the echo's insert and the optimistic message's delete are in the same
+    /// save. A transcript reads this at will-save because that is posted before the commit,
+    /// and the merge follows the commit.
+    ///
+    /// The send is stored by a context of its own, as the send service stores it, so the
+    /// sync context meets the record only through the persister's own reads; and the save is
+    /// the fetch phase's batch save (`MessageFetchPhase`, `context.save()` inside `perform`),
+    /// which is where the run commits it. The observer copies values out on the saving queue
+    /// and everything is asserted after the save returns.
+    ///
+    /// Revert-check: `context.delete(record)` taken out of
+    /// `MessagePersister.consumeRemoteCommittedSendMutation` leaves nothing to read (the pair
+    /// assertion fails), and `VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn:)` answering
+    /// nothing fails it too. If this fails with both in place, the record is not readable at
+    /// will-save and the transcript's capture reads nothing: its pairing falls back to the
+    /// merge's own record and the swap's shape.
+    @MainActor
+    func testSaveMessages_echoOfACommittedSendWithAReplacedMessageID_namesItsPairAtTheSavesWillSave() async throws {
+        let persister = makePersister()
+        let optimisticID = "optimistic-will-save-pair"
+        let remoteID = "remote-will-save-pair"
+        let replacedMessageID = "<CALGRnD8synthetic@mail.gmail.com>"
+        XCTAssertNil(MimeBuilder.optimisticMessageID(from: replacedMessageID), "The fixture's header must name no send")
+        let optimisticMessageURI = try await seedOptimisticSend(
+            optimisticID: optimisticID,
+            remoteMessageID: remoteID,
+            in: coreDataStack.newBackgroundContext()
+        )
+        let echo = GmailMessageBuilder()
+            .withId(remoteID)
+            .withThreadId("remote-thread")
+            .sent()
+            .withFrom(Self.myEmail, name: "Me")
+            .withTo(["friend@example.com"])
+            .withMessageId(replacedMessageID)
+            .withBodyText("This is the full body text of the test message.")
+            .build()
+
+        let context = coreDataStack.newBackgroundContext()
+        let readings = OSAllocatedUnfairLock(initialState: [WillSaveReading]())
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NSManagedObjectContextWillSave,
+            object: context,
+            queue: nil
+        ) { notification in
+            // On the saving context's queue, inside its save: values only leave.
+            guard let saving = notification.object as? NSManagedObjectContext else { return }
+            let deletedRecords = saving.deletedObjects.compactMap { $0 as? OutboundSendMutationRecord }
+            let faultsBefore = deletedRecords.map(\.isFault)
+            let sendEchoIDs = VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn: saving)
+            let reading = WillSaveReading(
+                sendEchoIDs: sendEchoIDs,
+                deletedRecordsWereFaultsBefore: faultsBefore,
+                deletedRecordsWereFaultsAfter: deletedRecords.map(\.isFault),
+                insertedMessageIDs: saving.insertedObjects.compactMap { ($0 as? Message)?.id },
+                deletedMessageObjectURIs: saving.deletedObjects
+                    .filter { $0 is Message }
+                    .map { $0.objectID.uriRepresentation().absoluteString }
+            )
+            readings.withLock { $0.append(reading) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let report = try await persister.saveMessages([echo], myAliases: [Self.myEmail], in: context)
+        XCTAssertEqual(report.persistedIds, [remoteID])
+        XCTAssertEqual(readings.withLock { $0 }, [], "The persister saves nothing itself: the run's save point does")
+        // The fetch phase's batch save.
+        try await context.perform {
+            try context.save()
+        }
+
+        let read = readings.withLock { $0 }
+        XCTAssertEqual(read.count, 1, "One save, one will-save")
+        let reading = try XCTUnwrap(read.first)
+        XCTAssertEqual(reading.sendEchoIDs, [remoteID: optimisticID], "The consumed record names the pair at will-save")
+        XCTAssertEqual(reading.deletedRecordsWereFaultsBefore, [false], "The consumed record is realized, so reading it fires no fault")
+        XCTAssertEqual(reading.deletedRecordsWereFaultsAfter, [false])
+        XCTAssertEqual(reading.insertedMessageIDs, [remoteID], "The echo's insert is in the same save")
+        XCTAssertEqual(
+            reading.deletedMessageObjectURIs,
+            [optimisticMessageURI],
+            "The optimistic message's delete is in the same save"
+        )
+
+        let stored: (echoMessageID: String?, optimisticMessages: Int, records: Int) = try await context.perform {
+            let request = Message.fetchRequest()
+            request.predicate = MessagePredicates.id(remoteID)
+            request.fetchLimit = 1
+            let echoMessageID = try XCTUnwrap(context.fetch(request).first).messageId
+            let optimisticRequest = Message.fetchRequest()
+            optimisticRequest.predicate = MessagePredicates.id(optimisticID)
+            let recordRequest = OutboundSendMutationRecord.fetchRequest()
+            recordRequest.predicate = NSPredicate(format: "id == %@", optimisticID)
+            return (echoMessageID, try context.count(for: optimisticRequest), try context.count(for: recordRequest))
+        }
+        XCTAssertEqual(stored.echoMessageID, replacedMessageID, "The echo stores the header Gmail gave it")
+        XCTAssertEqual(stored.optimisticMessages, 0)
+        XCTAssertEqual(stored.records, 0)
+    }
+
     @MainActor
     func testUnprocessablePayloadReportsUnprocessable() async throws {
         let persister = makePersister()
@@ -1147,6 +1269,8 @@ final class MessagePersisterDispositionTests: XCTestCase {
         let conversations: Int
     }
 
+    /// - Returns: the optimistic message's object-ID URI.
+    @discardableResult
     private func seedOptimisticSend(
         optimisticID: String,
         remoteMessageID: String,
@@ -1154,7 +1278,7 @@ final class MessagePersisterDispositionTests: XCTestCase {
         cleanedSnippet: String? = nil,
         chatPreviewText: String? = nil,
         in context: NSManagedObjectContext
-    ) async throws {
+    ) async throws -> String {
         try await context.perform {
             let conversation = ConversationBuilder()
                 .withDisplayName("Optimistic send")
@@ -1189,6 +1313,7 @@ final class MessagePersisterDispositionTests: XCTestCase {
                 ? nil
                 : "remote-thread"
             try context.save()
+            return message.objectID.uriRepresentation().absoluteString
         }
     }
 

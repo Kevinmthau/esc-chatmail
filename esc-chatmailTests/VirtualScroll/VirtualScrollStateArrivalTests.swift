@@ -1,5 +1,6 @@
 import XCTest
 import CoreData
+import os
 @testable import esc_chatmail
 
 /// What a sync arrival costs a chat that follows its latest messages (architecture
@@ -548,6 +549,457 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
         XCTAssertEqual(state.outboundSendIdentityAliases, [:])
     }
 
+    // MARK: - The pair a consumed send's record names, read at its save's will-save
+
+    /// The send record sync deletes with an echo names the echo's Gmail message ID, and the
+    /// open chat reads that pair at the will-save of the save that deletes it
+    /// (`VirtualScrollState.sendEchoIDs(ofRecordsDeletedIn:)`): it is in the state's box when
+    /// the save returns, with nothing merged yet, which is what puts it ahead of the merge's
+    /// change. A record that still holds a local marker names no Gmail message and adds
+    /// nothing: it is deleted here in the same save as a committed one, so an empty box cannot
+    /// pass for the skip.
+    ///
+    /// Revert-check: with the will-save sink in
+    /// `VirtualScrollState.startObservingViewContextChanges` keeping nothing
+    /// (`keepConsumedSendEchoIDs` not called) the box is empty and the last assertion fails.
+    /// With `sendEchoIDs` reading the raw column in place of `remoteCommittedGmailMessageID`,
+    /// the marker records' strings are captured as Gmail IDs and it fails too.
+    func testCommittedSendRecord_deletedBySiblingSave_isCapturedBeforeItsMerge_andAMarkerRecordIsNot() async throws {
+        let (state, _, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let committedID = UUID().uuidString
+        let gmailID = "virtual-scroll-echo-\(UUID().uuidString)"
+        let markers = OutboundSendRecordState.Marker.allCases
+        let markerIDs = markers.map { _ in UUID().uuidString }
+        let recordIDs = try await backgroundSaveIDs { context in
+            var recordIDs = [try Self.insertSendRecord(id: committedID, state: .committed(gmailID), in: context)]
+            for (marker, id) in zip(markers, markerIDs) {
+                recordIDs.append(try Self.insertSendRecord(id: id, state: .marker(marker), in: context))
+            }
+            return recordIDs
+        }
+        XCTAssertEqual(markers.count, 3)
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [:], "A save that only stores records names no pair")
+
+        _ = try await backgroundSaveIDs { context in
+            for recordID in recordIDs {
+                context.delete(try context.existingObject(with: recordID))
+            }
+            return []
+        }
+
+        // Nothing was merged: the pair was read inside the save.
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [gmailID: committedID])
+        XCTAssertEqual(state.outboundSendIdentityAliases, [:], "A pair is acted on only by a change that inserts its echo")
+    }
+
+    /// The view context's own save is never read. Its changes reach the handler when they are
+    /// processed, before its save posts will-save (measured here, for a delete saved at once
+    /// with nothing processed in between), so a pair read there would come after the change
+    /// it belongs to; and that change names its own deletions, the record with them. The
+    /// send's reconcile deletes a committed record this way
+    /// (`GmailSendService.reconcileRemoteCommittedSend`).
+    ///
+    /// Revert-check: without `source !== observedContext` in the will-save sink of
+    /// `VirtualScrollState.startObservingViewContextChanges` the box assertion right after the
+    /// save finds the pair. HONEST SCOPE: no pairing changes with that term gone (the
+    /// transcript's other suites pass without it), since a change that only deletes inserts
+    /// no echo to pair; this pins the box's content alone.
+    func testCommittedSendRecord_deletedByTheViewContextsOwnSave_isNotCaptured() async throws {
+        let (state, _, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let (firstID, secondID) = (UUID().uuidString, UUID().uuidString)
+        let (firstGmailID, secondGmailID) = ("virtual-scroll-echo-\(UUID().uuidString)", "virtual-scroll-echo-\(UUID().uuidString)")
+        let recordIDs = try await backgroundSaveIDs { context in
+            [
+                try Self.insertSendRecord(id: firstID, state: .committed(firstGmailID), in: context),
+                try Self.insertSendRecord(id: secondID, state: .committed(secondGmailID), in: context)
+            ]
+        }
+
+        let record = try XCTUnwrap(try viewContext.existingObject(with: recordIDs[0]) as? OutboundSendMutationRecord)
+        XCTAssertEqual(record.remoteCommittedGmailMessageID, firstGmailID, "The view context's save deletes a committed record")
+        // The order of the view context's own notifications for this save.
+        let posted = OSAllocatedUnfairLock(initialState: [String]())
+        let observers = [
+            (NSNotification.Name.NSManagedObjectContextObjectsDidChange, "change"),
+            (NSNotification.Name.NSManagedObjectContextWillSave, "will-save")
+        ].map { name, label in
+            NotificationCenter.default.addObserver(forName: name, object: viewContext, queue: nil) { _ in
+                posted.withLock { $0.append(label) }
+            }
+        }
+        defer { observers.forEach { NotificationCenter.default.removeObserver($0) } }
+        viewContext.delete(record)
+        try viewContext.save()
+
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [:], "The view context's own save was read")
+        let order = posted.withLock { $0 }
+        let firstChange = try XCTUnwrap(order.firstIndex(of: "change"), "\(order)")
+        let firstWillSave = try XCTUnwrap(order.firstIndex(of: "will-save"), "\(order)")
+        XCTAssertLessThan(
+            firstChange,
+            firstWillSave,
+            "The view context's change no longer precedes its will-save, as the sink's comment says it does: \(order)"
+        )
+        // The capture is at work all the while: a sibling context's save of the same kind is read.
+        let secondRecordID = recordIDs[1]
+        _ = try await backgroundSaveIDs { context in
+            context.delete(try context.existingObject(with: secondRecordID))
+            return []
+        }
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [secondGmailID: secondID])
+    }
+
+    /// A save of another store is none of this chat's: the box is filled only by saves that
+    /// go to the store the chat's view context reads.
+    ///
+    /// Revert-check: without `source.persistentStoreCoordinator === coordinator` in the
+    /// will-save sink of `VirtualScrollState.startObservingViewContextChanges` the other
+    /// store's pair is in the box.
+    func testCommittedSendRecord_deletedByASaveOfAnotherStore_isNotCaptured() async throws {
+        let (state, _, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let otherStack = TestCoreDataStack()
+        let other = otherStack.newBackgroundContext()
+        let optimisticID = UUID().uuidString
+        try await other.perform {
+            let recordID = try Self.insertSendRecord(id: optimisticID, state: .committed("another-stores-echo"), in: other)
+            try other.save()
+            other.delete(try other.existingObject(with: recordID))
+            try other.save()
+        }
+
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [:])
+    }
+
+    /// The will-save observation ends with the others when the chat leaves the screen and
+    /// starts again with them when it returns: off screen the chat hears no change either, so
+    /// a pair read then would serve nothing.
+    ///
+    /// Revert-check: without `storeWillSaveCancellable?.cancel()` in
+    /// `VirtualScrollState.cleanup` the first assertion finds the pair of the save made while
+    /// the chat was away.
+    func testWillSaveCapture_afterCleanup_readsNothingUntilTheChatResumes() async throws {
+        let (state, _, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let (awayID, backID) = (UUID().uuidString, UUID().uuidString)
+        let (awayGmailID, backGmailID) = ("virtual-scroll-echo-\(UUID().uuidString)", "virtual-scroll-echo-\(UUID().uuidString)")
+        let recordIDs = try await backgroundSaveIDs { context in
+            [
+                try Self.insertSendRecord(id: awayID, state: .committed(awayGmailID), in: context),
+                try Self.insertSendRecord(id: backID, state: .committed(backGmailID), in: context)
+            ]
+        }
+        let (awayRecordID, backRecordID) = (recordIDs[0], recordIDs[1])
+
+        state.cleanup()
+        _ = try await backgroundSaveIDs { context in
+            context.delete(try context.existingObject(with: awayRecordID))
+            return []
+        }
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [:], "A save was read while the chat was off screen")
+
+        state.resume()
+        _ = try await backgroundSaveIDs { context in
+            context.delete(try context.existingObject(with: backRecordID))
+            return []
+        }
+        XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, [backGmailID: backID])
+    }
+
+    /// The box never holds more than its limit: pairs that do not fit drop what it held, and
+    /// a save that names more than the limit by itself adds none.
+    ///
+    /// Revert-check: without the `stored.removeAll()` of
+    /// `VirtualScrollState.keepConsumedSendEchoIDs` the second assertion finds four pairs, and
+    /// without its `pairs.count <= limit` guard the last finds four.
+    func testKeepConsumedSendEchoIDs_pastItsLimit_dropsWhatItHeldAndNeverHoldsMore() {
+        let box = OSAllocatedUnfairLock(initialState: [String: String]())
+        VirtualScrollState.keepConsumedSendEchoIDs(["g1": "x1", "g2": "x2"], in: box, limit: 3)
+        VirtualScrollState.keepConsumedSendEchoIDs(["g3": "x3"], in: box, limit: 3)
+        XCTAssertEqual(box.withLock { $0 }, ["g1": "x1", "g2": "x2", "g3": "x3"])
+
+        VirtualScrollState.keepConsumedSendEchoIDs(["g4": "x4"], in: box, limit: 3)
+        XCTAssertEqual(box.withLock { $0 }, ["g4": "x4"])
+
+        VirtualScrollState.keepConsumedSendEchoIDs(["g5": "x5", "g6": "x6", "g7": "x7", "g8": "x8"], in: box, limit: 3)
+        XCTAssertEqual(box.withLock { $0 }, [:])
+    }
+
+    /// The pairing diagnostic's counts name where each pair came from: a record in the
+    /// merge's own change, the will-save capture, or the swap's shape.
+    ///
+    /// Revert-check: `VirtualScrollState.echoPairSourceCounts` counting every exact pair as
+    /// the merge's fails the middle count.
+    func testEchoPairSourceCounts_nameTheSourceOfEachPair() {
+        let counts = VirtualScrollState.echoPairSourceCounts(
+            learned: ["g-merged": "x-merged", "g-captured": "x-captured", "g-shape": "x-shape"],
+            gmailMessageIDsByOptimisticID: ["x-merged": "g-merged", "x-captured": "g-captured", "x-elsewhere": "g-elsewhere"],
+            optimisticIDsNamedAtWillSave: ["x-captured", "x-elsewhere"]
+        )
+
+        XCTAssertEqual(
+            counts,
+            VirtualScrollState.EchoPairSourceCounts(mergedRecords: 1, willSaveCapture: 1, shape: 1)
+        )
+    }
+
+    /// Two replies whose echoes sync stores in one save, each with the Message-ID Gmail gave
+    /// it in place of the app's (`OutboundSendEchoIdentityPairing`). The merge names neither
+    /// deleted reply nor its record, and the swap's shape pairs nothing for two rows out and
+    /// two in, so each echo took an identity of its own and both bubbles were torn down and
+    /// built again. Each reply's send record names its echo's Gmail ID, read at that save's
+    /// will-save, so each echo keeps its own reply's view.
+    ///
+    /// Two replies and not one: for one the shape gives the same pair, and the test would pass
+    /// with the capture reading nothing.
+    ///
+    /// Revert-check: with the will-save sink in
+    /// `VirtualScrollState.startObservingViewContextChanges` keeping nothing, or without the
+    /// loop over `consumedSendEchoIDs` in `VirtualScrollState.learnOutboundSendIdentityAliases`,
+    /// nothing is paired: the alias and identity assertions fail.
+    func testSendEchoes_ofTwoRepliesWithReplacedMessageIDs_inOneSave_eachKeepsItsOwnRepliesIdentity() async throws {
+        try await checkTwoEchoesWithReplacedMessageIDsInOneSave(savedUnderTheMainActorAndMergedAutomatically: false)
+    }
+
+    /// The same swap as the app's view context hears of it, merged by Core Data itself, in the
+    /// order hardest on any hand-off that needed the main queue: the save is made from the main
+    /// actor inside the background context's `performAndWait`, so the main thread cannot run
+    /// the merge, or anything else, until the save has returned. The pair is in the box by
+    /// then, because it was read inside the save.
+    ///
+    /// The suite's view context merges nothing by itself and its helpers merge by hand, so
+    /// automatic merging is turned on only once the replies are stored and let go, right
+    /// before the swap: on from the start, every setup save would reach the context twice.
+    ///
+    /// Revert-check: as the test above.
+    func testSendEchoes_ofTwoRepliesWithReplacedMessageIDs_inOneSaveMergedAutomatically_eachKeepsItsOwnRepliesIdentity() async throws {
+        try await checkTwoEchoesWithReplacedMessageIDsInOneSave(savedUnderTheMainActorAndMergedAutomatically: true)
+    }
+
+    private func checkTwoEchoesWithReplacedMessageIDsInOneSave(
+        savedUnderTheMainActorAndMergedAutomatically automatic: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let first = try await mergeACommittedReplyTheViewContextLetsGo(
+            into: state, conversation: conversation, date: 8, expectedCount: 9, file: file, line: line
+        )
+        let second = try await mergeACommittedReplyTheViewContextLetsGo(
+            into: state, conversation: conversation, date: 9, expectedCount: 10, file: file, line: line
+        )
+        // The premise: a merge that deletes the replies and their records has nothing to name.
+        await waitUntilTheViewContextHoldsNone(
+            of: [first.objectID, first.recordObjectID, second.objectID, second.recordObjectID], file: file, line: line
+        )
+
+        var publishedWindows: [[NSManagedObjectID]] = []
+        var publishedCounts: [Int] = []
+        var swapCount = 0
+        let windows = state.$visibleMessages.sink { publishedWindows.append($0.map(\.objectID)) }
+        let counts = state.$totalMessageCount.sink { publishedCounts.append($0) }
+        let swaps = state.sentReplyEchoSwaps.sink { _ in swapCount += 1 }
+        defer {
+            windows.cancel()
+            counts.cancel()
+            swaps.cancel()
+        }
+
+        let (firstObjectID, firstRecordID, firstGmailID) = (first.objectID, first.recordObjectID, first.gmailID)
+        let (secondObjectID, secondRecordID, secondGmailID) = (second.objectID, second.recordObjectID, second.gmailID)
+        let swap: @Sendable (NSManagedObjectContext) throws -> [NSManagedObjectID] = { context in
+            for objectID in [firstObjectID, firstRecordID, secondObjectID, secondRecordID] {
+                context.delete(try context.existingObject(with: objectID))
+            }
+            return [
+                try Self.insertOwnMessage(
+                    id: firstGmailID, date: 8, messageID: "<CAsyntheticEchoOne@mail.gmail.com>",
+                    conversation: conversation, in: context
+                ),
+                try Self.insertOwnMessage(
+                    id: secondGmailID, date: 9, messageID: "<CAsyntheticEchoTwo@mail.gmail.com>",
+                    conversation: conversation, in: context
+                )
+            ]
+        }
+        let expectedPairs = [first.gmailID: first.id, second.gmailID: second.id]
+        let echoIDs: [NSManagedObjectID]
+        if automatic {
+            viewContext.automaticallyMergesChangesFromParent = true
+            let background = stack.newBackgroundContext()
+            echoIDs = try background.performAndWait {
+                let echoIDs = try swap(background)
+                try background.save()
+                return echoIDs
+            }
+            // Still in the turn that saved: the merge has not run, and the pairs are there.
+            XCTAssertEqual(state.consumedSendEchoIDs.withLock { $0 }, expectedPairs, file: file, line: line)
+            XCTAssertEqual(state.outboundSendIdentityAliases, [:], "The merge ran inside the save's turn", file: file, line: line)
+        } else {
+            echoIDs = try await mergeBackgroundSaveIDs(swap)
+        }
+        let (firstEchoID, secondEchoID) = (echoIDs[0], echoIDs[1])
+
+        await waitUntil(file: file, line: line) {
+            Array(state.visibleMessages.map(\.objectID).suffix(2)) == [firstEchoID, secondEchoID] &&
+                !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+
+        XCTAssertEqual(state.outboundSendIdentityAliases, expectedPairs, file: file, line: line)
+        let rows = Dictionary(uniqueKeysWithValues: state.visibleMessages.map { ($0.objectID, $0) })
+        XCTAssertEqual(
+            rows[firstEchoID]?.displayIdentity, .outboundSend(optimisticMessageID: first.id),
+            "The first echo is not its own reply's view", file: file, line: line
+        )
+        XCTAssertEqual(
+            rows[secondEchoID]?.displayIdentity, .outboundSend(optimisticMessageID: second.id),
+            "The second echo is not its own reply's view", file: file, line: line
+        )
+        XCTAssertFalse(
+            publishedWindows.contains { window in
+                (window.contains(firstObjectID) && window.contains(firstEchoID)) ||
+                    (window.contains(secondObjectID) && window.contains(secondEchoID))
+            },
+            "An echo was published beside the reply it replaces",
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(Set(publishedCounts), [10], "The count moved: \(publishedCounts)", file: file, line: line)
+        XCTAssertEqual(swapCount, 1, "One change, one swap told", file: file, line: line)
+    }
+
+    /// Two replies whose echoes come in two saves, each with a replaced Message-ID, both
+    /// committed before the first one's merge runs (the main thread did not run between two
+    /// of sync's saves). The first change finds both replies gone, because the store is asked
+    /// what it has now, and the shape had two rows for one echo and paired nothing. With each
+    /// record's Gmail ID known, the first echo pairs exactly.
+    ///
+    /// HONEST SCOPE: the second echo is still not paired. Its change has no deleted row left
+    /// to pair it with (the first change took both), so it keeps an identity of its own and
+    /// its bubble is built again, as both were before. The last assertion states that limit
+    /// so that a change to it is a deliberate one, not a requirement.
+    ///
+    /// Revert-check: without the loop over `consumedSendEchoIDs` in
+    /// `VirtualScrollState.learnOutboundSendIdentityAliases` the first assertion finds nothing
+    /// paired.
+    func testSendEchoes_ofTwoRepliesWithReplacedMessageIDs_inTwoSavesMergedInOneTurn_pairsTheFirstExactly() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let first = try await mergeACommittedReplyTheViewContextLetsGo(
+            into: state, conversation: conversation, date: 8, expectedCount: 9
+        )
+        let second = try await mergeACommittedReplyTheViewContextLetsGo(
+            into: state, conversation: conversation, date: 9, expectedCount: 10
+        )
+        await waitUntilTheViewContextHoldsNone(
+            of: [first.objectID, first.recordObjectID, second.objectID, second.recordObjectID]
+        )
+
+        let (firstObjectID, firstRecordID, firstGmailID) = (first.objectID, first.recordObjectID, first.gmailID)
+        let firstEcho = try await backgroundSave { context in
+            context.delete(try context.existingObject(with: firstObjectID))
+            context.delete(try context.existingObject(with: firstRecordID))
+            return try Self.insertOwnMessage(
+                id: firstGmailID, date: 8, messageID: "<CAsyntheticEchoOne@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+        let (secondObjectID, secondRecordID, secondGmailID) = (second.objectID, second.recordObjectID, second.gmailID)
+        let secondEcho = try await backgroundSave { context in
+            context.delete(try context.existingObject(with: secondObjectID))
+            context.delete(try context.existingObject(with: secondRecordID))
+            return try Self.insertOwnMessage(
+                id: secondGmailID, date: 9, messageID: "<CAsyntheticEchoTwo@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+        // Both merges in one main-actor turn, ahead of the reload the first asks for.
+        viewContext.mergeChanges(fromContextDidSave: firstEcho.notification)
+        XCTAssertEqual(state.outboundSendIdentityAliases, [first.gmailID: first.id], "The first echo was not paired")
+        viewContext.mergeChanges(fromContextDidSave: secondEcho.notification)
+
+        await waitUntil {
+            Array(state.visibleMessages.map(\.objectID).suffix(2)) == [firstEcho.objectID, secondEcho.objectID] &&
+                !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+        XCTAssertEqual(state.totalMessageCount, 10)
+        XCTAssertEqual(
+            state.visibleMessages.suffix(2).first?.displayIdentity,
+            .outboundSend(optimisticMessageID: first.id)
+        )
+        XCTAssertEqual(state.outboundSendIdentityAliases, [first.gmailID: first.id], "The limit this test states has moved")
+    }
+
+    /// A reply whose echo, with a replaced Message-ID, an earlier save stored while sync kept
+    /// the reply (an anchor it could not resolve yet), consumed later by a save that inserts
+    /// nothing and that the view context does not report, then another message of the user's
+    /// own from another device. The reply is found gone in that last change, and its echo in
+    /// the window carries no identity that says so (`optimisticRowsEchoedInWindow` sees only
+    /// an echo that kept its Message-ID), so the swap's shape paired the other message with
+    /// the reply: the HONEST SCOPE the second review of PR 748 left. The reply's record names
+    /// its echo's Gmail ID, which is not the other message's, so the reply is never the
+    /// shape's to pair.
+    ///
+    /// The swap count is not asserted: `replacesSentReplyWithItsEcho` still tells one for a
+    /// row found gone, a bottom follow armed for nothing, as before.
+    ///
+    /// Revert-check: without the loop over `consumedSendEchoIDs` in
+    /// `VirtualScrollState.learnOutboundSendIdentityAliases`, or with the will-save sink
+    /// keeping nothing, the other message is paired with the reply: the alias and identity
+    /// assertions fail.
+    func testOwnArrival_afterAReplyWhoseEchoWithAReplacedMessageIDWasConsumedUnreported_isNotPairedWithTheReply() async throws {
+        let (state, conversation, _) = try await makeFollowedChat()
+        defer { state.cleanup() }
+        let reply = try await mergeACommittedReplyTheViewContextLetsGo(
+            into: state, conversation: conversation, date: 8, expectedCount: 9
+        )
+        let gmailID = reply.gmailID
+        let echoID = try await mergeBackgroundSave { context in
+            try Self.insertOwnMessage(
+                id: gmailID, date: 8.5, messageID: "<CAsyntheticEcho@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+        await joinTheChangeTasks(of: state)
+        XCTAssertEqual(Array(state.visibleMessages.map(\.objectID).suffix(2)), [reply.objectID, echoID])
+        XCTAssertEqual(state.totalMessageCount, 10)
+        XCTAssertEqual(state.outboundSendIdentityAliases, [:], "Nothing is paired while the store keeps the reply")
+        await waitUntilTheViewContextHoldsNone(of: [reply.objectID, reply.recordObjectID])
+
+        let (replyObjectID, recordObjectID) = (reply.objectID, reply.recordObjectID)
+        let consume = try await backgroundSave { context in
+            context.delete(try context.existingObject(with: replyObjectID))
+            context.delete(try context.existingObject(with: recordObjectID))
+            return replyObjectID
+        }
+        let otherGmailID = "virtual-scroll-own-\(UUID().uuidString)"
+        let other = try await backgroundSave { context in
+            try Self.insertOwnMessage(
+                id: otherGmailID, date: 9, messageID: "<CAsyntheticWeb@mail.gmail.com>",
+                conversation: conversation, in: context
+            )
+        }
+        // Both merges in one main-actor turn, ahead of any count check between them.
+        viewContext.mergeChanges(fromContextDidSave: consume.notification)
+        viewContext.mergeChanges(fromContextDidSave: other.notification)
+
+        XCTAssertEqual(state.outboundSendIdentityAliases, [:], "The other message took the reply's view")
+        await waitUntil {
+            Array(state.visibleMessages.map(\.objectID).suffix(2)) == [echoID, other.objectID] &&
+                !state.isLoadingMore
+        }
+        await joinTheChangeTasks(of: state)
+        let rows = Dictionary(uniqueKeysWithValues: state.visibleMessages.map { ($0.objectID, $0) })
+        XCTAssertEqual(rows[other.objectID]?.displayIdentity, .message(other.objectID))
+        XCTAssertEqual(state.outboundSendIdentityAliases, [:])
+        XCTAssertEqual(state.totalMessageCount, 10)
+    }
+
     /// An arrival dated before the window's last row (a delayed delivery) is placed by
     /// the reload, not appended at the end.
     ///
@@ -894,6 +1346,86 @@ final class VirtualScrollStateArrivalTests: XCTestCase {
             autoreleasepool { viewContext.registeredObject(for: objectID) == nil }
         }
         return OptimisticReply(id: optimisticID, rfcMessageID: rfcMessageID, objectID: objectID)
+    }
+
+    private struct CommittedReply {
+        let id: String
+        let objectID: NSManagedObjectID
+        let recordObjectID: NSManagedObjectID
+        /// The Gmail message ID the reply's send record is committed to: its echo's
+        /// `Message.id`.
+        let gmailID: String
+    }
+
+    /// `mergeAnOptimisticReplyTheViewContextLetsGo` for a reply Gmail has answered: its send
+    /// record is saved with it, committed to the Gmail message the send became, as the API's
+    /// success stores it. When this returns the view context holds neither the message nor
+    /// the record, so a merge that deletes them names neither.
+    private func mergeACommittedReplyTheViewContextLetsGo(
+        into state: VirtualScrollState,
+        conversation: NSManagedObjectID,
+        date: TimeInterval,
+        expectedCount: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> CommittedReply {
+        let optimisticID = UUID().uuidString
+        let rfcMessageID = MimeBuilder.messageId(forOptimisticMessageID: optimisticID)
+        let gmailID = "virtual-scroll-echo-\(UUID().uuidString)"
+        let stored = try await mergeBackgroundSaveIDs { context in
+            [
+                try Self.insertOwnMessage(
+                    id: optimisticID, date: date, messageID: rfcMessageID, conversation: conversation, in: context
+                ),
+                try Self.insertSendRecord(id: optimisticID, state: .committed(gmailID), in: context)
+            ]
+        }
+        XCTAssertEqual(state.visibleMessages.last?.objectID, stored[0], file: file, line: line)
+        XCTAssertEqual(state.visibleMessages.last?.isAwaitingSyncEcho, true, file: file, line: line)
+        XCTAssertEqual(state.totalMessageCount, expectedCount, file: file, line: line)
+        await waitUntilTheViewContextHoldsNone(of: stored, file: file, line: line)
+        return CommittedReply(id: optimisticID, objectID: stored[0], recordObjectID: stored[1], gmailID: gmailID)
+    }
+
+    /// Waits until the view context has none of `objectIDs` registered: a merge names a
+    /// deletion, and hands over a deleted record, only for an object its context holds.
+    private func waitUntilTheViewContextHoldsNone(
+        of objectIDs: [NSManagedObjectID],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let viewContext = self.viewContext!
+        await waitUntil(file: file, line: line) {
+            autoreleasepool { objectIDs.allSatisfy { viewContext.registeredObject(for: $0) == nil } }
+        }
+    }
+
+    private enum SendRecordState {
+        /// Gmail answered: the record names the message the send became.
+        case committed(String)
+        case marker(OutboundSendRecordState.Marker)
+    }
+
+    /// A send's record as the send service stores it, with a permanent object ID.
+    private nonisolated static func insertSendRecord(
+        id optimisticID: String,
+        state: SendRecordState,
+        in context: NSManagedObjectContext
+    ) throws -> NSManagedObjectID {
+        let record = context.insertTestObject(OutboundSendMutationRecord.self)
+        record.id = optimisticID
+        record.conversationId = UUID()
+        record.createdAt = Date(timeIntervalSince1970: 8)
+        switch state {
+        case .committed(let gmailID):
+            record.storeCommittedSend(
+                GmailSendService.SendResult(messageId: gmailID, threadId: "virtual-scroll-thread")
+            )
+        case .marker(let marker):
+            record.storeLocalMarker(marker)
+        }
+        try context.obtainPermanentIDs(for: [record])
+        return record.objectID
     }
 
     /// Joins every task a change can schedule a reload through, so what follows sees the
