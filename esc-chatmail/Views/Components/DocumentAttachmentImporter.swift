@@ -290,7 +290,7 @@ struct DocumentAttachmentImporter {
     /// The MIME type the import gives a file with this extension. An `image/` type is a file
     /// it takes as an image: re-encoded within the size limits, with a thumbnail and a size.
     /// Anything it does not know is `application/octet-stream`, a plain file, which is why a
-    /// pasted picture is put in one of these forms first (`PastedImageEncoder.attachable`).
+    /// pasted picture is put in one of these forms first (`PastedImageEncoder.preparation`).
     static func mimeType(forPathExtension pathExtension: String) -> String {
         switch pathExtension.lowercased() {
         case "pdf": return "application/pdf"

@@ -36,8 +36,7 @@ extension WKWebView {
     /// avoids private API. That costs little: the HTML wrapper paints a theme color over every
     /// preview and the full reader but a light page that is left to the email
     /// (`HTMLDisplayWrapper.rootBackgroundCSS`), which shows that white where the email paints
-    /// none, and the one see-through case (`BaseEmailWebView`'s `.simplePreview` with no
-    /// `isDarkMode`) has no caller, since compose passes its theme.
+    /// none.
     func applyNativeBackgroundColor(_ color: PlatformColor) {
         #if canImport(UIKit)
         isOpaque = false

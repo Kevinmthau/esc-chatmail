@@ -237,7 +237,7 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
     /// `BaseEmailWebView.Coordinator.loadContentIfReady` with nothing fails this.
     func testPreview_heldBehindTheCompile_loadsWithTheListOnceItEnds() async throws {
         let (held, release) = try await heldCompileRules()
-        let preview = BaseEmailWebView(htmlContent: page, mode: .simplePreview)
+        let preview = BaseEmailWebView(htmlContent: page, mode: .scrollingSimplePreview, isDarkMode: false)
         let coordinator = BaseEmailWebView.Coordinator(preview, networkRules: held)
         let webView = makeHostedWebView(configuration: WKWebViewConfiguration())
         webView.navigationDelegate = coordinator
@@ -384,7 +384,7 @@ final class EmailWebContentPrivateNetworkLoadTests: XCTestCase {
     /// `BaseEmailWebView.Coordinator.loadContentIfReady` (passing `true` instead) fails this: the
     /// configuration here is made without the list, as one made before it compiled is.
     func testPreview_reachesNoLoopbackHost() async throws {
-        let preview = BaseEmailWebView(htmlContent: page, mode: .simplePreview)
+        let preview = BaseEmailWebView(htmlContent: page, mode: .scrollingSimplePreview, isDarkMode: false)
         let coordinator = BaseEmailWebView.Coordinator(preview, networkRules: rules)
         let webView = makeHostedWebView(configuration: WKWebViewConfiguration())
         webView.navigationDelegate = coordinator

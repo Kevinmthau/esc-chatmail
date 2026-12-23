@@ -4,8 +4,6 @@ import SwiftUI
 enum MessageBubbleStyle {
     /// Full-featured style with avatars, sender names, and rich content
     case standard
-    /// Compact style with minimal UI for performance
-    case compact
     /// Messages' transcript on the Mac (`docs/mac-imessage-ui-plan.md`, PR 4): tailed bubbles
     /// that take a share of the transcript's width, runs of one sender's bubbles set close
     /// together, a centered time line between groups of messages where the other styles put a
@@ -18,7 +16,6 @@ enum MessageBubbleStyle {
     var showAvatar: Bool {
         switch self {
         case .standard: return true
-        case .compact: return false
         case .mac: return true
         }
     }
@@ -26,7 +23,6 @@ enum MessageBubbleStyle {
     var showSenderName: Bool {
         switch self {
         case .standard: return true
-        case .compact: return true
         case .mac: return true
         }
     }
@@ -34,7 +30,6 @@ enum MessageBubbleStyle {
     var showUnreadIndicator: Bool {
         switch self {
         case .standard: return true
-        case .compact: return false
         case .mac: return false
         }
     }
@@ -42,7 +37,6 @@ enum MessageBubbleStyle {
     var showAttachmentGrid: Bool {
         switch self {
         case .standard: return true
-        case .compact: return false
         case .mac: return true
         }
     }
@@ -50,7 +44,6 @@ enum MessageBubbleStyle {
     var textLineLimit: Int? {
         switch self {
         case .standard: return nil
-        case .compact: return 3
         case .mac: return nil
         }
     }
@@ -60,13 +53,11 @@ enum MessageBubbleStyle {
     /// stay predictable (AGENTS.md), so on the Mac only text follows the window
     /// (`textBubbleMaxWidth(transcriptWidth:)`).
     ///
-    /// Main-actor isolated because `.compact` reads the screen width (`PlatformScreen`); every
-    /// caller is a view.
+    /// Main-actor isolated: every caller is a view.
     @MainActor
     var maxBubbleWidth: CGFloat {
         switch self {
         case .standard: return 280
-        case .compact: return min(PlatformScreen.width * 0.75, 320)
         case .mac: return 280
         }
     }
@@ -76,7 +67,7 @@ enum MessageBubbleStyle {
     /// width is `maxBubbleWidth` in every style; only what is drawn inside it differs.
     var previewCardMetrics: EmailPreviewCardMetrics {
         switch self {
-        case .standard, .compact: return .iOS
+        case .standard: return .iOS
         case .mac: return .mac
         }
     }
@@ -86,7 +77,6 @@ enum MessageBubbleStyle {
     var bubbleCornerRadius: CGFloat {
         switch self {
         case .standard: return 12
-        case .compact: return 16
         case .mac: return 17
         }
     }
@@ -95,8 +85,6 @@ enum MessageBubbleStyle {
         switch self {
         case .standard:
             return EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
-        case .compact:
-            return EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
         case .mac:
             return EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
         }
@@ -110,8 +98,6 @@ enum MessageBubbleStyle {
         switch self {
         case .standard:
             return Color.gray.opacity(0.2)
-        case .compact:
-            return Color.systemGray5
         case .mac:
             // Opaque: the Mac's transcript is a white pane, and a tail drawn in a
             // translucent gray would show darker where it overlaps its bubble.
@@ -134,7 +120,7 @@ enum MessageBubbleStyle {
     /// Messages on macOS 26, not a measurement.
     var textBubbleWidthShare: CGFloat? {
         switch self {
-        case .standard, .compact: return nil
+        case .standard: return nil
         case .mac: return 0.65
         }
     }
@@ -168,7 +154,7 @@ enum MessageBubbleStyle {
     /// row actually gets is `imageMaxWidth(transcriptWidth:)`.
     var imageMaxWidth: CGFloat? {
         switch self {
-        case .standard, .compact: return nil
+        case .standard: return nil
         case .mac: return 400
         }
     }
@@ -202,7 +188,7 @@ enum MessageBubbleStyle {
     /// draws a tail, so the bubbles of a run line up.
     var bubbleTailWidth: CGFloat {
         switch self {
-        case .standard, .compact: return 0
+        case .standard: return 0
         case .mac: return 4
         }
     }
@@ -212,7 +198,7 @@ enum MessageBubbleStyle {
     /// (`runTopPadding`).
     var rowSpacing: CGFloat {
         switch self {
-        case .standard, .compact: return 8
+        case .standard: return 8
         case .mac: return 2
         }
     }
@@ -220,7 +206,7 @@ enum MessageBubbleStyle {
     /// Added above the first row of a run, on top of `rowSpacing`.
     var runTopPadding: CGFloat {
         switch self {
-        case .standard, .compact: return 0
+        case .standard: return 0
         case .mac: return 8
         }
     }
@@ -230,7 +216,7 @@ enum MessageBubbleStyle {
     /// (`showsTimestampSeparators`) and a tooltip on the bubble.
     var showsTimestampUnderBubble: Bool {
         switch self {
-        case .standard, .compact: return true
+        case .standard: return true
         case .mac: return false
         }
     }
@@ -240,7 +226,7 @@ enum MessageBubbleStyle {
     /// which the others never fetch.
     var showsTimestampSeparators: Bool {
         switch self {
-        case .standard, .compact: return false
+        case .standard: return false
         case .mac: return true
         }
     }
@@ -249,7 +235,7 @@ enum MessageBubbleStyle {
     /// (`ChatLargeEmojiPolicy`).
     var drawsLargeEmoji: Bool {
         switch self {
-        case .standard, .compact: return false
+        case .standard: return false
         case .mac: return true
         }
     }

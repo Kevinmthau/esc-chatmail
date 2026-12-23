@@ -13,16 +13,6 @@ final class IOSPlatformShimTests: XCTestCase {
         XCTAssertEqual(PlatformScreen.width, UIScreen.main.bounds.width)
     }
 
-    /// The compact bubble cap is a fraction of the screen width on iOS, as before the port.
-    ///
-    /// HONEST SCOPE: on a screen 427 pt or wider (the Max sizes) the 320 cap decides, so there
-    /// this passes whatever the width term reads; `testPlatformScreenWidth_onIOS_isMainScreenWidth`
-    /// pins the width itself.
-    func testCompactMaxBubbleWidth_onIOS_isScreenFractionCappedAt320() {
-        XCTAssertEqual(MessageBubbleStyle.compact.maxBubbleWidth, min(UIScreen.main.bounds.width * 0.75, 320))
-        XCTAssertEqual(MessageBubbleStyle.standard.maxBubbleWidth, 280)
-    }
-
     /// The plain-text original-email reader sets its body font through `PlatformFont`; on iOS it
     /// must stay UIKit's Dynamic Type body font.
     ///

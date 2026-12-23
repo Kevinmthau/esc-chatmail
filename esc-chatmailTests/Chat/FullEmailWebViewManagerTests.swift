@@ -738,7 +738,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
 
         XCTAssertNil(checkout.cidHandler.message)
         XCTAssertTrue(coordinator.isInvalidatedForAccountTransitionForTesting)
-        XCTAssertFalse(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertFalse(coordinator.showsAdoptedPrerenderedWebView)
         XCTAssertEqual(coordinator.parent.htmlContent, "")
         XCTAssertNil(coordinator.parent.message)
         manager.reopenAccountWork()

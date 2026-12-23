@@ -987,7 +987,7 @@ final class FullEmailReaderWebViewTests: XCTestCase {
         )
 
         XCTAssertFalse(coordinator.needsReload)
-        XCTAssertTrue(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertTrue(coordinator.showsAdoptedPrerenderedWebView)
         XCTAssertEqual(paintConfirmer.confirmPaintCallCount, 0)
     }
 
@@ -999,11 +999,11 @@ final class FullEmailReaderWebViewTests: XCTestCase {
             "<html><body><p>ready</p></body></html>",
             messageId: "message-adopted"
         )
-        XCTAssertTrue(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertTrue(coordinator.showsAdoptedPrerenderedWebView)
 
         coordinator.reclaimPrerenderedWebViewIfNeeded(webView)
 
-        XCTAssertFalse(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertFalse(coordinator.showsAdoptedPrerenderedWebView)
     }
 
     // MARK: Base URL
@@ -1064,7 +1064,7 @@ final class FullEmailReaderWebViewTests: XCTestCase {
 
         XCTAssertEqual(adopter.discards.map(\.messageId), [message.id])
         XCTAssertTrue(adopter.discards.first?.webView === webView)
-        XCTAssertFalse(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertFalse(coordinator.showsAdoptedPrerenderedWebView)
         XCTAssertEqual(loadFailedCount, 1)
         XCTAssertEqual(webView.loadedHTML, [html], "The reader reloads the content it holds")
         XCTAssertEqual(

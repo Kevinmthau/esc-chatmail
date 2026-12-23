@@ -206,10 +206,6 @@ struct FullEmailReaderWebView: WebViewRepresentable {
             adoptedPrerenderedMessageId != nil
         }
 
-        var hasAdoptedPrerenderedWebViewForTesting: Bool {
-            adoptedPrerenderedMessageId != nil
-        }
-
         var isInvalidatedForAccountTransitionForTesting: Bool {
             isInvalidated
         }

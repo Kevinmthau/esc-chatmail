@@ -21,8 +21,8 @@ enum PlatformScreen {
         #endif
     }
 
-    /// The width, in points, that caps bubble widths as a fraction of the screen
-    /// (`MessageBubbleStyle.maxBubbleWidth`, `ImageAttachmentBubble`).
+    /// The width, in points, that caps an image's width as a fraction of the screen
+    /// (`ImageAttachmentBubble`).
     ///
     /// `UIScreen.main.bounds.width` on iOS, so every iPhone keeps its bubble widths. On the Mac,
     /// the main screen's width, else the narrowest current Mac display's (1280 points) when no

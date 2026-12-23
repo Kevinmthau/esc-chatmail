@@ -88,7 +88,7 @@ The email rendering pipeline is intentionally split into stages:
 4. Rendering surfaces:
    - Full message: `EmailReaderView` -> `FullEmailReaderView` -> `HTMLMessageView` -> `HTMLWebView` -> `FullEmailReaderWebView`. `FullEmailWebViewManager` prepares and warms original-email artifacts and manages policy-gated adoption of offscreen WebViews.
    - Chat previews: `EmailContentSection` -> `EmailPreviewPipeline` selects native preview cards or `EmailPreviewSnapshotView`, backed by `EmailPreviewSnapshotRenderer` and `EmailPreviewSnapshotCache`.
-   - Snapshot failure fallback: `MiniEmailWebView` -> `BaseEmailWebView(.scaledPreview)`. Compose HTML previews use `BaseEmailWebView(.simplePreview)`.
+   - Snapshot failure fallback: `MiniEmailWebView` -> `BaseEmailWebView(.scaledPreview)`. Compose HTML previews use `BaseEmailWebView(.scrollingSimplePreview)`.
 
 Full-message rendering should prioritize fidelity to the original email. Chat previews may use derived representations optimized for speed, clarity, and stable layout. Preview-specific transformations should stay out of the full-message rendering path unless there is a clear product requirement.
 

@@ -23,8 +23,16 @@ final class MacPastedRichTextTests: XCTestCase {
         return pasteboard
     }
 
+    /// The one picture of the rich text, which has to be one that needs no writing again.
+    private func soleReadyPicture(on pasteboard: NSPasteboard) throws -> PastedImageEncoder.Attachable? {
+        guard case .ready(let picture) = try XCTUnwrap(MacPastedRichText.solePicturePreparation(on: pasteboard)) else {
+            return nil
+        }
+        return picture
+    }
+
     /// Revert-check: answering `contents.attachedFiles.first` from
-    /// `MacPastedRichText.solePicture` whatever else the rich text holds makes the words'
+    /// `MacPastedRichText.solePicturePreparation` whatever else the rich text holds makes the words'
     /// and the two files' assertions fail: a passage copied with a picture of itself would
     /// be attached as the first file in it.
     func testSolePicture_isTheOneFile_whereTheRichTextHoldsNothingElse() throws {
@@ -39,14 +47,14 @@ final class MacPastedRichTextTests: XCTestCase {
         let unreadable = pasteboard(richText: Data("not rich text".utf8))
         defer { [alone, withWhiteSpace, withWords, two, wordsOnly, none, unreadable].forEach { $0.releaseGlobally() } }
 
-        XCTAssertEqual(MacPastedRichText.solePicture(on: alone), .init(data: jpeg, fileExtension: "jpeg"))
-        XCTAssertEqual(MacPastedRichText.solePicture(on: withWhiteSpace), .init(data: png, fileExtension: "png"))
+        XCTAssertEqual(try soleReadyPicture(on: alone), .init(data: jpeg, fileExtension: "jpeg"))
+        XCTAssertEqual(try soleReadyPicture(on: withWhiteSpace), .init(data: png, fileExtension: "png"))
 
-        XCTAssertNil(MacPastedRichText.solePicture(on: withWords))
-        XCTAssertNil(MacPastedRichText.solePicture(on: two))
-        XCTAssertNil(MacPastedRichText.solePicture(on: wordsOnly))
-        XCTAssertNil(MacPastedRichText.solePicture(on: none))
-        XCTAssertNil(MacPastedRichText.solePicture(on: unreadable))
+        XCTAssertNil(MacPastedRichText.solePicturePreparation(on: withWords))
+        XCTAssertNil(MacPastedRichText.solePicturePreparation(on: two))
+        XCTAssertNil(MacPastedRichText.solePicturePreparation(on: wordsOnly))
+        XCTAssertNil(MacPastedRichText.solePicturePreparation(on: none))
+        XCTAssertNil(MacPastedRichText.solePicturePreparation(on: unreadable))
     }
 
     /// The name a file has in the rich text is whatever a page or a sender called it. What
@@ -60,14 +68,14 @@ final class MacPastedRichTextTests: XCTestCase {
         let copied = pasteboard(richText: try TestRichTextData.rtfd([.file(png, named: "cat.exe")]))
         defer { copied.releaseGlobally() }
 
-        XCTAssertEqual(MacPastedRichText.solePicture(on: copied), .init(data: png, fileExtension: "png"))
+        XCTAssertEqual(try soleReadyPicture(on: copied), .init(data: png, fileExtension: "png"))
     }
 
-    /// Revert-check: answering every attached file from `MacPastedRichText.pictures`
-    /// (`Attachable(data: $0, fileExtension: "png")` in place of
-    /// `PastedImageEncoder.attachable`) makes the count fail: the text file is attached as a
+    /// Revert-check: answering every attached file from `MacPastedRichText.picturePreparations`
+    /// (`.ready(.init(data: $0, fileExtension: "png"))` in place of
+    /// `PastedImageEncoder.preparation`) makes the count fail: the text file is attached as a
     /// picture, and the TIFF as it came.
-    func testPictures_areThePicturesInOrder_eachInAFormTheImportTakes() throws {
+    func testPicturePreparations_areThePicturesInOrder_eachInAFormTheImportTakes() throws {
         let png = try TestImageData.encoded(as: .png, pixelSizes: [size])
         let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [size])
         let copied = pasteboard(richText: try TestRichTextData.rtfd([
@@ -82,14 +90,19 @@ final class MacPastedRichTextTests: XCTestCase {
             none.releaseGlobally()
         }
 
-        let pictures = MacPastedRichText.pictures(on: copied)
+        let pictures = MacPastedRichText.picturePreparations(on: copied)
 
         XCTAssertEqual(pictures.count, 2)
-        XCTAssertEqual(pictures.first, .init(data: png, fileExtension: "png"))
-        XCTAssertEqual(pictures.last?.fileExtension, "png")
-        XCTAssertEqual(pictures.last.flatMap { TestImageData.typeIdentifier(of: $0.data) }, UTType.png.identifier)
-        XCTAssertEqual(pictures.last.map { TestImageData.pixelSizes(of: $0.data) }, [size])
-        XCTAssertEqual(MacPastedRichText.pictures(on: none), [])
+        guard case .ready(let first) = pictures.first, case .reencode(let bytes) = pictures.last else {
+            return XCTFail("The PNG goes as it came and the TIFF is to be written again")
+        }
+        XCTAssertEqual(first, .init(data: png, fileExtension: "png"))
+        XCTAssertEqual(bytes, tiff)
+        let written = try XCTUnwrap(PastedImageEncoder.reencoded(from: bytes))
+        XCTAssertEqual(written.fileExtension, "png")
+        XCTAssertEqual(TestImageData.typeIdentifier(of: written.data), UTType.png.identifier)
+        XCTAssertEqual(TestImageData.pixelSizes(of: written.data), [size])
+        XCTAssertTrue(MacPastedRichText.picturePreparations(on: none).isEmpty)
     }
 
     /// Revert-check: answering `hasWords: false` always from `MacPastedRichText.contents`

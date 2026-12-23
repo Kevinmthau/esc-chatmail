@@ -107,7 +107,7 @@ Email rendering pipeline:
 4. rendering surfaces:
    - full message: `EmailReaderView` -> `FullEmailReaderView` -> `HTMLMessageView` -> `HTMLWebView` -> `FullEmailReaderWebView`; `FullEmailWebViewManager` prepares and warms original-email artifacts and manages policy-gated adoption of offscreen WebViews
    - chat previews: `EmailContentSection` -> `EmailPreviewPipeline` selects native cards or `EmailPreviewSnapshotView`, backed by `EmailPreviewSnapshotRenderer` and `EmailPreviewSnapshotCache`
-   - snapshot failure fallback: `MiniEmailWebView` -> `BaseEmailWebView(.scaledPreview)`; compose HTML previews use `BaseEmailWebView(.simplePreview)`
+   - snapshot failure fallback: `MiniEmailWebView` -> `BaseEmailWebView(.scaledPreview)`; compose HTML previews use `BaseEmailWebView(.scrollingSimplePreview)`
 
 Important rule:
 - Do not mix preview-specific transformations into the full-message rendering path unless required.

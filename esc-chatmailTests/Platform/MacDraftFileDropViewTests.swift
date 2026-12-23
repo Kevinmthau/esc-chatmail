@@ -614,7 +614,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
     /// The web archive and the HTML it also had are left out: the field asks for neither.
     /// Safari's own pasteboard has not been looked at, and nothing was pasted in the app.
     ///
-    /// Revert-check: dropping the `MacPastedRichText.solePicture` step from
+    /// Revert-check: dropping the `MacPastedRichText.solePicturePreparation` step from
     /// `MacReplyTextView.image(on:)` makes the name, the bytes and the last `provided`
     /// assertion fail: the TIFF is read and written again.
     func testPaste_ofAPictureCopiedInAWebView_attachesThePagesOwnFile() throws {
@@ -658,7 +658,7 @@ final class MacDraftFileDropViewTests: XCTestCase {
     /// a PNG several times the size.
     ///
     /// Revert-check: taking the first file of any rich text in
-    /// `MacPastedRichText.solePicture` (dropping `!contents.hasWords`) makes the bytes
+    /// `MacPastedRichText.solePicturePreparation` (dropping `!contents.hasWords`) makes the bytes
     /// assertion fail; answering `lossless` always from `PastedImageEncoder.reencoded`
     /// makes the name and the type fail.
     func testPaste_ofAnImageWithRichTextThatIsNotItsFile_writesTheTIFFAgain() async throws {

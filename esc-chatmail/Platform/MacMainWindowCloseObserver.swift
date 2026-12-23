@@ -54,15 +54,8 @@ final class MacMainWindowCloseObserver {
         }
     }
 
-    func stop() {
-        if let observation {
-            notificationCenter.removeObserver(observation)
-        }
-        observation = nil
-    }
-
-    /// The block holds `quit` and not this object, so without this an observer released
-    /// before `stop()` would go on quitting the app with nothing left to stop it.
+    /// The block holds `quit` and not this object, so without this a released observer would
+    /// go on quitting the app with nothing left to stop it.
     deinit {
         if let observation {
             notificationCenter.removeObserver(observation)

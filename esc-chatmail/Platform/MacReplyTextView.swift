@@ -340,8 +340,8 @@ final class MacReplyTextView: NSTextView {
     ///
     /// - PNG or JPEG, as it came.
     /// - Otherwise the picture's own file, where the pasteboard has it as rich text holding
-    ///   that one file (`MacPastedRichText.solePicture`). Copy Image in a web view writes a
-    ///   TIFF and, in RTFD, the file the page served (measured 2026-11-14). Taken from
+    ///   that one file (`MacPastedRichText.solePicturePreparation`). Copy Image in a web view
+    ///   writes a TIFF and, in RTFD, the file the page served (measured 2026-11-14). Taken from
     ///   there, a photograph is the page's JPEG and nothing is encoded. Written again from
     ///   the TIFF, as it was at first, it was a PNG several times the size, made on the main
     ///   thread (review of PR 422, 2026-11-14).
