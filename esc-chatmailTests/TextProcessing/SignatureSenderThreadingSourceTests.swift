@@ -182,8 +182,9 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         "esc-chatmail/Services/Send/GmailSendService+OffMainOptimisticGraph.swift": 1,
         "esc-chatmail/Services/Send/GmailSendService+OptimisticUpdates.swift": 1,
         // The quoted-history projection for the repeated-signature rule, and the list line's text
-        // without its quotes: `removingSignature` is false, so no signature decision is made.
-        "esc-chatmail/Services/TextProcessing/ChatBubbleTextProcessor.swift": 2,
+        // without its quotes: `removingSignature` is false, so no signature decision is made. And
+        // a body whose text the sender emptied, derived again without one.
+        "esc-chatmail/Services/TextProcessing/ChatBubbleTextProcessor.swift": 3,
         // The forwarded row's lead-in and the forwarded body's snippet: the parser is given
         // text alone, the forwarded body's sender is not this message's, and the memo's key
         // holds no sender.

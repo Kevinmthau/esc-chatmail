@@ -20,12 +20,17 @@ final class SignatureSenderCorpusTests: XCTestCase {
         return try JSONDecoder().decode(Corpus.self, from: Data(contentsOf: url))
     }
 
+    private static let onlyASignature = ["Jane Smith, CPA", "Partner", "555-123-4567", "jane@example.com"]
+        .map { "<div>\($0)</div>" }.joined()
+
     private func htmlInputs() throws -> [(id: String, html: String)] {
         let corpus = try corpus()
         return (corpus.htmlToBubbleTextCases + corpus.richHTMLDetectionCases).map { ($0.id, $0.inputHTML) }
             + [("fixture_exclaimer", ExclaimerSignatureFixture.html), ("fixture_front", FrontSignatureFixture.html)]
-            // Mail that is only a signature, as one sent with an attachment is.
-            + [("only_a_signature", "<div>Jane Smith, CPA</div><div>Partner</div><div>555-123-4567</div><div>jane@example.com</div>")]
+            // Mail that is only a signature, as one sent with an attachment is. A logo is content
+            // to the cleanup and no text to the bubble.
+            + [("only_a_signature", Self.onlyASignature),
+               ("only_a_signature_with_logo", Self.onlyASignature + #"<img src="cid:logo" width="120" height="40">"#)]
     }
 
     /// Revert-check: any branch of the DOM scan or the plain contact pass that acts on a sender
@@ -61,8 +66,8 @@ final class SignatureSenderCorpusTests: XCTestCase {
     /// The bubble's text is held to it too, by its length: a cleanup the sender emptied was given
     /// up for one that keeps the whole signature.
     ///
-    /// Revert-check: `HTMLCleanupFallback` asking a mode only with the sender fails this. HONEST
-    /// SCOPE: no corpus body needs `truncateTrailingContactSignature`'s last scan, so
+    /// Revert-check: `HTMLCleanupFallback` asking a mode only with the sender fails this, and so
+    /// does `processHTML` not deriving an emptied body again without one. HONEST SCOPE: no corpus body needs `truncateTrailingContactSignature`'s last scan, so
     /// `SignatureSenderEvidenceTests` alone catches its revert.
     func testAnySenderABodyNames_removesAtLeastWhatNoSenderDoes() throws {
         var sendersTried = 0

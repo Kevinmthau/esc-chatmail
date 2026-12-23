@@ -246,6 +246,107 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         try assertKept(colleague, sender: .unknown, Array(colleague.prefix(5)))
     }
 
+    // MARK: - An address that opens with a building's name
+
+    private static let bank = ["Example Bank – Private Bank", "One Example Plaza, New York, NY 10001",
+                               "212-555-0142", "jane@acme.example.com", "www.example.com"]
+
+    /// A bank's signature (reported 2026-12-23, names and numbers changed): the firm's row is in no
+    /// list and the address has no street word, so the scan took three contact rows and stopped
+    /// short of "Regards.". The firm goes on the sender's name above it, the address by its shape.
+    ///
+    /// Revert-check: `signatureNamedAddressPattern` out of `isSignaturePostalLine` fails each, and
+    /// so does `takesBracketRow` answering false.
+    func testDOMScan_firmAndNamedBuildingUnderTheOwnName_go() throws {
+        for signOff in ["Regards.", "Best regards,"] {
+            for title in [[], ["Vice President"]] {
+                let body = ["The forms are attached.", signOff, "Jane Smith"]
+                let lines = body + title + Self.bank
+                try assertKept(lines, sender: Self.jane, body)
+                let oneBlock = "<div>" + lines.joined(separator: "<br>") + "</div>"
+                XCTAssertEqual(
+                    MessageProcessor.deriveHTMLCleanedSnippet(from: oneBlock, sender: Self.jane), body.joined(separator: " ")
+                )
+            }
+        }
+    }
+
+    /// The same signature where no row is the sender's full name: a first name, no name, or a From
+    /// header that says more than the row. The closing above and the sender's own address below say
+    /// whose it is.
+    ///
+    /// Revert-check: `standsOverOwnAddress` answering false fails each.
+    func testDOMScan_firmBetweenSignOffAndOwnAddress_goes() throws {
+        let body = ["The forms are attached.", "Regards."]
+        let withBank = SignatureSender(displayName: "Jane Smith - Example Bank", address: "jane@acme.example.com")
+        let noName = SignatureSender(displayName: nil, address: "jane@acme.example.com")
+        try assertKept(body + ["Jane"] + Self.bank, sender: Self.jane, body + ["Jane"])
+        try assertKept(body + ["Jane Smith"] + Self.bank, sender: withBank, body + ["Jane Smith"])
+        try assertKept(body + ["Jane Smith"] + Self.bank, sender: noName, body + ["Jane Smith"])
+        XCTAssertFalse(try kept(body + Self.bank, sender: Self.jane).contains("212-555-0142"))
+    }
+
+    /// HONEST SCOPE: in an email with no HTML the firm's row still stops the text scorer, which
+    /// reads no sender, and the signature stays.
+    func testPlainText_firmUnderTheOwnName_stays() {
+        let text = (["The forms are attached.", "", "Regards.", "Jane Smith"] + Self.bank).joined(separator: "\n")
+        let bubble = ChatBubbleTextProcessor.plainTextOnlyFallback(from: text, sender: Self.jane).mainText
+        XCTAssertTrue(bubble?.contains("Example Bank") == true, bubble ?? "nil")
+    }
+
+    /// Someone else's address says nothing about whose rows these are, and a note typed after the
+    /// closing is not a firm, in bold or not.
+    ///
+    /// Revert-check: `standsOverOwnAddress` without `holdsOwnAddress` fails the first, and without
+    /// `bannerLinesAreNames` the bold note.
+    func testDOMScan_rowsUnderASignOff_thatAreNotTheSendersFirm_stay() throws {
+        let someoneElse = ["Here is the bank.", "Thanks,", "Example Bank – Private Bank", "One Example Plaza, New York, NY 10001",
+                           "212-555-0142", "bob@bank.example.com"]
+        try assertKept(someoneElse, sender: Self.jane, someoneElse)
+        for note in ["See you Monday", "Vegetarian", "Room 204", "Bring the blue folder"] {
+            let lines = ["The forms are attached.", "Thanks,", note, "212-555-0142", "jane@acme.example.com", "www.example.com"]
+            XCTAssertTrue(try kept(lines, sender: Self.jane).contains(note), note)
+        }
+        let bold = "<div>The forms are attached.<br>Thanks,<br><b>Bring the blue folder</b><br>212-555-0142<br>" +
+            "jane@acme.example.com<br>www.example.com</div>"
+        let snippet = MessageProcessor.deriveHTMLCleanedSnippet(from: bold, sender: Self.jane)
+        XCTAssertTrue(snippet?.contains("Bring the blue folder") == true, snippet ?? "nil")
+    }
+
+    /// The address row by itself, with a floor and with a ZIP+4.
+    ///
+    /// Revert-check: the unit term of `signatureNamedAddressPattern` fails the second.
+    func testNamedAddress_isAContactRow() {
+        for row in ["One Example Plaza, New York, NY 10001", "One Example Plaza, 5th Floor, New York, NY 10001",
+                    "The Mills at Example Park, Suite 400, St. Louis, MO 63101-1234", "Example Tower, Sonoma, CA 95476"] {
+            XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine(row), row)
+        }
+    }
+
+    /// What an author writes about a place is no row of a signature.
+    ///
+    /// Revert-check: `signatureNamedAddressPattern` made case-insensitive fails the first two.
+    func testNamedAddress_inASentence_isNoContactRow() {
+        for row in ["Please mail it to One Example Plaza, New York, NY 10001", "it is at example tower, sonoma, ca 95476",
+                    "One Example Plaza, New York, ZZ 10036", "One Example Plaza, New York, NY 10001 is where we meet",
+                    "Example Tower, Sonoma, CA", "Invoice, Paid, OK 1234"] {
+            XCTAssertFalse(EmailDOMQuoteRemover.isTrailingSignatureContactLine(row), row)
+        }
+    }
+
+    /// The author's name twice, with what they typed between: an order, a list, the text of a card.
+    /// Two name rows with nothing between are both the signature's.
+    ///
+    /// Revert-check: `tookOwnName` moving to every own name row fails the first two; never moving
+    /// fails the last.
+    func testDOMScan_rowsBetweenTwoOwnNames_stay() throws {
+        let signature = ["Jane Smith", "Research Fellow", "555-123-4567", "jane@acme.example.com"]
+        for typed in [["Count us in for Saturday.", "Jane Smith", "Bob Jones"], ["My order for the lunch", "Jane Smith", "Vegetarian"]] {
+            try assertKept(typed + signature, sender: Self.jane, typed)
+        }
+        try assertKept(["See you then.", "Jane Smith"] + signature, sender: Self.jane, ["See you then."])
+    }
+
     /// Where shape alone starts the signature above the sender's name, it still starts there: a
     /// firm's name over the person's.
     ///

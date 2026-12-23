@@ -677,7 +677,37 @@ extension EmailDOMQuoteRemover {
         )
     }()
 
+    /// An address on one row that opens with a building's name and not a street number ("One
+    /// Example Plaza, New York, NY 10001", a bank's signature, reported 2026-12-23): no street word
+    /// for `signatureAddressPattern`, and a comma too many for `signatureCityStateZipPattern`, so
+    /// the scan stopped there and the whole signature stayed. The building is one to six words, a
+    /// floor or suite may follow it, and then the city, a listed state in capitals and the ZIP.
+    /// Every word opens with a capital or a digit but for a few small ones, so "Please mail it to
+    /// One Example Plaza, New York, NY 10001" is no row.
+    ///
+    /// HONEST SCOPE: a person before a city ("Bob Jones, Springfield, IL 62704") has the same
+    /// shape and is read as an address, as a street row the author typed is.
+    private static let signatureNamedAddressPattern: NSRegularExpression? = {
+        let word = #"[\p{Lu}\d][\p{L}\p{M}\d.'’-]*"#
+        let unit = #"(?:(?:Suite|Ste\.?|Floor|Fl\.?|Unit|Room|Rm\.?)\s+[\p{L}\d-]+|\d+(?:st|nd|rd|th)\s+(?:Floor|Fl\.?))"#
+        return try? NSRegularExpression(
+            pattern: "^" + word + #"(?:\s+(?:(?:of|the|at|and|&)\s+)?"# + word + "){0,5},\\s*(?:" + unit + ",\\s*)?" +
+                signatureCityWords + ",?\\s+(?:" + signatureStateCodes + #")\s+\d{5}(?:-\d{4})?$"#
+        )
+    }()
+
     private static let signatureStandaloneContactLabelPattern = SignaturePatterns.standaloneContactLabel
+
+    /// The postal codes of the US states and territories.
+    private static let signatureStateCodes =
+        "AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|" +
+        "NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|WA|WV|WI|WY"
+
+    /// A city: one to three words, each opening with a capital.
+    private static let signatureCityWords: String = {
+        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
+        return word + #"(?:\s+"# + word + "){0,2}"
+    }()
 
     /// A row naming a city and a US state or territory by its postal code, with no ZIP
     /// ("Sonoma, CA": an Apple Mail signature of a name in capitals, the city, an email address
@@ -691,12 +721,8 @@ extension EmailDOMQuoteRemover {
     /// a question ("Where are you based?"), so the row is read only between a signature's rows
     /// (`isCityStateRowUnderSignatureRow`), never as a contact row of its own: the quote and
     /// header passes and the plain-text pass never see it.
-    private static let signatureCityStatePattern: NSRegularExpression? = {
-        let states = "AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|" +
-            "NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|WA|WV|WI|WY"
-        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
-        return try? NSRegularExpression(pattern: "^" + word + #"(?:\s+"# + word + "){0,2},\\s*(?:" + states + ")$")
-    }()
+    private static let signatureCityStatePattern =
+        try? NSRegularExpression(pattern: "^" + signatureCityWords + ",\\s*(?:" + signatureStateCodes + ")$")
 
     /// A city-and-state row (`signatureCityStatePattern`) between a name or title directly
     /// above it (`isSignatureSupportLine`) and a contact row directly below it, with no blank
@@ -1010,6 +1036,7 @@ extension EmailDOMQuoteRemover {
         var bannerElements: [Element] = []
         var beforeBannerLines: ScanState?
         var lastBannerLine: Int?
+        var bannerLinesAreNames = true
         func takesBannerLine(_ index: Int) -> Bool {
             bannerElements.count < maximumSignatureBannerLines && contactLineCount >= 2 &&
                 isSignatureBannerLine(lines[index], contactElement: lines[lastContact].element)
@@ -1047,8 +1074,18 @@ extension EmailDOMQuoteRemover {
             scanIndex -= 1
         }
 
-        // The scan as it stood once the sender's own name row was taken, the highest of them.
+        // The scan as it stood once the sender's own name row was taken, the first one going up.
+        // A second one counts only directly above it: what stands between two of them is what the
+        // author typed ("Jane Smith" over "Vegetarian", an order or a badge), signed below.
         var atOwnName: (row: Int, state: ScanState)?
+        var typedBetweenOwnNames = false
+        func tookOwnName() {
+            // Once and for all, or a page of names over one typed row is read again at each.
+            if !typedBetweenOwnNames, let lower = atOwnName?.row {
+                typedBetweenOwnNames = lines[(signatureStart + 1)..<lower].contains { !$0.text.isEmpty }
+            }
+            if !typedBetweenOwnNames { atOwnName = (signatureStart, scanState()) }
+        }
 
         while scanIndex >= scanStart {
             let text = lines[scanIndex].text
@@ -1098,7 +1135,7 @@ extension EmailDOMQuoteRemover {
                     signatureSupportLineCount += 1
                     signatureStart = scanIndex
                     scanIndex -= 1
-                    atOwnName = (signatureStart, scanState())
+                    tookOwnName()
                     continue
                 }
             }
@@ -1123,7 +1160,7 @@ extension EmailDOMQuoteRemover {
                 }
                 signatureStart = scanIndex
                 scanIndex -= 1
-                if isOwnName { atOwnName = (signatureStart, scanState()) }
+                if isOwnName { tookOwnName() }
                 continue
             }
 
@@ -1152,6 +1189,7 @@ extension EmailDOMQuoteRemover {
                 if takesBannerLine(scanIndex) {
                     if beforeBannerLines == nil { beforeBannerLines = scanState() }
                     bannerElements.append(lines[scanIndex].element)
+                    bannerLinesAreNames = bannerLinesAreNames && readsAsOrganizationName(text)
                     lastBannerLine = scanIndex
                     signatureStart = scanIndex
                     scanIndex -= 1
@@ -1179,7 +1217,7 @@ extension EmailDOMQuoteRemover {
         // With no sign-off the signature starts at the sender's own name, unless shape alone
         // starts it higher. Rows above the name were taken for their shape, and a banner line
         // among them is none of this signature's.
-        if !sawSignOffBeforeSignature, let atOwnName, senderEvidence.topOwnNameRow == atOwnName.row,
+        if !sawSignOffBeforeSignature, let atOwnName, let topOwnName = senderEvidence.topOwnNameRow, topOwnName <= atOwnName.row,
            signatureStart < atOwnName.row, atOwnName.row < topOfShape ?? Int.max {
             rewind(to: atOwnName.state)
             precedingBodyLine = previousNonEmptyLineIndex(before: atOwnName.row, lowerBound: 0, in: lines).map { lines[$0].text }
@@ -1206,7 +1244,15 @@ extension EmailDOMQuoteRemover {
             guard let lastBannerLine, let ownName = senderEvidence.topOwnNameRow else { return false }
             return ownName < lastBannerLine
         }
-        if beforeBannerLines != nil, !standsUnderOwnName(),
+        // Or between the author's sign-off and their own address, where every one of them is
+        // written as an organization's name: "Regards." over "Jane", the bank's row, its address
+        // and jane@example.com in one block (reported 2026-12-23). No row there is the sender's
+        // full name, so nothing else says whose bank it is. A banner line taken for its emphasis
+        // alone may be a note typed in bold after the closing, and still asks for its container.
+        func standsOverOwnAddress() -> Bool {
+            sawSignOffBeforeSignature && senderEvidence.holdsOwnAddress && bannerLinesAreNames
+        }
+        if beforeBannerLines != nil, !standsUnderOwnName(), !standsOverOwnAddress(),
            !(sawSignOffBeforeSignature &&
              sharesContainerWithout(lines[scanIndex].element, bannerElements + [lines[lastContact].element])) {
             _ = dropBannerLines()
@@ -2498,8 +2544,13 @@ extension EmailDOMQuoteRemover {
             matchesEntireLine(signatureLinkedEmailAddressPattern, text: address)
     }
 
+    private static func isNamedAddressLine(_ text: String) -> Bool {
+        matchesEntireLine(signatureNamedAddressPattern, text: text)
+    }
+
     private static func isSignaturePostalLine(_ text: String) -> Bool {
-        text.rangeOfCharacter(from: .decimalDigits) != nil &&
+        if isNamedAddressLine(text) { return true }
+        return text.rangeOfCharacter(from: .decimalDigits) != nil &&
             text.range(of: #"^(?:\d|suite\b|ste\b|floor\b|fl\b)"#, options: [.regularExpression, .caseInsensitive]) != nil &&
             signatureAddressPattern?.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
     }
@@ -2828,7 +2879,8 @@ extension EmailDOMQuoteRemover {
         if signatureAddressPattern?.firstMatch(in: text, options: [], range: range) != nil {
             return true
         }
-        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil {
+        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil ||
+            isNamedAddressLine(text) {
             return true
         }
         if signatureStandaloneContactLabelPattern?.firstMatch(in: text, options: [], range: range) != nil {
@@ -2856,7 +2908,8 @@ extension EmailDOMQuoteRemover {
         if signatureAddressPattern?.firstMatch(in: text, options: [], range: range) != nil {
             return true
         }
-        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil {
+        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil ||
+            isNamedAddressLine(text) {
             return true
         }
         if signatureStandaloneContactLabelPattern?.firstMatch(in: text, options: [], range: range) != nil {

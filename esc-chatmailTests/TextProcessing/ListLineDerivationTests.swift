@@ -144,6 +144,21 @@ final class ListLineDerivationTests: XCTestCase {
         XCTAssertEqual(plain.listLine, Self.longLines.map { $0 + "." }.joined(separator: " "))
     }
 
+    /// A digest of signed entries, longer than the cap. Wherever the cap falls, the end of the
+    /// capped text is no message's end, and the entries after it stay in the line.
+    ///
+    /// Revert-check: `listLine(of:capped:remainder:)` asking for a signature whatever the
+    /// remainder fails this.
+    func testListLine_ofADigestPastTheCap_holdsItsLastEntry() {
+        let entry = "The meeting moved to a later date.\n\nThanks,\nJane\n555-123-4567\njane@example.com\n\n"
+        for shift in stride(from: 0, to: entry.count, by: 6) {
+            let text = String(repeating: "x", count: shift) + "\n\n" + String(repeating: entry, count: 900) + "The very last line."
+            XCTAssertGreaterThan(text.utf16.count, 65_536, "Fixture: past the cap")
+            let derived = ChatBubbleTextProcessor.plainTextOnlyFallback(from: text, sender: .unknown)
+            XCTAssertEqual(derived.listLine?.hasSuffix("The very last line."), true, "shift \(shift)")
+        }
+    }
+
     /// Where a quote was cut ahead of the cap, what lies past it is quote too.
     ///
     /// Revert-check: `isWhole` in `listLine(of:capped:remainder:)` answering true fails both.
@@ -178,11 +193,17 @@ final class ListLineDerivationTests: XCTestCase {
         XCTAssertEqual(formatted.listLine, own.listLine)
     }
 
-    /// The user's own reply, typed with a signature the bubble shows. The conversation's line must
+    /// The user's own reply, typed with a signature the bubble shows: the conversation's line does
     /// not change when Gmail's copy replaces the optimistic row.
     ///
     /// Revert-check: `removeSignatureForListLine` answering nil fails this.
-    func testOwnMail_echoesListLineIsTheOptimisticRows() {
+    ///
+    /// HONEST SCOPE: only for a signature under a sign-off. Contact details the user typed with
+    /// none ("Here is my info", a name, a phone) are all in the echo's line, and the optimistic
+    /// row's still leaves them out, so there the line grows when the copy arrives. That one is the
+    /// plain-text scorer's (`EmailTextProcessor.createCleanSnippet`), and deriving it as the echo's
+    /// is a change to the send path.
+    func testOwnMail_signedReply_echoesListLineIsTheOptimisticRows() {
         let typed = ["I can do Tuesday.", "Best regards,", "Kevin Example", "Managing Partner | Example Capital", "www.example.com"]
         let optimistic = EmailTextProcessor.createCleanSnippet(from: typed.joined(separator: "\n"), maxLength: Int.max, sender: .unknown)
         let echo = ChatBubbleTextProcessor.htmlCompatibilityFallback(
@@ -193,6 +214,15 @@ final class ListLineDerivationTests: XCTestCase {
         XCTAssertEqual(optimistic, "I can do Tuesday. Best regards, Kevin Example")
         XCTAssertEqual(echo.listLine, optimistic)
         XCTAssertEqual(onOneLine(echo.mainText), typed.joined(separator: " "), "Fixture: the bubble keeps the rows")
+    }
+
+    /// The difference the test above names, pinned so that a change to either side is seen.
+    func testOwnMail_contactDetailsWithNoSignOff_echoesListLineHoldsThemAll() {
+        let typed = "Here is my info\nKevin Example\n555-123-4567\nkevin@example.com"
+        let echo = ChatBubbleTextProcessor.plainTextOnlyFallback(from: typed, formatSignOffLineBreaks: false, sender: .unknown)
+
+        XCTAssertEqual(EmailTextProcessor.createCleanSnippet(from: typed, maxLength: Int.max, sender: .unknown), "Here is my info")
+        XCTAssertEqual(echo.listLine, onOneLine(typed))
     }
 
     // MARK: - Signatures the bubble keeps

@@ -125,13 +125,16 @@ enum ChatBubbleTextProcessor {
     /// middle, where the text's own end is compared instead of its length.
     ///
     /// `asReceived` is the same text with its lines as they came, for the signature the bubble
-    /// keeps and the list does not. It is used only where what it leaves is how the line begins.
+    /// keeps and the list does not. It is used only where what it leaves is how the line begins,
+    /// and where nothing lies past the cap: the end of a capped text is no message's end, and a
+    /// digest whose cap fell under one entry's signature lost every entry after it.
     static func listLine(
         of text: String, capped: String, remainder: String, droppedLinesInside: Bool = false,
         asReceived: String, sender: SignatureSender
     ) -> String? {
         var line = condensed(text)
-        if let unsigned = PlainTextSignatureRemover.removeSignatureForListLine(from: asReceived, sender: sender).map(condensed),
+        if remainder.isEmpty,
+           let unsigned = PlainTextSignatureRemover.removeSignatureForListLine(from: asReceived, sender: sender).map(condensed),
            !unsigned.isEmpty, line.hasPrefix(unsigned) {
             line = unsigned
         } else if !remainder.isEmpty {
@@ -275,6 +278,16 @@ enum ChatBubbleTextProcessor {
             applyTrailingContactSignatureRemoval: cleanup.applyTrailingContactSignatureRemoval,
             sender: sender
         )
+
+        // A signature with a logo is all there is of some messages, and the cleanup the sender
+        // emptied of text still holds the image, which counts as content (`HTMLCleanupFallback`).
+        // What follows would show the whole signature where the line shapes alone leave a name.
+        if extracted == nil, !sender.isUnknown {
+            return processHTML(
+                html, decodeHTMLEntities: decodeHTMLEntities, formatSignOffLineBreaks: formatSignOffLineBreaks,
+                classifyRichContent: classifyRichContent, sender: .unknown
+            )
+        }
 
         if extracted == nil {
             extracted = extractPlainTextFromHTML(

@@ -581,16 +581,10 @@ extension EmailDOMQuoteRemover {
 
     private static func removeAllSiblingsAfter(_ node: Node) throws {
         guard let parent = node.parent() as? Element else { return }
-        var found = false
-        let children = parent.getChildNodes()
-        for child in children {
-            if found {
-                try child.remove()
-                continue
-            }
-            if child === node {
-                found = true
-            }
+        // The last first: SwiftSoup renumbers every sibling after the one it removes.
+        for child in parent.getChildNodes().reversed() {
+            if child === node { return }
+            try child.remove()
         }
     }
 }
