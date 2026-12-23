@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Input shape detection
 //
 // Decides whether the input HTML is a full document or a bare fragment, so
-// `removeQuotes(from:mode:)` can mirror the legacy contract (fragment in →
+// `removeQuotes(from:mode:sender:)` can mirror the legacy contract (fragment in →
 // fragment out). Pure string scanning; no DOM parse required.
 extension EmailDOMQuoteRemover {
 

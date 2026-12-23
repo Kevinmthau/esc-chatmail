@@ -11,10 +11,10 @@ extension MessageBubbleLoader {
     /// has-HTML-source argument from the HTML analysis for that reason: the resolver derives
     /// that term from stored state, as the writers must.
     ///
-    /// Only the classifier term is memoized, under the candidate's source signature, which
-    /// is all that key covers. Own rows and the fallback-text term are decided fresh on
-    /// every call; memoized with the classifier they outlived a changed snippet, body or
-    /// storage URI.
+    /// Only the classifier term is memoized, under the candidate's source signature and the
+    /// sender the candidate is cleaned with, which is all that key covers. Own rows and the
+    /// fallback-text term are decided fresh on every call; memoized with the classifier they
+    /// outlived a changed snippet, body or storage URI.
     func loadRichContentClassification(
         from request: MessageBubbleContentRequest,
         accountContext: MessageBubbleAccountWorkContext
@@ -45,7 +45,7 @@ extension MessageBubbleLoader {
                 generation: generation
             ) {
             case .html(let html):
-                return RichContentClassifier.hasGenuineRichContentAfterCleanup(html)
+                return RichContentClassifier.hasGenuineRichContentAfterCleanup(html, sender: inputs.sender)
             case .none:
                 return false
             case .undetermined:
@@ -59,7 +59,7 @@ extension MessageBubbleLoader {
             for: request,
             accountContext: accountContext
         )
-        let variantKey = RenderedMessageVariantKey(MessageBubbleContentSource.richContentAnalysisMode)
+        let variantKey = MessageBubbleContentSource.richContentAnalysisVariantKey(for: inputs.sender)
         if let memoized = await renderedMessageCache.richContentClassification(
             messageId: request.messageID,
             sourceSignature: sourceSignature,
@@ -95,7 +95,7 @@ extension MessageBubbleLoader {
             for: request,
             accountContext: accountContext
         )
-        let chatVariantKey = RenderedMessageVariantKey(MessageBubbleContentSource.chatBubblePreviewMode)
+        let chatVariantKey = MessageBubbleContentSource.chatBubblePreviewVariantKey(for: request.signatureSender)
 
         var fallbackSourceSignature: String?
         func resolveFallbackSourceSignature() -> String {
@@ -222,7 +222,8 @@ extension MessageBubbleLoader {
            ) {
             let recoveredResult = ChatBubbleTextProcessor.htmlCompatibilityFallback(
                 from: recoveredHTML,
-                classifyRichContent: true
+                classifyRichContent: true,
+                sender: request.signatureSender
             )
             let recoveredHasRichContent =
                 recoveredResult.hasRichContent || shouldAttemptNewsletterFallbackRecovery
@@ -260,12 +261,16 @@ extension MessageBubbleLoader {
             messageId: request.messageID,
             bodyStorageURI: request.bodyStorageURI,
             handler: htmlContentHandler,
-            expectedAccountGeneration: accountContext.htmlContent
+            expectedAccountGeneration: accountContext.htmlContent,
+            sender: request.signatureSender
         )
         var cacheSourceSignature = sourceSignature
 
         if processedResult.plainText == nil, let text = request.bodyText {
-            let fallbackResult = MessageBubbleContentSource.bodyTextFallback(from: text)
+            let fallbackResult = MessageBubbleContentSource.bodyTextFallback(
+                from: text,
+                sender: request.signatureSender
+            )
             processedResult = (
                 fallbackResult.mainText,
                 fallbackResult.hasRichContent,
@@ -282,7 +287,7 @@ extension MessageBubbleLoader {
             ),
             messageId: request.messageID,
             sourceSignature: cacheSourceSignature,
-            variantKey: RenderedMessageVariantKey(MessageBubbleContentSource.chatBubblePreviewMode),
+            variantKey: MessageBubbleContentSource.chatBubblePreviewVariantKey(for: request.signatureSender),
             expectedAccountGeneration: accountContext.renderedMessage
         )
 

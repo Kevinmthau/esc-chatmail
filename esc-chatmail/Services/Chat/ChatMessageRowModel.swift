@@ -380,10 +380,20 @@ struct ChatMessageRowModel: Equatable {
             isForwardedEmail: isForwardedEmail,
             isLikelyCalendarInvite: isLikelyCalendarInvite,
             effectiveSenderEmail: effectiveSenderEmail,
+            signatureSender: signatureSender,
             attachmentSnapshots: attachments.map(\.bubbleSnapshot),
             storedRichContentVerdict: storedRichContentVerdict,
             messageObjectID: messageObjectID
         )
+    }
+
+    /// Who sent this row, as its signature decisions read it: the header's own name and
+    /// address (`senderName`, `senderEmail`), which are the row's stored fields, and
+    /// `.unknown` for an own row. `Message.signatureSender` is the same value for the same
+    /// row; the mapper's trimmed address and the stored one differ by nothing the value
+    /// keeps.
+    var signatureSender: SignatureSender {
+        SignatureSender.of(senderName: senderName, senderEmail: senderEmail, isFromMe: isFromMe)
     }
 
     func displayableAttachments(

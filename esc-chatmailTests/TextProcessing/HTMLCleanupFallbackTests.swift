@@ -152,14 +152,24 @@ final class HTMLCleanupFallbackTests: XCTestCase {
 
     // MARK: - prepareHTMLForDisplay seam (former copy #2)
 
+    /// The seam and the chain it must equal are given the same sender, by name, so the
+    /// comparison is of one cleanup with itself and not of a cleanup with a sender against
+    /// one without.
+    private let seamSender = SignatureSender(displayName: "Sam Sender", address: "sam@example.com")
+
     func testPrepareHTMLForDisplay_quotedAndSignature_matchesCanonicalChain() {
         let fixtures = [survivesFullCleanupHTML, survivesOnlyQuotedOnlyHTML, survivesNoModeHTML]
 
         for html in fixtures {
-            let seam = HTMLContentLoader.shared.prepareHTMLForDisplay(html, cleanupMode: .quotedAndSignature)
+            let seam = HTMLContentLoader.shared.prepareHTMLForDisplay(
+                html,
+                cleanupMode: .quotedAndSignature,
+                sender: seamSender
+            )
             let canonical = HTMLCleanupFallback.cleanedHTML(
                 from: html,
-                modes: [.quotedAndSignatures, .quotedOnly]
+                modes: [.quotedAndSignatures, .quotedOnly],
+                sender: seamSender
             ).html
             XCTAssertEqual(seam, canonical, "prepareHTMLForDisplay diverged from the canonical chain")
         }
@@ -169,8 +179,8 @@ final class HTMLCleanupFallbackTests: XCTestCase {
         let fixtures = [survivesFullCleanupHTML, survivesOnlyQuotedOnlyHTML, survivesNoModeHTML]
 
         for html in fixtures {
-            let seam = HTMLContentLoader.shared.prepareHTMLForDisplay(html, cleanupMode: .quotedOnly)
-            let canonical = HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedOnly]).html
+            let seam = HTMLContentLoader.shared.prepareHTMLForDisplay(html, cleanupMode: .quotedOnly, sender: seamSender)
+            let canonical = HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedOnly], sender: seamSender).html
             XCTAssertEqual(seam, canonical, "prepareHTMLForDisplay diverged from the canonical chain")
         }
     }

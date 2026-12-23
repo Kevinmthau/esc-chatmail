@@ -1036,7 +1036,10 @@ final class ChatPreviewRepairTests: XCTestCase {
         let stale = try message("001")
         stale.cleanedSnippet = "Keep this reply. Best, Alex Manager alex@example.com"
         let currentPreview = try message("002")
-        currentPreview.chatPreviewText = try XCTUnwrap(MessageProcessor.deriveHTMLChatPreview(from: html))
+        // Derived with the row's own sender, as the repair derives it.
+        currentPreview.chatPreviewText = try XCTUnwrap(
+            MessageProcessor.deriveHTMLChatPreview(from: html, sender: currentPreview.signatureSender)
+        )
         currentPreview.cleanedSnippet = "Old snippet"
         let noHTML = try message("003", storedHTML: false)
         noHTML.cleanedSnippet = "Old snippet"
@@ -1048,7 +1051,7 @@ final class ChatPreviewRepairTests: XCTestCase {
 
         XCTAssertEqual(batch.changedMessageIDs, ["001", "002"])
         viewContext.refreshAllObjects()
-        let derived = try XCTUnwrap(MessageProcessor.deriveHTMLCleanedSnippet(from: html))
+        let derived = try XCTUnwrap(MessageProcessor.deriveHTMLCleanedSnippet(from: html, sender: stale.signatureSender))
         XCTAssertEqual(derived, "Keep this reply. Best, Alex")
         XCTAssertEqual(stale.cleanedSnippet, derived)
         XCTAssertEqual(currentPreview.cleanedSnippet, derived, "A row whose preview is current still gets its snippet")
@@ -1074,7 +1077,11 @@ final class ChatPreviewRepairTests: XCTestCase {
 
         viewContext.refreshAllObjects()
         XCTAssertEqual(row.cleanedSnippet, "Written by ingest")
-        XCTAssertEqual(row.chatPreviewText, MessageProcessor.deriveHTMLChatPreview(from: html), "The preview is set on its own")
+        XCTAssertEqual(
+            row.chatPreviewText,
+            MessageProcessor.deriveHTMLChatPreview(from: html, sender: row.signatureSender),
+            "The preview is set on its own"
+        )
         XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
         withExtendedLifetime(repair) {}
     }

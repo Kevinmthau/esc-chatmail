@@ -1,7 +1,7 @@
 import Foundation
 
 /// The stored state a message's rich-content verdict is a function of. Nothing else is an
-/// input: not `chatPreviewText`, the subject, the newsletter flag, the sender, or attachments.
+/// input: not `chatPreviewText`, the subject, the newsletter flag, or attachments.
 struct RichContentVerdictInputs: Sendable, Equatable {
     let messageID: String
     let isFromMe: Bool
@@ -11,6 +11,13 @@ struct RichContentVerdictInputs: Sendable, Equatable {
     let bodyText: String?
     /// Raw `Message.snippet`, consulted only when `bodyText` is nil.
     let snippet: String?
+    /// The row's stored From name and address as the classifier's cleanup takes them
+    /// (`Message.signatureSender`; `.unknown` for an own row). It travels here, and is part
+    /// of this value's equality, because the refresher classifies from a snapshot of these
+    /// inputs alone, off the context's queue, and writes only where the row's inputs still
+    /// equal that snapshot: a sender read anywhere else would be one the compare-and-set
+    /// cannot see change.
+    let sender: SignatureSender
 }
 
 /// The single definition of a message's rich-content verdict:
@@ -28,7 +35,8 @@ struct RichContentVerdictInputs: Sendable, Equatable {
 /// The loader evaluates it in two steps (`cheapTerms`, then `classifierCandidate`) so it can
 /// memoize the one expensive part, the classifier, under the candidate's source signature.
 /// The terms outside the classifier are evaluated fresh on every call: memoized together
-/// with it they went stale, because the memo's key covers only the candidate.
+/// with it they went stale, because the memo's key covers only the candidate and the sender
+/// it is cleaned with (`MessageBubbleContentSource.richContentAnalysisVariantKey`).
 enum RichContentVerdictResolver {
     /// Where the message's stored HTML comes from.
     enum StoredHTML: Sendable {
@@ -158,14 +166,18 @@ enum RichContentVerdictResolver {
     /// "not rich" from it would render a rich row's text at mount and then swap it for a
     /// card on every open.
     ///
-    /// - Parameter classify: the classifier, replaceable so sync can substitute the answer it
-    ///   pre-computed for the exact string it saved (`MessagePersister.richContentPrerun`).
+    /// - Parameter classify: stands in for the classifier, so sync can substitute the answer
+    ///   it pre-computed for the exact string it saved (`MessagePersister.richContentPrerun`).
+    ///   With none, the classifier runs with the inputs' own sender
+    ///   (`RichContentClassifier.hasGenuineRichContentAfterCleanup(_:sender:)`), which is
+    ///   why this is optional and not a default function value: the default depends on
+    ///   `inputs`.
     static func verdict(
         for inputs: RichContentVerdictInputs,
         storedHTML: StoredHTML = .readThroughHandler,
         handler: HTMLContentHandler,
         expectedAccountGeneration: HTMLContentAccountGeneration? = nil,
-        classify: (String) -> Bool = RichContentClassifier.hasGenuineRichContentAfterCleanup
+        classify: ((String) -> Bool)? = nil
     ) -> RichContentVerdict {
         guard !inputs.isFromMe else { return .notRich }
 
@@ -193,7 +205,8 @@ enum RichContentVerdictResolver {
                 generation: generation
             ) {
             case .html(let html):
-                isRich = classify(html)
+                isRich = classify?(html) ??
+                    RichContentClassifier.hasGenuineRichContentAfterCleanup(html, sender: inputs.sender)
             case .none:
                 isRich = false
             case .undetermined:

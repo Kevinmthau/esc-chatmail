@@ -18,14 +18,21 @@ extension HTMLContentLoader {
         PlainTextBodyNormalizer.normalizedMeaningfulPlainText(from: text)
     }
 
-    func prepareHTMLForDisplay(_ html: String, cleanupMode: HTMLContentCleanupMode) -> String {
+    /// - Parameter sender: who sent the message, for the cleanup a mode asks for. The
+    ///   preview card passes the row's (`EmailPreviewPipelineRequest.sender`); the reader,
+    ///   whose mode is `.none`, has no cleanup to give one to.
+    func prepareHTMLForDisplay(_ html: String, cleanupMode: HTMLContentCleanupMode, sender: SignatureSender) -> String {
         switch cleanupMode {
         case .none:
             return html
         case .quotedOnly:
-            return HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedOnly]).html
+            return HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedOnly], sender: sender).html
         case .quotedAndSignature:
-            return HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedAndSignatures, .quotedOnly]).html
+            return HTMLCleanupFallback.cleanedHTML(
+                from: html,
+                modes: [.quotedAndSignatures, .quotedOnly],
+                sender: sender
+            ).html
         }
     }
 
@@ -36,8 +43,13 @@ extension HTMLContentLoader {
 
         // Match Apple Mail's default behavior: display the main content and collapse
         // quoted history behind a "See More" affordance.
-        // Keep the sender's sign-off visible (signature removal is a chat-bubble concern).
-        let extraction = PlainTextQuoteRemover.extractQuotes(from: normalized, removingSignature: false)
+        // Keep the sender's sign-off visible (signature removal is a chat-bubble concern),
+        // so there is no signature decision here to give a sender to.
+        let extraction = PlainTextQuoteRemover.extractQuotes(
+            from: normalized,
+            removingSignature: false,
+            sender: .unknown
+        )
         let main = linkifyPlainTextForHTML(extraction.mainContent)
 
         let quotedHTML: String = extraction.quotedParts.map { part in

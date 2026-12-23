@@ -218,6 +218,7 @@ extension MessagePersister {
             let previousSenderEmail = existingMessage.senderEmail
             let previousSenderName = existingMessage.senderName
             let previousIsFromMe = existingMessage.isFromMe
+            let previousVerdictInputs = existingMessage.richContentVerdictInputs
             var senderHeaderDisplayNameUpdateEmails = Set<String>()
             var senderHeaderDisplayNameUpdateConversationIDs = Set<NSManagedObjectID>()
             let shouldPreserveLocalMailboxState = HistoryProcessor.hasPendingLocalModification(message: existingMessage)
@@ -428,17 +429,22 @@ extension MessagePersister {
             // Re-stamp whenever this update could have changed the verdict or
             // left it unknown. A refetch that saved HTML always does (the
             // pre-run makes that free). One that brought no HTML can still
-            // rewrite snippet and bodyText, and every update rewrites
-            // isFromMe from that fetch's alias set, none of which shows up in
-            // the rendered-content change flags below. A verdict left over
+            // rewrite snippet and bodyText, the From name and address the
+            // classifier's cleanup takes, and isFromMe, which every update
+            // rewrites from that fetch's alias set. A verdict left over
             // from the old inputs would be rendered as known: "not rich" on a
             // now-received row shows its text and then swaps to a card.
-            // (bodyStorageURI, the fourth input, changes here only when HTML
-            // was saved, which already re-stamps.)
-            let verdictInputsChanged =
-                existingMessage.isFromMe != previousIsFromMe ||
-                existingMessage.bodyText != previousBodyText ||
-                existingMessage.snippet != previousSnippet
+            // (bodyStorageURI changes here only when HTML was saved, which
+            // already re-stamps.)
+            //
+            // Asked of the inputs themselves, whole, so a field added to them
+            // is a term here without being named. Not the sender-header flag
+            // above, which is for display names: it compares normalized
+            // addresses where the cleanup compares the address as written,
+            // it is set for an own row, whose sender is `.unknown` before and
+            // after, and it does not see isFromMe change.
+            let verdictInputs = existingMessage.richContentVerdictInputs
+            let verdictInputsChanged = verdictInputs != previousVerdictInputs
             if savedBodyStorageURI != nil ||
                 verdictInputsChanged ||
                 existingMessage.storedRichContentVerdict == .unknown {
@@ -668,7 +674,13 @@ extension MessagePersister {
                 didUpdate: true,
                 modifiedConversationID: modifiedConversationID,
                 reroutedFromConversationID: reroutedFromConversationID,
-                shouldInvalidateRenderedContent: bodyStorageURIChanged || bodyTextChanged || chatPreviewTextChanged || snippetChanged || htmlSourceSignatureChanged,
+                // The sender term is cleanup, not what keeps a cache right: every
+                // in-memory value derived with a sender carries it in its key
+                // (`SignatureSender.cacheKeyComponent`), so an entry for the sender
+                // the row had is never asked for again. This only frees it.
+                shouldInvalidateRenderedContent: bodyStorageURIChanged || bodyTextChanged || chatPreviewTextChanged ||
+                    snippetChanged || htmlSourceSignatureChanged ||
+                    verdictInputs.sender != previousVerdictInputs.sender,
                 htmlSourceDidChange: htmlSourceSignatureChanged,
                 changedHTMLSourceSignature: htmlSourceSignatureChanged ? incomingHTMLSourceSignature : nil,
                 participantDisplayNameUpdateEmails: displayNameUpdateEmails,

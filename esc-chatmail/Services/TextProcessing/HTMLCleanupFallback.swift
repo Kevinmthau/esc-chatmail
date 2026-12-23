@@ -17,9 +17,11 @@ enum HTMLCleanupFallback {
         let appliedMode: HTMLQuoteRemover.RemovalMode?
     }
 
+    /// - Parameter sender: who sent the message, handed to every mode's cleanup.
     static func cleanedHTML(
         from html: String,
-        modes: [HTMLQuoteRemover.RemovalMode]
+        modes: [HTMLQuoteRemover.RemovalMode],
+        sender: SignatureSender
     ) -> Result {
         // `hasMeaningfulContent` is a pure function of its input, so a mode
         // whose output is byte-identical to one already judged non-meaningful
@@ -27,7 +29,7 @@ enum HTMLCleanupFallback {
         // was found) cannot come out differently; skip the repeat check.
         var rejectedOutputs: [String] = []
         for mode in modes {
-            let cleaned = HTMLQuoteRemover.removeQuotes(from: html, mode: mode) ?? html
+            let cleaned = HTMLQuoteRemover.removeQuotes(from: html, mode: mode, sender: sender) ?? html
             if rejectedOutputs.contains(where: { $0.utf8.elementsEqual(cleaned.utf8) }) {
                 continue
             }

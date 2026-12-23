@@ -119,6 +119,15 @@ struct MessageBubbleContentRequest: Sendable {
     let isForwardedEmail: Bool
     let isLikelyCalendarInvite: Bool
     let effectiveSenderEmail: String?
+    /// Who sent the row, as every signature decision of its load reads it: the classifier's
+    /// cleanup, the compatibility text and its recovery, `richContentVerdictInputs` and the
+    /// image analysis all take this one value. Built from the row's own header name and
+    /// header address (`ChatMessageRowModel.makeContentRequest`), never from
+    /// `effectiveSenderEmail`, which is the From participant's normalized address where the
+    /// header named none: the verdict's writers read the row's stored fields
+    /// (`Message.signatureSender`), and a load that cleaned with another address would
+    /// disagree with the verdict they stored.
+    let signatureSender: SignatureSender
     let attachmentSnapshots: [MessageBubbleAttachmentSnapshot]
     /// The row's persisted verdict as stored (`Message.storedRichContentVerdict`), not gated
     /// the way `ChatMessageRowModel.knownRichContentVerdict` is. The loader recomputes the
@@ -137,7 +146,8 @@ struct MessageBubbleContentRequest: Sendable {
             isFromMe: isFromMe,
             bodyStorageURI: bodyStorageURI,
             bodyText: bodyText,
-            snippet: snippet
+            snippet: snippet,
+            sender: signatureSender
         )
     }
 
@@ -156,6 +166,7 @@ struct MessageBubbleContentRequest: Sendable {
         isForwardedEmail: Bool,
         isLikelyCalendarInvite: Bool,
         effectiveSenderEmail: String?,
+        signatureSender: SignatureSender,
         attachmentSnapshots: [MessageBubbleAttachmentSnapshot],
         storedRichContentVerdict: RichContentVerdict = .unknown,
         messageObjectID: NSManagedObjectID? = nil
@@ -175,6 +186,7 @@ struct MessageBubbleContentRequest: Sendable {
         self.isForwardedEmail = isForwardedEmail
         self.isLikelyCalendarInvite = isLikelyCalendarInvite
         self.effectiveSenderEmail = effectiveSenderEmail
+        self.signatureSender = signatureSender
         self.attachmentSnapshots = attachmentSnapshots
         self.storedRichContentVerdict = storedRichContentVerdict
     }

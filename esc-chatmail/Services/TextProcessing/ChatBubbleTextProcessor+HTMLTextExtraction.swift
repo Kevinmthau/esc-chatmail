@@ -27,7 +27,8 @@ extension ChatBubbleTextProcessor {
         formatSignOffLineBreaks: Bool = true,
         applyPlainTextQuoteRemoval: Bool = false,
         stripStandaloneQuoteAttributionLines: Bool = false,
-        applyTrailingContactSignatureRemoval: Bool = false
+        applyTrailingContactSignatureRemoval: Bool = false,
+        sender: SignatureSender
     ) -> String? {
         // HTML compatibility fallback for records missing chatPreviewText. The
         // extraction itself is DOM-backed; the plain-text quote cleanup below is
@@ -44,12 +45,12 @@ extension ChatBubbleTextProcessor {
             range: NSRange(html.startIndex..., in: html)
         ) != nil
         let contactCleaned = applyTrailingContactSignatureRemoval && !hasProtectedStructure
-            ? PlainTextSignatureRemover.removeTrailingContactSignature(from: textBeforeUnwrap)
+            ? PlainTextSignatureRemover.removeTrailingContactSignature(from: textBeforeUnwrap, sender: sender)
             : textBeforeUnwrap
         let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: contactCleaned)
         let quoteRemoved: String
         if applyPlainTextQuoteRemoval {
-            quoteRemoved = PlainTextQuoteRemover.extractQuotes(from: unwrapped).mainContent
+            quoteRemoved = PlainTextQuoteRemover.extractQuotes(from: unwrapped, sender: sender).mainContent
         } else {
             let headerRemoved = removePlainTextHeaderQuoteBlocks(from: unwrapped)
             let attributionRemoved = stripStandaloneQuoteAttributionLines
@@ -242,14 +243,18 @@ extension ChatBubbleTextProcessor {
         return htmlTextEmailPattern?.firstMatch(in: text, options: [], range: range) != nil
     }
 
-    static func cleanedHTMLForProcessing(_ html: String) -> HTMLProcessingCleanupResult {
+    /// The cleanup the bubble's text and the rich-content verdict both read, so the two are
+    /// cleaned with the same `sender`: a verdict cleaned without it and a text cleaned with it
+    /// would be a stored verdict the load disagrees with.
+    static func cleanedHTMLForProcessing(_ html: String, sender: SignatureSender) -> HTMLProcessingCleanupResult {
         // quotedContainersOnly is the quote-first-reply rescue: when marker
         // truncation wipes the whole body (attribution + blockquote first,
         // content after), removing just the quoted containers keeps the
         // content that follows them.
         let fallback = HTMLCleanupFallback.cleanedHTML(
             from: html,
-            modes: [.quotedAndSignatures, .quotedOnly, .quotedContainersOnly]
+            modes: [.quotedAndSignatures, .quotedOnly, .quotedContainersOnly],
+            sender: sender
         )
         return HTMLProcessingCleanupResult(
             html: fallback.html,

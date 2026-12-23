@@ -399,10 +399,10 @@ final class MessagePersisterRichContentVerdictTests: XCTestCase {
             using: persister
         )
 
-        // Revert-check: the `bodyText != previousBodyText` term of
-        // `verdictInputsChanged` in MessagePersister+Updates.swift. This
-        // update saved no HTML, so without that term the row stays "not rich"
-        // and the bubble shows its text before swapping to a card.
+        // Revert-check: `bodyText` among the inputs `verdictInputsChanged`
+        // compares in MessagePersister+Updates.swift. This update saved no
+        // HTML, so with the body left out of that comparison the row stays
+        // "not rich" and the bubble shows its text before swapping to a card.
         XCTAssertEqual(updated.inputs.bodyText, RichVerdictFixture.newsletterFallbackText)
         XCTAssertEqual(updated.inputs.bodyStorageURI, created.inputs.bodyStorageURI)
         XCTAssertEqual(updated.inputs.snippet, created.inputs.snippet)
@@ -430,8 +430,8 @@ final class MessagePersisterRichContentVerdictTests: XCTestCase {
             using: persister
         )
 
-        // Revert-check: the `snippet != previousSnippet` term of
-        // `verdictInputsChanged` in MessagePersister+Updates.swift.
+        // Revert-check: `snippet` among the inputs `verdictInputsChanged`
+        // compares in MessagePersister+Updates.swift.
         XCTAssertNil(updated.inputs.bodyText)
         XCTAssertEqual(updated.inputs.snippet, RichVerdictFixture.newsletterFallbackText)
         XCTAssertEqual(updated.inputs.bodyStorageURI, created.inputs.bodyStorageURI)
@@ -441,10 +441,10 @@ final class MessagePersisterRichContentVerdictTests: XCTestCase {
     func testUpdateExistingMessage_isFromMeFlipsWithoutIncomingHTML_restampsInBothDirections() async throws {
         let persister = makePersister()
 
-        // Revert-check: the `isFromMe != previousIsFromMe` term of
-        // `verdictInputsChanged` in MessagePersister+Updates.swift. Each
-        // update below saves no HTML and changes no text, so without that
-        // term both rows keep the verdict of the other direction.
+        // Revert-check: `isFromMe` among the inputs `verdictInputsChanged`
+        // compares in MessagePersister+Updates.swift. Each update below saves
+        // no HTML and changes no text, so with the flag left out of that
+        // comparison both rows keep the verdict of the other direction.
 
         // Received, then recognised as an own alias by a later fetch.
         let receivedID = uniqueID("flip-to-own")
@@ -476,6 +476,52 @@ final class MessagePersisterRichContentVerdictTests: XCTestCase {
         XCTAssertFalse(nowReceived.inputs.isFromMe)
         assertStoredContentUnchanged(from: own, to: nowReceived)
         XCTAssertEqual(nowReceived.verdict, .rich)
+    }
+
+    /// A refetch that brings no HTML can still rewrite the From name the classifier's
+    /// cleanup takes, and the verdict stored for the old sender is then one for other
+    /// inputs. The row here holds a verdict its stored state does not give, so a re-stamp
+    /// shows as a correction: an update that changes nothing leaves it, a header that is
+    /// the same sender in another spelling leaves it, and a changed sender corrects it.
+    ///
+    /// Revert-check: `verdictInputsChanged` comparing the row's whole inputs before and
+    /// after in MessagePersister+Updates.swift (compared field by field without the sender,
+    /// the last update leaves the stale verdict).
+    func testUpdateExistingMessage_senderChangesWithoutIncomingHTML_restampsFromTheStoredHTML() async throws {
+        let id = uniqueID("update-sender")
+        let persister = makePersister()
+        let created = try await createRow(
+            makeProcessedMessage(id: id, html: RichVerdictFixture.richHTML),
+            using: persister
+        )
+        XCTAssertEqual(created.verdict, .rich)
+        XCTAssertEqual(
+            created.inputs.sender,
+            SignatureSender(displayName: "Example Bank", address: RichVerdictFixture.senderEmail)
+        )
+        try await overwriteRawVerdict(RichContentVerdict.notRich.storedValue(), forMessageID: id)
+
+        let unchanged = try await updateRow(makeProcessedMessage(id: id, html: nil), using: persister)
+        XCTAssertEqual(unchanged.inputs, created.inputs)
+        XCTAssertEqual(unchanged.verdict, .notRich, "Fixture: with no input changed the stored verdict is left as it is")
+
+        var respelled = makeProcessedMessage(id: id, html: nil)
+        respelled.headers.from = "\"EXAMPLE BANK\" <\(RichVerdictFixture.senderEmail.uppercased())>"
+        let sameSender = try await updateRow(respelled, using: persister)
+        XCTAssertEqual(sameSender.inputs, created.inputs, "Another spelling of the header is the same sender")
+        XCTAssertEqual(sameSender.verdict, .notRich)
+
+        var renamed = makeProcessedMessage(id: id, html: nil)
+        renamed.headers.from = "Example Bank Alerts <\(RichVerdictFixture.senderEmail)>"
+        let updated = try await updateRow(renamed, using: persister)
+        XCTAssertEqual(
+            updated.inputs.sender,
+            SignatureSender(displayName: "Example Bank Alerts", address: RichVerdictFixture.senderEmail)
+        )
+        XCTAssertEqual(updated.inputs.bodyText, created.inputs.bodyText)
+        XCTAssertEqual(updated.inputs.snippet, created.inputs.snippet)
+        XCTAssertEqual(updated.inputs.bodyStorageURI, created.inputs.bodyStorageURI)
+        XCTAssertEqual(updated.verdict, .rich)
     }
 
     func testUpdateExistingMessage_unknownVerdictAndNoInputChange_stampsFromTheStoredHTML() async throws {

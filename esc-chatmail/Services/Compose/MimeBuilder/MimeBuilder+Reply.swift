@@ -126,9 +126,15 @@ extension MimeBuilder {
         )
     }
 
+    /// The two preparers below clean the quoted original with no sender. `QuotedMessage`
+    /// has the original's name and address but not whether it was the user's own message,
+    /// which a reply target can be, and a stored draft restores the quote without that
+    /// flag; what a preparer returns is sent, so the user's own text is never cleaned with
+    /// the user's own name as evidence.
     private static func prepareOriginalBodyForQuote(_ body: String?) -> String? {
         guard let body = body else { return nil }
-        let stripped = PlainTextQuoteRemover.removeQuotes(from: body)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = PlainTextQuoteRemover.removeQuotes(from: body, sender: .unknown)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if let stripped = stripped, !stripped.isEmpty {
             return stripped
         }
@@ -139,7 +145,8 @@ extension MimeBuilder {
     private static func prepareOriginalHTMLForQuote(_ html: String?) -> String? {
         guard let trimmed = html?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
-              let stripped = HTMLQuoteRemover.removeQuotes(from: trimmed)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let stripped = HTMLQuoteRemover.removeQuotes(from: trimmed, sender: .unknown)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
               !stripped.isEmpty else {
             return nil
         }

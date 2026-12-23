@@ -78,6 +78,7 @@ extension HTMLContentLoader {
         subject: String?,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode,
+        sender: SignatureSender,
         displayPurpose: HTMLDisplayPurpose,
         originalHTMLPreference: OriginalEmailHTMLPreference,
         accountGeneration: HTMLContentAccountGeneration,
@@ -86,7 +87,7 @@ extension HTMLContentLoader {
         guard contentHandler.isAccountGenerationCurrent(accountGeneration) else {
             return nil
         }
-        let preparedHTML = prepareHTMLForDisplay(html, cleanupMode: cleanupMode)
+        let preparedHTML = prepareHTMLForDisplay(html, cleanupMode: cleanupMode, sender: sender)
 
         // Full original-email reader open path (preferHTML): JavaScript is disabled in every
         // reader/preview WebView config, links are gated by the navigation policy, and the wrapper

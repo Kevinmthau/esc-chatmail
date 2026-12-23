@@ -310,11 +310,15 @@ enum ForwardedMessageDisplayParser {
         return trimmedLines.joined(separator: "\n")
     }
 
+    /// The parser is given text alone (a row's stored texts, or the compose sheet's), so
+    /// the lead-in is cleaned with no sender; its memo's key holds none either
+    /// (`ForwardSummaryMemo`).
     private static func cleanedLeadInText(from text: String) -> String? {
         let result = ChatBubbleTextProcessor.plainTextOnlyFallback(
             from: text,
             sanitizeRawEmailSource: true,
-            decodeHTMLEntities: false
+            decodeHTMLEntities: false,
+            sender: .unknown
         )
         if let mainText = trimmed(result.mainText) {
             return mainText
@@ -403,11 +407,14 @@ enum ForwardedMessageDisplayParser {
         }
     }
 
+    /// The forwarded message's own body, whose sender is whoever the forwarded block
+    /// names, not this message's: cleaned with no sender.
     private static func resolvedPreviewSnippet(from body: String) -> String? {
         let snippet = TextSnippetCreator.createSnippet(
             from: body,
             maxLength: 180,
-            firstSentenceOnly: false
+            firstSentenceOnly: false,
+            sender: .unknown
         )
 
         return trimmed(snippet)

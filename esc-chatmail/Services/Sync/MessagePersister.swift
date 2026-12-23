@@ -467,6 +467,7 @@ actor MessagePersister {
     /// that same string; this computes it where it did not.
     ///
     /// Skipped when the answer cannot matter (`richContentPrerunApplies`).
+    /// Cleaned with the header's sender, as the processor's own pre-run is.
     nonisolated static func richContentPrerun(for processedMessage: ProcessedMessage) -> RichContentPrerun? {
         guard richContentPrerunApplies(to: processedMessage),
               let html = processedMessage.storedHTML else {
@@ -474,7 +475,10 @@ actor MessagePersister {
         }
         return RichContentPrerun(
             html: html,
-            isRich: RichContentClassifier.hasGenuineRichContentAfterCleanup(html)
+            isRich: RichContentClassifier.hasGenuineRichContentAfterCleanup(
+                html,
+                sender: processedMessage.headers.signatureSender
+            )
         )
     }
 

@@ -6,7 +6,8 @@ import Foundation
 enum LegacyOutgoingBodyTextFallback {
     /// Runs the persisted outgoing `bodyText` through the legacy cleanup, then
     /// keeps it only when it is richer than `loadedText`. Shared by the bubble
-    /// loader and the blank-preview backfill.
+    /// loader and the blank-preview backfill. The body is the user's own, so
+    /// the cleanup is given no sender.
     static func preferredBodyText(
         fromBody bodyText: String?,
         over loadedText: String?
@@ -14,7 +15,8 @@ enum LegacyOutgoingBodyTextFallback {
         let result = ChatBubbleTextProcessor.legacyAutoDetectedFallback(
             from: bodyText,
             sanitizeRawEmailSource: true,
-            classifyRichContent: false
+            classifyRichContent: false,
+            sender: .unknown
         )
         return preferredBodyText(result.mainText, over: loadedText)
     }

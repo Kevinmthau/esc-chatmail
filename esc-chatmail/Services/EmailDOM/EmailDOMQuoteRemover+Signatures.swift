@@ -424,7 +424,7 @@ extension EmailDOMQuoteRemover {
     /// script with no letter case or no spaces between words. A field in a language that
     /// writes titles in lowercase ("Responsable des ressources humaines") reads as typed, and
     /// its signature stays.
-    private static func readsAsTypedText(_ text: String) -> Bool {
+    static func readsAsTypedText(_ text: String) -> Bool {
         let words = text.split(whereSeparator: \.isWhitespace)
         if words.count > maximumSignatureFieldWords { return true }
         func isTypedWord(_ word: Substring) -> Bool {
@@ -865,7 +865,10 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    static func truncateTrailingContactSignature(in document: Document) throws {
+    /// - Parameter sender: who sent the message (`SignatureSender`). The scan takes it so
+    ///   every route to this decision carries it, and does not read it: each row is still
+    ///   judged by its markers and its shape alone, whoever the sender is.
+    static func truncateTrailingContactSignature(in document: Document, sender: SignatureSender) throws {
         guard let body = document.body() else { return }
         let lines = signatureLines(in: body)
         guard let lastNonEmpty = lines.indices.last(where: { !lines[$0].text.isEmpty }) else { return }
@@ -1326,7 +1329,7 @@ extension EmailDOMQuoteRemover {
     /// First person singular, or a question (ASCII or full-width question mark). "I" is a
     /// capital and "me" lowercase or capitalized, never all capitals: "ME" is Maine's code;
     /// "my", "mine" and "myself" in any case.
-    private static func isInTheAuthorsVoice(_ text: String) -> Bool {
+    static func isInTheAuthorsVoice(_ text: String) -> Bool {
         text.contains("?") || text.contains("\u{FF1F}") ||
             text.range(of: #"(?<![\p{L}\p{N}_'’ʼ])(?:I|I['’ʼ](?:m|ll|ve|d)|[Mm]e|(?i:my|mine|myself))(?![\p{L}\p{N}_'’ʼ])"#,
                        options: .regularExpression) != nil

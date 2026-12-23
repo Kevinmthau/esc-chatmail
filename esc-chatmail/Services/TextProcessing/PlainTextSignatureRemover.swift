@@ -170,7 +170,10 @@ enum PlainTextSignatureRemover {
 
     // MARK: - Public API
 
-    static func removeSignature(from text: String) -> String {
+    /// - Parameter sender: who sent the message (`SignatureSender`). This scorer has no
+    ///   sender rule and does not read it: it takes the parameter so the plain-text funnel
+    ///   carries the sender as the HTML one does, and a caller cannot leave it out.
+    static func removeSignature(from text: String, sender: SignatureSender) -> String {
         let normalized = withoutTrailingLegalDisclaimer(TextProcessing.normalizeLineEndings(text))
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
@@ -356,7 +359,10 @@ enum PlainTextSignatureRemover {
     /// Contact-only second pass for text extracted from successfully cleaned HTML.
     /// Requires a sign-off because extracted text no longer distinguishes a
     /// signature from authored referrals or contact lists that DOM cleanup kept.
-    static func removeTrailingContactSignature(from text: String) -> String {
+    ///
+    /// - Parameter sender: who sent the message (`SignatureSender`). The pass takes it and
+    ///   does not read it: the sign-off is still the only thing that lets it act.
+    static func removeTrailingContactSignature(from text: String, sender: SignatureSender) -> String {
         let normalized = TextProcessing.normalizeLineEndings(text)
         let lines = normalized.components(separatedBy: "\n")
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)

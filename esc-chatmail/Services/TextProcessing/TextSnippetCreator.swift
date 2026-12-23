@@ -10,11 +10,14 @@ enum TextSnippetCreator {
     ///   - text: The text to create a snippet from
     ///   - maxLength: Maximum length of the snippet (default 5000 to show all new content)
     ///   - firstSentenceOnly: If true, returns only the first sentence
+    ///   - sender: Who sent the message the text is the body of, for the signature pass;
+    ///     `.unknown` for own mail and for text with no message. Required, with no default.
     /// - Returns: A cleaned and optionally truncated snippet
     static func createSnippet(
         from text: String?,
         maxLength: Int = 5000,
-        firstSentenceOnly: Bool = false
+        firstSentenceOnly: Bool = false,
+        sender: SignatureSender
     ) -> String {
         guard let text = text, !text.isEmpty else { return "" }
 
@@ -22,7 +25,7 @@ enum TextSnippetCreator {
         let decodedSourceText = HTMLEntityDecoder.decode(sourceText)
 
         // Clean the text by removing quotes
-        let cleanedText = PlainTextQuoteRemover.removeQuotes(from: decodedSourceText) ?? decodedSourceText
+        let cleanedText = PlainTextQuoteRemover.removeQuotes(from: decodedSourceText, sender: sender) ?? decodedSourceText
 
         // Remove excessive whitespace and newlines
         let condensed = cleanedText

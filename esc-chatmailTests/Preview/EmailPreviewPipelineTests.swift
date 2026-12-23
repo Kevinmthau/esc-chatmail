@@ -671,6 +671,65 @@ final class EmailPreviewPipelineTests: XCTestCase {
         XCTAssertTrue(payload.previewCacheKey.contains("mode:html-preview"))
     }
 
+    /// The card's HTML is cleaned with the row's sender, so the wrapped HTML kept for one
+    /// sender is not another's. The two requests of one sender differ in their snippet, which
+    /// the card's own key holds and the wrapped HTML's does not: they share the wrapped HTML,
+    /// which a payload shows by its storage identity.
+    ///
+    /// Revert-check: the `sender:` component of
+    /// `EmailPreviewPipeline.wrappedPreviewHTMLVariantKey`.
+    func testLoadPreview_wrappedHTML_isKeptForTheSenderItWasCleanedWith() async throws {
+        let messageId = "preview-pipeline-wrapped-sender-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        _ = contentHandler.saveHTML(
+            """
+            <!DOCTYPE html>
+            <html>
+            <body>
+              <table role="presentation" width="100%">
+                <tr><td><img src="https://cdn.example.com/hero.jpg" width="640" height="240" alt=""></td></tr>
+                <tr><td><h1>Design proof</h1></td></tr>
+                <tr><td><p>This rich HTML does not qualify for a native card.</p></td></tr>
+              </table>
+            </body>
+            </html>
+            """,
+            for: messageId
+        )
+        func payload(snippet: String, sender: SignatureSender) async -> HTMLPreviewPayload? {
+            let preview = await pipeline.loadPreview(
+                request: EmailPreviewPipelineRequest(
+                    messageId: messageId,
+                    bodyStorageURI: nil,
+                    bodyText: "Design proof",
+                    cleanedSnippet: snippet,
+                    senderName: "Designer",
+                    senderEmail: "designer@example.com",
+                    subject: "Design proof",
+                    isNewsletter: false,
+                    isForwardedEmail: false,
+                    cleanupMode: .quotedAndSignature,
+                    sender: sender,
+                    isDarkMode: false
+                )
+            )
+            guard case .html(let payload)? = preview else { return nil }
+            return payload
+        }
+        let designer = SignatureSender(displayName: "Dana Designer", address: "designer@example.com")
+        let renamed = SignatureSender(displayName: "Dana Draftsman", address: "designer@example.com")
+
+        let loadedFirst = await payload(snippet: "One", sender: designer)
+        let loadedSameSender = await payload(snippet: "Two", sender: designer)
+        let loadedOtherSender = await payload(snippet: "Three", sender: renamed)
+        let first = try XCTUnwrap(loadedFirst, "Fixture: this body must be shown as an HTML snapshot")
+        let sameSender = try XCTUnwrap(loadedSameSender)
+        let otherSender = try XCTUnwrap(loadedOtherSender)
+
+        XCTAssertEqual(first.htmlStorageIdentity, sameSender.htmlStorageIdentity, "Fixture: a changed snippet alone shares the wrapped HTML")
+        XCTAssertNotEqual(first.htmlStorageIdentity, otherSender.htmlStorageIdentity)
+    }
+
     func testLoadPreview_unusableStoredHTMLFallsBackToPlainTextPreview() async throws {
         let messageId = "preview-pipeline-plain-fallback-\(UUID().uuidString)"
         defer { contentHandler.deleteHTML(for: messageId) }

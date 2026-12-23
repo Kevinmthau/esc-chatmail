@@ -9,8 +9,12 @@ import Foundation
 enum RichContentClassifier {
     /// Runs the chat-bubble HTML cleanup chain first so quoted history and
     /// signatures do not count toward the classification.
-    static func hasGenuineRichContentAfterCleanup(_ html: String) -> Bool {
-        let cleanup = ChatBubbleTextProcessor.cleanedHTMLForProcessing(html)
+    ///
+    /// - Parameter sender: who sent the message, for the cleanup's signature decisions
+    ///   (`RichContentVerdictInputs.sender` for the verdict's writers and the loader).
+    ///   `hasGenuineRichContent` below takes none: it reads HTML that is already cleaned.
+    static func hasGenuineRichContentAfterCleanup(_ html: String, sender: SignatureSender) -> Bool {
+        let cleanup = ChatBubbleTextProcessor.cleanedHTMLForProcessing(html, sender: sender)
         return hasGenuineRichContent(cleanup.html)
     }
 

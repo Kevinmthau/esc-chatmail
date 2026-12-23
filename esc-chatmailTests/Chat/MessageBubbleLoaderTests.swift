@@ -1081,7 +1081,7 @@ final class MessageBubbleLoaderTests: XCTestCase {
             RenderedMessageChatBubbleText(plainText: "Ordinary cached preview", hasRichContent: false),
             messageId: messageId,
             sourceSignature: sourceSignature,
-            variantKey: RenderedMessageVariantKey(MessageBubbleContentSource.chatBubblePreviewMode)
+            variantKey: MessageBubbleContentSource.chatBubblePreviewVariantKey(for: .unknown)
         )
 
         let loader = MessageBubbleLoader(
@@ -2223,7 +2223,7 @@ final class MessageBubbleLoaderTests: XCTestCase {
             RenderedMessageChatBubbleText(plainText: nil, hasRichContent: true),
             messageId: messageId,
             sourceSignature: sourceSignature,
-            variantKey: RenderedMessageVariantKey(MessageBubbleContentSource.chatBubblePreviewMode)
+            variantKey: MessageBubbleContentSource.chatBubblePreviewVariantKey(for: .unknown)
         )
 
         let loader = MessageBubbleLoader(
@@ -2410,6 +2410,104 @@ final class MessageBubbleLoaderTests: XCTestCase {
         let refreshed = await fixture.loader.loadContent(from: request())
         XCTAssertFalse(refreshed.htmlAnalysis.nonDisplayableInlineContentIDs.contains("hidden"))
         XCTAssertEqual(fixture.loader.cachedHTMLAnalysis(for: request()), refreshed.htmlAnalysis)
+    }
+
+    // MARK: - Values derived with a sender are kept for that sender
+
+    /// A refetch can rewrite a row's From name and address while its HTML stays as it was.
+    /// The analysis memo outlives every per-message invalidation, so without the sender in
+    /// its key the analysis built for the sender the row had was the one a fresh row was
+    /// seeded with.
+    ///
+    /// Revert-check: the `sender:` component of `MessageBubbleLoader.htmlAnalysisCacheKey`.
+    func testCachedHTMLAnalysis_seedIsForTheSenderItWasBuiltWith() async throws {
+        let fixture = RichVerdictLoaderFixture()
+        defer { fixture.removeFiles() }
+        try fixture.saveHTML("<p>Current body</p>")
+        let jane = SignatureSender(displayName: "Jane Smith", address: "jane@example.com")
+        let renamed = SignatureSender(displayName: "Jane Smythe", address: "jane@example.com")
+
+        let loaded = await fixture.loader.loadContent(from: fixture.request(signatureSender: jane))
+        XCTAssertTrue(loaded.isComplete)
+        XCTAssertEqual(fixture.loader.cachedHTMLAnalysis(for: fixture.request(signatureSender: jane)), loaded.htmlAnalysis)
+        XCTAssertNil(fixture.loader.cachedHTMLAnalysis(for: fixture.request(signatureSender: renamed)))
+        XCTAssertNil(fixture.loader.cachedHTMLAnalysis(for: fixture.request()), "A row with no sender evidence has its own")
+    }
+
+    /// The classifier cleans its candidate with the sender, so its memoized answer is one
+    /// sender's. The memo here holds a deliberately wrong "not rich" for the first sender, so
+    /// a load that is handed it shows.
+    ///
+    /// Revert-check: `richContentAnalysisVariantKey(for: inputs.sender)` in
+    /// `MessageBubbleLoader.loadRichContentClassification` (one key for every sender hands
+    /// the second sender the first one's answer).
+    func testLoadContent_classifierMemo_isNotSharedBetweenSenders() async throws {
+        let fixture = RichVerdictLoaderFixture()
+        defer { fixture.removeFiles() }
+        try fixture.saveHTML(richVerdictRichHTML)
+        let jane = SignatureSender(displayName: "Jane Smith", address: "jane@example.com")
+        let renamed = SignatureSender(displayName: "Jane Smythe", address: "jane@example.com")
+        let janesRequest = fixture.request(storedRichContentVerdict: .rich, signatureSender: jane)
+
+        let memoized = await fixture.renderedCache.richContentClassification(
+            messageId: fixture.messageID,
+            sourceSignature: fixture.loader.renderedSourceSignature(for: janesRequest),
+            variantKey: MessageBubbleContentSource.richContentAnalysisVariantKey(for: jane),
+            producer: { false }
+        )
+        XCTAssertEqual(memoized, false)
+
+        let forJane = await fixture.loader.loadContent(from: janesRequest)
+        XCTAssertFalse(forJane.hasRichHTMLContent, "Fixture: the memo answers for its own sender")
+        let forRenamed = await fixture.loader.loadContent(
+            from: fixture.request(storedRichContentVerdict: .rich, signatureSender: renamed)
+        )
+        XCTAssertTrue(forRenamed.isComplete)
+        XCTAssertTrue(forRenamed.hasRichHTMLContent)
+    }
+
+    /// The compatibility text of a blank-preview row is derived with the sender, and
+    /// memoized for it.
+    ///
+    /// Revert-check: `chatBubblePreviewVariantKey(for: request.signatureSender)` where
+    /// `MessageBubbleLoader.loadCompatibilityContent` reads the memo.
+    func testLoadContent_compatibilityTextMemo_isNotSharedBetweenSenders() async throws {
+        let fixture = RichVerdictLoaderFixture()
+        defer { fixture.removeFiles() }
+        try fixture.saveHTML("<p>Derived from the stored body.</p>")
+        let jane = SignatureSender(displayName: "Jane Smith", address: "jane@example.com")
+        let renamed = SignatureSender(displayName: "Jane Smythe", address: "jane@example.com")
+        let janesRequest = fixture.request(chatPreviewText: nil, signatureSender: jane)
+
+        await fixture.renderedCache.storeChatBubbleText(
+            RenderedMessageChatBubbleText(plainText: "Memoized for the first sender", hasRichContent: false),
+            messageId: fixture.messageID,
+            sourceSignature: fixture.loader.renderedSourceSignature(for: janesRequest),
+            variantKey: MessageBubbleContentSource.chatBubblePreviewVariantKey(for: jane)
+        )
+
+        let forJane = await fixture.loader.loadContent(from: janesRequest)
+        XCTAssertEqual(forJane.fullTextContent, "Memoized for the first sender", "Fixture: the memo answers for its own sender")
+        let forRenamed = await fixture.loader.loadContent(from: fixture.request(chatPreviewText: nil, signatureSender: renamed))
+        XCTAssertEqual(forRenamed.fullTextContent, "Derived from the stored body.")
+    }
+
+    /// Revert-check: the sender in `MessageBubbleContentSource.chatBubblePreviewVariantKey`
+    /// and `richContentAnalysisVariantKey` (either a constant, two senders share one key).
+    func testVariantKeys_forDerivedTextAndClassifierAnswer_differBySenderAndFromEachOther() {
+        let jane = SignatureSender(displayName: "Jane Smith", address: "jane@example.com")
+        let sameSender = SignatureSender(displayName: "JANE SMITH", address: " Jane@Example.com ")
+        let renamed = SignatureSender(displayName: "Jane Smythe", address: "jane@example.com")
+        let keys: [(SignatureSender) -> RenderedMessageVariantKey] = [
+            MessageBubbleContentSource.chatBubblePreviewVariantKey(for:),
+            MessageBubbleContentSource.richContentAnalysisVariantKey(for:),
+        ]
+        for key in keys {
+            XCTAssertEqual(key(jane), key(sameSender))
+            XCTAssertNotEqual(key(jane), key(renamed))
+            XCTAssertNotEqual(key(jane), key(.unknown))
+        }
+        XCTAssertNotEqual(keys[0](jane), keys[1](jane))
     }
 
     func testCachedHTMLAnalysis_coldPeekDoesNotPopulateFileSignatures() throws {
@@ -2963,7 +3061,7 @@ final class MessageBubbleLoaderTests: XCTestCase {
             await renderedCache.richContentClassification(
                 messageId: messageID,
                 sourceSignature: sourceSignature,
-                variantKey: RenderedMessageVariantKey(MessageBubbleContentSource.richContentAnalysisMode),
+                variantKey: MessageBubbleContentSource.richContentAnalysisVariantKey(for: request.signatureSender),
                 producer: {
                     await gate.enterAndWaitForRelease()
                     // A stale "not rich" for HTML that is rich: nothing may publish it.
@@ -3299,7 +3397,8 @@ private struct RichVerdictLoaderFixture {
         isFromMe: Bool = false,
         isForwardedEmail: Bool = false,
         attachmentSnapshots: [MessageBubbleAttachmentSnapshot] = [],
-        storedRichContentVerdict: RichContentVerdict = .unknown
+        storedRichContentVerdict: RichContentVerdict = .unknown,
+        signatureSender: SignatureSender = .unknown
     ) -> MessageBubbleContentRequest {
         MessageBubbleContentRequest(
             messageID: messageID,
@@ -3316,6 +3415,7 @@ private struct RichVerdictLoaderFixture {
             isForwardedEmail: isForwardedEmail,
             isLikelyCalendarInvite: false,
             effectiveSenderEmail: "alice@example.com",
+            signatureSender: signatureSender,
             attachmentSnapshots: attachmentSnapshots,
             storedRichContentVerdict: storedRichContentVerdict
         )

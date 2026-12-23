@@ -9,9 +9,10 @@ class EmailTextProcessor {
 
     /// Removes quoted text from HTML email content
     /// - Parameter html: The HTML content to clean
+    /// - Parameter sender: Who sent the message the HTML is the body of
     /// - Returns: HTML with quote blocks removed, or nil if input was nil
-    static func removeQuotedFromHTML(_ html: String?) -> String? {
-        HTMLQuoteRemover.removeQuotes(from: html)
+    static func removeQuotedFromHTML(_ html: String?, sender: SignatureSender) -> String? {
+        HTMLQuoteRemover.removeQuotes(from: html, sender: sender)
     }
 
     /// Extracts plain text from HTML, removing tags but preserving structure
@@ -23,15 +24,6 @@ class EmailTextProcessor {
         TextProcessing.extractPlainText(from: html)
     }
 
-    // MARK: - Plain Text Processing
-
-    /// Removes quoted text from plain text email content
-    /// - Parameter text: The plain text content to clean
-    /// - Returns: Text with quotes and signatures removed, or nil if input was nil
-    static func removeQuotedFromPlainText(_ text: String?) -> String? {
-        PlainTextQuoteRemover.removeQuotes(from: text)
-    }
-
     // MARK: - Snippet Creation
 
     /// Creates a clean snippet from email content
@@ -39,46 +31,20 @@ class EmailTextProcessor {
     ///   - text: The text to create a snippet from
     ///   - maxLength: Maximum length of the snippet (default 5000 to show all new content)
     ///   - firstSentenceOnly: If true, returns only the first sentence
+    ///   - sender: Who sent the message the text is the body of; `.unknown` for own mail and
+    ///     for text with no message
     /// - Returns: A cleaned and optionally truncated snippet
     static func createCleanSnippet(
         from text: String?,
         maxLength: Int = 5000,
-        firstSentenceOnly: Bool = false
+        firstSentenceOnly: Bool = false,
+        sender: SignatureSender
     ) -> String {
         TextSnippetCreator.createSnippet(
             from: text,
             maxLength: maxLength,
-            firstSentenceOnly: firstSentenceOnly
+            firstSentenceOnly: firstSentenceOnly,
+            sender: sender
         )
-    }
-
-    // MARK: - Attributed String
-
-    /// Creates an attributed string from HTML for rich display
-    /// - Parameter html: The HTML content to convert
-    /// - Returns: An AttributedString, or nil if conversion fails
-    static func createAttributedString(fromHTML html: String?) -> AttributedString? {
-        guard let html = html else { return nil }
-
-        // Clean the HTML first
-        guard let cleanedHTML = removeQuotedFromHTML(html) else { return nil }
-
-        // Convert to AttributedString
-        guard let data = cleanedHTML.data(using: .utf8) else { return nil }
-
-        do {
-            let nsAttributed = try NSAttributedString(
-                data: data,
-                options: [
-                    .documentType: NSAttributedString.DocumentType.html,
-                    .characterEncoding: String.Encoding.utf8.rawValue
-                ],
-                documentAttributes: nil
-            )
-            return AttributedString(nsAttributed)
-        } catch {
-            Log.debug("Failed to create attributed string from HTML: \(error)", category: .message)
-            return nil
-        }
     }
 }

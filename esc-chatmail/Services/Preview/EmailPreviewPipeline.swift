@@ -12,6 +12,12 @@ struct EmailPreviewPipelineRequest: Sendable {
     let isNewsletter: Bool
     let isForwardedEmail: Bool
     let cleanupMode: HTMLContentCleanupMode
+    /// Who sent the row, for the cleanup `cleanupMode` asks of the card's HTML: built from
+    /// the row model's header name, header address and own flag
+    /// (`ChatMessageRowModel.signatureSender`). `senderName` and `senderEmail` above stay
+    /// what the native cards and the classifier read; they carry no own flag, and an own
+    /// row is `.unknown` here.
+    let sender: SignatureSender
     let isDarkMode: Bool
     /// The row's `Message.isLikelyCalendarInvite`. Gates the invite and reservation summary cards, so
     /// a late calendar attachment reloads the card with the new flag.
@@ -353,6 +359,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
                 subject: request.subject,
                 isDarkMode: request.isDarkMode,
                 cleanupMode: request.cleanupMode,
+                sender: request.sender,
                 expectedAccountGeneration: accountGenerations.html
             ) else {
                 return nil
@@ -487,6 +494,7 @@ final class EmailPreviewPipeline: @unchecked Sendable {
             subject: request.subject,
             isDarkMode: request.isDarkMode,
             cleanupMode: request.cleanupMode,
+            sender: request.sender,
             displayPurpose: .preview,
             timeout: 5.0,
             expectedAccountGeneration: accountGenerations.html
@@ -559,6 +567,8 @@ final class EmailPreviewPipeline: @unchecked Sendable {
             "wrapped-preview-html-v1",
             "body:\(Self.fingerprint(for: previewSource.plainText))",
             "senderEmail:\(Self.fingerprint(for: request.senderEmail))",
+            // The cleanup's sender: the address above is not the name, and not the own flag.
+            "sender:\(request.sender.cacheKeyComponent)",
             "subject:\(Self.fingerprint(for: request.subject))",
             "cleanup:\(request.cleanupMode.rawValue)",
             "dark:\(request.isDarkMode)"

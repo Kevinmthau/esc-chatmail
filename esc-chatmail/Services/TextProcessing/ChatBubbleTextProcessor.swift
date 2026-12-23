@@ -12,19 +12,26 @@ struct ChatBubbleTextProcessorOptions: Sendable {
     let decodeHTMLEntities: Bool
     let formatSignOffLineBreaks: Bool
     let classifyRichContent: Bool
+    /// Who sent the message the content is the body of, for every signature decision the
+    /// derivation makes; `.unknown` for own mail and for text with no message. It has no
+    /// default: ingest, the repair and the bubble loader must derive with the same sender,
+    /// and one that left it out would still compile.
+    let sender: SignatureSender
 
     init(
         inputKind: ChatBubbleTextInputKind,
         sanitizeRawEmailSource: Bool = true,
         decodeHTMLEntities: Bool = true,
         formatSignOffLineBreaks: Bool = true,
-        classifyRichContent: Bool = false
+        classifyRichContent: Bool = false,
+        sender: SignatureSender
     ) {
         self.inputKind = inputKind
         self.sanitizeRawEmailSource = sanitizeRawEmailSource
         self.decodeHTMLEntities = decodeHTMLEntities
         self.formatSignOffLineBreaks = formatSignOffLineBreaks
         self.classifyRichContent = classifyRichContent
+        self.sender = sender
     }
 }
 
@@ -115,7 +122,8 @@ enum ChatBubbleTextProcessor {
                 content,
                 decodeHTMLEntities: options.decodeHTMLEntities,
                 formatSignOffLineBreaks: options.formatSignOffLineBreaks,
-                classifyRichContent: options.classifyRichContent
+                classifyRichContent: options.classifyRichContent,
+                sender: options.sender
             )
         }
 
@@ -123,7 +131,8 @@ enum ChatBubbleTextProcessor {
             content,
             sanitizeRawEmailSource: options.sanitizeRawEmailSource,
             decodeHTMLEntities: options.decodeHTMLEntities,
-            formatSignOffLineBreaks: options.formatSignOffLineBreaks
+            formatSignOffLineBreaks: options.formatSignOffLineBreaks,
+            sender: options.sender
         )
     }
 
@@ -141,10 +150,12 @@ enum ChatBubbleTextProcessor {
 
     /// - Parameter formatSignOffLineBreaks: false for text the user wrote
     ///   (`OwnTextSignOffPolicy`); every other caller keeps the default.
+    /// - Parameter sender: who sent the message (`ChatBubbleTextProcessorOptions.sender`).
     static func htmlCompatibilityFallback(
         from html: String?,
         classifyRichContent: Bool,
-        formatSignOffLineBreaks: Bool = true
+        formatSignOffLineBreaks: Bool = true,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         process(
             content: html,
@@ -153,18 +164,21 @@ enum ChatBubbleTextProcessor {
                 sanitizeRawEmailSource: false,
                 decodeHTMLEntities: true,
                 formatSignOffLineBreaks: formatSignOffLineBreaks,
-                classifyRichContent: classifyRichContent
+                classifyRichContent: classifyRichContent,
+                sender: sender
             )
         )
     }
 
     /// - Parameter formatSignOffLineBreaks: false for text the user wrote
     ///   (`OwnTextSignOffPolicy`); every other caller keeps the default.
+    /// - Parameter sender: who sent the message (`ChatBubbleTextProcessorOptions.sender`).
     static func plainTextOnlyFallback(
         from text: String?,
         sanitizeRawEmailSource: Bool = true,
         decodeHTMLEntities: Bool = true,
-        formatSignOffLineBreaks: Bool = true
+        formatSignOffLineBreaks: Bool = true,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         process(
             content: text,
@@ -173,15 +187,18 @@ enum ChatBubbleTextProcessor {
                 sanitizeRawEmailSource: sanitizeRawEmailSource,
                 decodeHTMLEntities: decodeHTMLEntities,
                 formatSignOffLineBreaks: formatSignOffLineBreaks,
-                classifyRichContent: false
+                classifyRichContent: false,
+                sender: sender
             )
         )
     }
 
+    /// - Parameter sender: who sent the message (`ChatBubbleTextProcessorOptions.sender`).
     static func legacyAutoDetectedFallback(
         from text: String?,
         sanitizeRawEmailSource: Bool = true,
-        classifyRichContent: Bool
+        classifyRichContent: Bool,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         process(
             content: text,
@@ -190,7 +207,8 @@ enum ChatBubbleTextProcessor {
                 sanitizeRawEmailSource: sanitizeRawEmailSource,
                 decodeHTMLEntities: true,
                 formatSignOffLineBreaks: true,
-                classifyRichContent: classifyRichContent
+                classifyRichContent: classifyRichContent,
+                sender: sender
             )
         )
     }
@@ -199,11 +217,12 @@ enum ChatBubbleTextProcessor {
         _ html: String,
         decodeHTMLEntities: Bool,
         formatSignOffLineBreaks: Bool,
-        classifyRichContent: Bool
+        classifyRichContent: Bool,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         // Strip quoted/signature content from HTML first. If that pass removes too much
         // (e.g., transactional templates), fall back to quote-only cleanup or original HTML.
-        let cleanup = cleanedHTMLForProcessing(html)
+        let cleanup = cleanedHTMLForProcessing(html, sender: sender)
 
         var plainText = extractPlainTextFromHTML(
             from: cleanup.html,
@@ -211,7 +230,8 @@ enum ChatBubbleTextProcessor {
             formatSignOffLineBreaks: formatSignOffLineBreaks,
             applyPlainTextQuoteRemoval: cleanup.applyPlainTextQuoteRemoval,
             stripStandaloneQuoteAttributionLines: cleanup.stripStandaloneQuoteAttributionLines,
-            applyTrailingContactSignatureRemoval: cleanup.applyTrailingContactSignatureRemoval
+            applyTrailingContactSignatureRemoval: cleanup.applyTrailingContactSignatureRemoval,
+            sender: sender
         )
 
         if plainText == nil {
@@ -219,7 +239,8 @@ enum ChatBubbleTextProcessor {
                 from: html,
                 decodeHTMLEntities: decodeHTMLEntities,
                 formatSignOffLineBreaks: formatSignOffLineBreaks,
-                applyPlainTextQuoteRemoval: true
+                applyPlainTextQuoteRemoval: true,
+                sender: sender
             )
         }
 
@@ -227,8 +248,10 @@ enum ChatBubbleTextProcessor {
             plainText = RepeatedSignatureRemover.removeSignature(from: currentText) {
                 // Only project the source for a surviving, corroborated contact block.
                 // History is evidence for preview cleanup; canonical HTML remains untouched.
+                // The projection removes no signature, so it makes no signature decision
+                // and has no use for the sender.
                 let sourceText = cappedExtractedText(TextProcessing.extractPlainText(from: html))
-                return PlainTextQuoteRemover.extractQuotes(from: sourceText, removingSignature: false)
+                return PlainTextQuoteRemover.extractQuotes(from: sourceText, removingSignature: false, sender: .unknown)
                     .quotedParts.map(\.text).joined(separator: "\n")
             }
         }
@@ -245,7 +268,8 @@ enum ChatBubbleTextProcessor {
         _ text: String,
         sanitizeRawEmailSource: Bool,
         decodeHTMLEntities: Bool,
-        formatSignOffLineBreaks: Bool
+        formatSignOffLineBreaks: Bool,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         // Legacy/plain-text-only fallback. Normal chat bubbles should use the
         // persisted Message.chatPreviewText and avoid this quote/signature path.
@@ -260,7 +284,7 @@ enum ChatBubbleTextProcessor {
         processed = cappedExtractedText(processed)
 
         let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: processed)
-        let extractionResult = PlainTextQuoteRemover.extractQuotes(from: unwrapped)
+        let extractionResult = PlainTextQuoteRemover.extractQuotes(from: unwrapped, sender: sender)
         let mainContent = formatSignOffLineBreaks
             ? TextProcessing.formatSignOffLineBreaks(in: extractionResult.mainContent)
             : extractionResult.mainContent

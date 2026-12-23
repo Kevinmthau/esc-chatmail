@@ -118,7 +118,16 @@ class MessageProcessor: @unchecked Sendable {
         )
 
         try Task.checkCancellation()
-        processedMessage.cleanedSnippet = createCleanedSnippet(html: content.html, plainText: content.plainText, snippet: gmailMessage.snippet, isFromMe: processedMessage.headers.isFromMe)
+        // One sender for the list line, the preview and the pre-run below, read from the
+        // header the persister stores the row's name and address from.
+        let sender = processedMessage.headers.signatureSender
+        processedMessage.cleanedSnippet = createCleanedSnippet(
+            html: content.html,
+            plainText: content.plainText,
+            snippet: gmailMessage.snippet,
+            isFromMe: processedMessage.headers.isFromMe,
+            sender: sender
+        )
 
         // One cleanup of the stored HTML gives both the chat preview and the
         // rich-content pre-run (content-pipeline-cpu#2), which used to run the
@@ -144,7 +153,8 @@ class MessageProcessor: @unchecked Sendable {
             let derived = Self.deriveHTMLChatPreviewAndVerdict(
                 from: storedHTML,
                 classifiesRichContent: classifiesRichContent,
-                formatsSignOffLineBreaks: formatsSignOffLineBreaks
+                formatsSignOffLineBreaks: formatsSignOffLineBreaks,
+                sender: sender
             )
             storedHTMLDerivation = derived
             return derived
@@ -155,7 +165,8 @@ class MessageProcessor: @unchecked Sendable {
             snippet: gmailMessage.snippet,
             isOutgoingForward: processedMessage.headers.isFromMe &&
                 ForwardingHeuristics.isForwardedSubject(processedMessage.headers.subject),
-            formatsSignOffLineBreaks: formatsSignOffLineBreaks
+            formatsSignOffLineBreaks: formatsSignOffLineBreaks,
+            sender: sender
         )
         if classifiesRichContent, let storedHTML {
             processedMessage.richContentPrerun = RichContentPrerun(
@@ -828,14 +839,25 @@ class MessageProcessor: @unchecked Sendable {
         return text
     }
     
-    private func createCleanedSnippet(html: String?, plainText: String?, snippet: String?, isFromMe: Bool) -> String? {
-        if let fromHTML = Self.deriveHTMLCleanedSnippet(from: html) {
+    private func createCleanedSnippet(
+        html: String?,
+        plainText: String?,
+        snippet: String?,
+        isFromMe: Bool,
+        sender: SignatureSender
+    ) -> String? {
+        if let fromHTML = Self.deriveHTMLCleanedSnippet(from: html, sender: sender) {
             return fromHTML
         }
 
         if let plainText = plainText {
             let sanitizedPlainText = RawEmailSourceSanitizer.extractDisplayText(from: plainText)
-            let result = EmailTextProcessor.createCleanSnippet(from: sanitizedPlainText, maxLength: Int.max, firstSentenceOnly: false)
+            let result = EmailTextProcessor.createCleanSnippet(
+                from: sanitizedPlainText,
+                maxLength: Int.max,
+                firstSentenceOnly: false,
+                sender: sender
+            )
             if !result.isEmpty {
                 return result
             }
@@ -843,7 +865,12 @@ class MessageProcessor: @unchecked Sendable {
 
         if let snippet = snippet {
             let sanitizedSnippet = RawEmailSourceSanitizer.extractDisplayText(from: snippet)
-            let result = EmailTextProcessor.createCleanSnippet(from: sanitizedSnippet, maxLength: Int.max, firstSentenceOnly: false)
+            let result = EmailTextProcessor.createCleanSnippet(
+                from: sanitizedSnippet,
+                maxLength: Int.max,
+                firstSentenceOnly: false,
+                sender: sender
+            )
             if !result.isEmpty {
                 return result
             }
@@ -859,12 +886,14 @@ class MessageProcessor: @unchecked Sendable {
         plainText: String?,
         snippet: String?,
         isOutgoingForward: Bool = false,
-        formatsSignOffLineBreaks: Bool
+        formatsSignOffLineBreaks: Bool,
+        sender: SignatureSender
     ) -> String? {
         if isOutgoingForward {
             let outgoingForwardPreview = createOutgoingForwardChatPreviewText(
                 plainText: plainText,
-                snippet: snippet
+                snippet: snippet,
+                sender: sender
             )
             if outgoingForwardPreview.handled {
                 return outgoingForwardPreview.text
@@ -879,7 +908,8 @@ class MessageProcessor: @unchecked Sendable {
             content: plainText,
             inputKind: .plainText,
             sanitizeRawEmailSource: true,
-            formatsSignOffLineBreaks: formatsSignOffLineBreaks
+            formatsSignOffLineBreaks: formatsSignOffLineBreaks,
+            sender: sender
         ) {
             return plainPreview
         }
@@ -888,7 +918,8 @@ class MessageProcessor: @unchecked Sendable {
             content: snippet,
             inputKind: .plainText,
             sanitizeRawEmailSource: true,
-            formatsSignOffLineBreaks: formatsSignOffLineBreaks
+            formatsSignOffLineBreaks: formatsSignOffLineBreaks,
+            sender: sender
         )
     }
 
@@ -899,26 +930,40 @@ class MessageProcessor: @unchecked Sendable {
     /// (`ChatPreviewRepair.receivedHTMLRederivation`), which re-derives a stored row's
     /// snippet with its preview: until 2026-12-18 only ingest derived it, so a row synced
     /// before a cleanup fix kept the signature the fix removes in its list line.
-    static func deriveHTMLCleanedSnippet(from html: String?) -> String? {
+    ///
+    /// - Parameter sender: who sent the message: the header's at ingest
+    ///   (`ProcessedHeaders.signatureSender`), the row's in the repair
+    ///   (`Message.signatureSender`). The same holds for the two derivations below.
+    static func deriveHTMLCleanedSnippet(from html: String?, sender: SignatureSender) -> String? {
         guard let html else { return nil }
         let snippetReadyHTML = prepareHTMLForSnippet(html)
         // First try to remove quoted content for snippets
-        let cleanedHTML = EmailTextProcessor.removeQuotedFromHTML(snippetReadyHTML) ?? snippetReadyHTML
+        let cleanedHTML = EmailTextProcessor.removeQuotedFromHTML(snippetReadyHTML, sender: sender) ?? snippetReadyHTML
         let plainFromHTML = EmailTextProcessor.extractPlainFromHTML(cleanedHTML)
-        let result = EmailTextProcessor.createCleanSnippet(from: plainFromHTML, maxLength: Int.max, firstSentenceOnly: false)
+        let result = EmailTextProcessor.createCleanSnippet(
+            from: plainFromHTML,
+            maxLength: Int.max,
+            firstSentenceOnly: false,
+            sender: sender
+        )
         if !result.isEmpty {
             return result
         }
 
         // If quote removal stripped everything, try without HTML quote removal
         let plainFromRawHTML = EmailTextProcessor.extractPlainFromHTML(snippetReadyHTML)
-        let fallbackResult = EmailTextProcessor.createCleanSnippet(from: plainFromRawHTML, maxLength: Int.max, firstSentenceOnly: false)
+        let fallbackResult = EmailTextProcessor.createCleanSnippet(
+            from: plainFromRawHTML,
+            maxLength: Int.max,
+            firstSentenceOnly: false,
+            sender: sender
+        )
         return fallbackResult.isEmpty ? nil : fallbackResult
     }
 
     /// Shared by ingest and the versioned repair; never mutates canonical HTML.
-    static func deriveHTMLChatPreview(from html: String?) -> String? {
-        deriveHTMLChatPreviewAndVerdict(from: html, classifiesRichContent: false).mainText
+    static func deriveHTMLChatPreview(from html: String?, sender: SignatureSender) -> String? {
+        deriveHTMLChatPreviewAndVerdict(from: html, classifiesRichContent: false, sender: sender).mainText
     }
 
     /// `deriveHTMLChatPreview` and, with `classifiesRichContent`, the
@@ -931,24 +976,28 @@ class MessageProcessor: @unchecked Sendable {
     static func deriveHTMLChatPreviewAndVerdict(
         from html: String?,
         classifiesRichContent: Bool,
-        formatsSignOffLineBreaks: Bool = true
+        formatsSignOffLineBreaks: Bool = true,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         ChatBubbleTextProcessor.htmlCompatibilityFallback(
             from: html,
             classifyRichContent: classifiesRichContent,
-            formatSignOffLineBreaks: formatsSignOffLineBreaks
+            formatSignOffLineBreaks: formatsSignOffLineBreaks,
+            sender: sender
         )
     }
 
     private func createOutgoingForwardChatPreviewText(
         plainText: String?,
-        snippet: String?
+        snippet: String?,
+        sender: SignatureSender
     ) -> (handled: Bool, text: String?) {
         if ForwardingHeuristics.indicatesForwarding(subject: nil, contentCandidates: [plainText]) {
             return (true, processedChatPreviewText(
                 content: plainText,
                 inputKind: .plainText,
-                sanitizeRawEmailSource: true
+                sanitizeRawEmailSource: true,
+                sender: sender
             ))
         }
 
@@ -956,7 +1005,8 @@ class MessageProcessor: @unchecked Sendable {
             return (true, processedChatPreviewText(
                 content: snippet,
                 inputKind: .plainText,
-                sanitizeRawEmailSource: true
+                sanitizeRawEmailSource: true,
+                sender: sender
             ))
         }
 
@@ -970,7 +1020,8 @@ class MessageProcessor: @unchecked Sendable {
         content: String?,
         inputKind: ChatBubbleTextInputKind,
         sanitizeRawEmailSource: Bool,
-        formatsSignOffLineBreaks: Bool = true
+        formatsSignOffLineBreaks: Bool = true,
+        sender: SignatureSender
     ) -> String? {
         let result: ChatBubbleTextProcessingResult
         switch inputKind {
@@ -978,19 +1029,22 @@ class MessageProcessor: @unchecked Sendable {
             result = ChatBubbleTextProcessor.htmlCompatibilityFallback(
                 from: content,
                 classifyRichContent: false,
-                formatSignOffLineBreaks: formatsSignOffLineBreaks
+                formatSignOffLineBreaks: formatsSignOffLineBreaks,
+                sender: sender
             )
         case .plainText:
             result = ChatBubbleTextProcessor.plainTextOnlyFallback(
                 from: content,
                 sanitizeRawEmailSource: sanitizeRawEmailSource,
-                formatSignOffLineBreaks: formatsSignOffLineBreaks
+                formatSignOffLineBreaks: formatsSignOffLineBreaks,
+                sender: sender
             )
         case .autoDetectHTML:
             result = ChatBubbleTextProcessor.legacyAutoDetectedFallback(
                 from: content,
                 sanitizeRawEmailSource: sanitizeRawEmailSource,
-                classifyRichContent: false
+                classifyRichContent: false,
+                sender: sender
             )
         }
         return result.mainText
@@ -1140,9 +1194,14 @@ struct ProcessedMessage: Sendable {
     var richContentPrerun: RichContentPrerun?
 }
 
-/// The rich-content classifier's answer for one exact HTML string. It carries
-/// the string so the answer can only be reused for that string
-/// (`MessagePersister.stampRichContentVerdict`).
+/// The rich-content classifier's answer for one exact HTML string, cleaned with
+/// the sender of the `ProcessedMessage` it rides on
+/// (`ProcessedHeaders.signatureSender`). It carries the string so the answer
+/// can only be reused for that string (`MessagePersister.stampRichContentVerdict`);
+/// it carries no sender, because the stamp it is reused in reads the row that
+/// same `ProcessedMessage` has just written. The two differ only on an update
+/// whose header gives no address, where the row keeps the address it had: the
+/// loader then disagrees with the stamped verdict and its refresh corrects it.
 struct RichContentPrerun: Sendable, Equatable {
     let html: String
     let isRich: Bool
@@ -1193,6 +1252,19 @@ struct ProcessedHeaders: Sendable {
     var listUnsubscribePost: String?
     var listId: String?
     var precedence: String?
+
+    /// Who sent the message, as its signature decisions read it: the From header's name and
+    /// address by the two readers the persister stores `Message.senderName` and
+    /// `senderEmail` with, so the row's own value (`Message.signatureSender`) is this one
+    /// once the row is written, and `.unknown` for own mail. Ingest's three reads (the list
+    /// line, the preview and the rich-content pre-run) all come through here.
+    var signatureSender: SignatureSender {
+        SignatureSender.of(
+            senderName: from.flatMap { EmailNormalizer.extractDisplayName(from: $0) },
+            senderEmail: from.flatMap { EmailNormalizer.extractEmail(from: $0) },
+            isFromMe: isFromMe
+        )
+    }
 }
 
 struct EmailAddress: Sendable {

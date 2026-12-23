@@ -44,11 +44,15 @@ enum MessagePreviewText {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// A stored text as one list line. It is asked with strings alone (a row's stored
+    /// preview or snippet, by `conversationPreview`'s default and the row model's fallback),
+    /// so it passes no sender: the plain-text scorer it reaches has no sender rule.
     static func compactListText(_ text: String?) -> String? {
         let snippet = TextSnippetCreator.createSnippet(
             from: text,
             maxLength: Int.max,
-            firstSentenceOnly: false
+            firstSentenceOnly: false,
+            sender: .unknown
         )
         return nonEmpty(snippet)
     }
@@ -248,8 +252,18 @@ extension Message {
             isFromMe: isFromMe,
             bodyStorageURI: bodyStorageURI,
             bodyText: bodyText,
-            snippet: snippet
+            snippet: snippet,
+            sender: signatureSender
         )
+    }
+
+    /// Who sent this row, as its signature decisions read it: the row's own stored header
+    /// name and address, and `.unknown` for an own row. Every site that derives from a
+    /// `Message` (the verdict's writers, the launch repair) passes this, so they clean with
+    /// the sender ingest and the bubble's request (`ChatMessageRowModel.makeContentRequest`)
+    /// clean with.
+    var signatureSender: SignatureSender {
+        SignatureSender.of(senderName: senderName, senderEmail: senderEmail, isFromMe: isFromMe)
     }
 
     /// Array of attachments for convenient iteration

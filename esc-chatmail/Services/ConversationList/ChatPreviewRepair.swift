@@ -736,9 +736,11 @@ struct ChatPreviewRepair {
                 message.bodyStorageURI.flatMap(StorageURIResolver.resolve)
                     .flatMap { htmlContentHandler.loadHTML(from: $0, expectedGeneration: generation) }
             guard let html else { return DerivedText() }
+            // The row's own sender, which is the header's that ingest derived with.
+            let sender = message.signatureSender
             return DerivedText(
-                preview: MessageProcessor.deriveHTMLChatPreview(from: html),
-                cleanedSnippet: MessageProcessor.deriveHTMLCleanedSnippet(from: html)
+                preview: MessageProcessor.deriveHTMLChatPreview(from: html, sender: sender),
+                cleanedSnippet: MessageProcessor.deriveHTMLCleanedSnippet(from: html, sender: sender)
             )
         case .blankPreviewBackfill:
             return DerivedText(preview: Self.backfilledPreview(
@@ -746,6 +748,7 @@ struct ChatPreviewRepair {
                 isFromMe: message.isFromMe,
                 subject: message.subject,
                 senderEmail: message.senderEmail,
+                sender: message.signatureSender,
                 bodyStorageURI: message.bodyStorageURI,
                 bodyText: message.bodyText,
                 handler: htmlContentHandler,
@@ -757,11 +760,18 @@ struct ChatPreviewRepair {
     /// The text `MessageBubbleLoader.loadContent` shows for a blank-preview row,
     /// or nil when storing a preview would change that bubble. Built from the
     /// loader's own shared steps so the two cannot drift.
+    ///
+    /// - Parameter sender: the row's sender for those steps' signature
+    ///   decisions (`Message.signatureSender`, `.unknown` for an own row), the
+    ///   value the loader's request carries for the same row. `senderEmail`
+    ///   beside it is the stored address as written, for the trusted-sender
+    ///   test alone.
     static func backfilledPreview(
         messageId: String,
         isFromMe: Bool,
         subject: String?,
         senderEmail: String?,
+        sender: SignatureSender,
         bodyStorageURI: String?,
         bodyText: String?,
         handler: HTMLContentHandler,
@@ -774,7 +784,8 @@ struct ChatPreviewRepair {
             messageId: messageId,
             bodyStorageURI: bodyStorageURI,
             handler: handler,
-            expectedAccountGeneration: expectedAccountGeneration
+            expectedAccountGeneration: expectedAccountGeneration,
+            sender: sender
         )
         let storedHTMLText = stored.plainText
         guard isFromMe else {
@@ -802,7 +813,7 @@ struct ChatPreviewRepair {
         // to migrate those rows, and nothing else can recover the fuller
         // authored text afterwards.
         let loadedText = storedHTMLText ?? bodyText.flatMap {
-            MessageBubbleContentSource.bodyTextFallback(from: $0).mainText
+            MessageBubbleContentSource.bodyTextFallback(from: $0, sender: sender).mainText
         }
         return LegacyOutgoingBodyTextFallback.preferredBodyText(fromBody: bodyText, over: loadedText) ?? loadedText
     }

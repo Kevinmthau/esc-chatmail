@@ -377,7 +377,13 @@ extension GmailSendService {
         // Pre-compute values that don't need Core Data
         let messageId = UUID().uuidString
         let snippet = String(body.prefix(120))
-        let cleanedSnippet = EmailTextProcessor.createCleanSnippet(from: body, maxLength: Int.max, firstSentenceOnly: false)
+        // The user's own typed text: no sender.
+        let cleanedSnippet = EmailTextProcessor.createCleanSnippet(
+            from: body,
+            maxLength: Int.max,
+            firstSentenceOnly: false,
+            sender: .unknown
+        )
         let gmThreadId = threadId ?? ""
         let hasAttachments = !attachments.isEmpty
         // Read once, in the gate and the anchored turns, with no await before it is used.

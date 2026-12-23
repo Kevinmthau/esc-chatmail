@@ -333,15 +333,6 @@ enum TextProcessing {
             character != "<"
     }
 
-    static func stripQuotedText(from text: String) -> String {
-        // Delegate to PlainTextQuoteRemover for unified quote and signature removal
-        PlainTextQuoteRemover.removeQuotes(from: text) ?? text
-    }
-
-    static func stripSignatures(from text: String) -> String {
-        PlainTextSignatureRemover.removeSignature(from: text)
-    }
-
     /// Sign-offs that get a line break before them when they appear inline at the
     /// end of text. Derived from the shared vocabulary so unwrap, formatting and the
     /// signature passes agree on what a closing is. Longest first so a multi-word
