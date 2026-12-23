@@ -329,9 +329,11 @@ final class SignatureSenderEvidenceTests: XCTestCase {
     }
 
     /// A bold row with a figure under a business's name is what the email is about, and stays as it
-    /// did before the sender was asked. A firm's name in bold there still goes.
+    /// did before the sender was asked. A firm's name in bold there still goes, also under a bold
+    /// line with a figure that stands above the name and stays.
     ///
-    /// Revert-check: `!bannerLinesHoldFigure` in `standsUnderOwnName()`.
+    /// Revert-check: `!bannerLinesHoldFigure` in `standsUnderOwnName()` for the figures, and
+    /// `bannerLinesHoldFigure = before.bannerFigure` in `rewind(to:)` for the last.
     func testDOMScan_boldFigureUnderTheOwnName_stays() throws {
         let harbor = SignatureSender(displayName: "Harbor Dental", address: "billing@harbor.example.com")
         func rows(_ bold: String) -> [String] {
@@ -340,7 +342,14 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         for bold in ["Amount Due $450.00", "Friday, January 5"] {
             XCTAssertTrue(try kept(rows(bold), sender: harbor).contains(bold), bold)
         }
-        try assertKept(rows("Example Dental Group"), sender: harbor, ["Your invoice is ready."])
+        try assertKept(rows("The Harbor Club of Springfield"), sender: harbor, ["Your invoice is ready."])
+
+        let jane = SignatureSender(displayName: "Jane Smith", address: "jane@harborclub.example.com")
+        try assertKept(
+            ["The courts are booked.", "<b>RSVP by January 5</b>", "Jane Smith", "The Harbor Club of Springfield",
+             "212-555-0142", "jane@harborclub.example.com"],
+            sender: jane, ["The courts are booked.", "RSVP by January 5"]
+        )
     }
 
     /// The address row by itself, with a floor and with a ZIP+4.

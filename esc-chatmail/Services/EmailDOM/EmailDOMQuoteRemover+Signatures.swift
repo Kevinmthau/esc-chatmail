@@ -1007,12 +1007,15 @@ extension EmailDOMQuoteRemover {
         // outlived a rewind, and the sender's address in a row the rewind gave back then made
         // the rows below it a strong signature.
         var senderEvidence = SenderScanEvidence()
+        // Whether a banner line taken so far holds a number. In `ScanState` for the same reason: a
+        // bold "RSVP by January 5" above the sender's name, given back, kept the signature below.
+        var bannerLinesHoldFigure = false
         typealias ScanState = (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
                                bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int,
-                               sender: SenderScanEvidence)
+                               sender: SenderScanEvidence, bannerFigure: Bool)
         func scanState() -> ScanState {
             (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount, bareHostContactLineCount,
-             signatureSupportLineCount, strongSupportLineCount, fillerCount, senderEvidence)
+             signatureSupportLineCount, strongSupportLineCount, fillerCount, senderEvidence, bannerLinesHoldFigure)
         }
         func rewind(to before: ScanState) {
             scanIndex = before.scanIndex
@@ -1024,6 +1027,7 @@ extension EmailDOMQuoteRemover {
             strongSupportLineCount = before.strongSupport
             fillerCount = before.filler
             senderEvidence = before.sender
+            bannerLinesHoldFigure = before.bannerFigure
             sawSignOffBeforeSignature = false
             precedingBodyLine = lines[before.scanIndex].text
         }
@@ -1037,7 +1041,6 @@ extension EmailDOMQuoteRemover {
         var beforeBannerLines: ScanState?
         var lastBannerLine: Int?
         var bannerLinesAreNames = true
-        var bannerLinesHoldFigure = false
         func takesBannerLine(_ index: Int) -> Bool {
             bannerElements.count < maximumSignatureBannerLines && contactLineCount >= 2 &&
                 isSignatureBannerLine(lines[index], contactElement: lines[lastContact].element)
@@ -1191,7 +1194,7 @@ extension EmailDOMQuoteRemover {
                     if beforeBannerLines == nil { beforeBannerLines = scanState() }
                     bannerElements.append(lines[scanIndex].element)
                     bannerLinesAreNames = bannerLinesAreNames && readsAsOrganizationName(text)
-                    bannerLinesHoldFigure = bannerLinesHoldFigure || text.contains(where: \.isNumber)
+                    bannerLinesHoldFigure = bannerLinesHoldFigure || text.rangeOfCharacter(from: .decimalDigits) != nil
                     lastBannerLine = scanIndex
                     signatureStart = scanIndex
                     scanIndex -= 1
