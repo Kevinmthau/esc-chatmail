@@ -73,20 +73,6 @@ actor AvatarStorage {
         return fileManager.fileExists(atPath: fileURL.path)
     }
 
-    /// Gets the file URL for an email's avatar (whether it exists or not)
-    func avatarURL(for email: String) -> String {
-        let filename = safeFilename(for: email)
-        let fileURL = avatarsDirectory.appendingPathComponent(filename)
-        return fileURL.absoluteString
-    }
-
-    /// Deletes avatar for email
-    func deleteAvatar(for email: String) {
-        let filename = safeFilename(for: email)
-        let fileURL = avatarsDirectory.appendingPathComponent(filename)
-        FileSystemErrorHandler.removeItem(at: fileURL, category: .general)
-    }
-
     /// Deletes all cached avatars
     func deleteAllAvatars() {
         FileSystemErrorHandler.removeItem(at: avatarsDirectory, category: .general)
@@ -99,39 +85,6 @@ actor AvatarStorage {
     func removeAvatarsDirectory() -> Bool {
         FileSystemErrorHandler.removeItem(at: avatarsDirectory, category: .general)
         return !fileManager.fileExists(atPath: avatarsDirectory.path)
-    }
-
-    /// Calculates total storage used by avatars
-    func calculateStorageSize() -> Int64 {
-        var totalSize: Int64 = 0
-
-        if let enumerator = fileManager.enumerator(at: avatarsDirectory,
-                                                   includingPropertiesForKeys: [.fileSizeKey],
-                                                   options: [.skipsHiddenFiles]) {
-            for case let fileURL as URL in enumerator {
-                if let fileSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                    totalSize += Int64(fileSize)
-                }
-            }
-        }
-
-        return totalSize
-    }
-
-    // MARK: - Migration
-
-    /// Migrates base64 data URLs to file storage
-    /// Returns the new file:// URL if migration succeeded, nil otherwise
-    func migrateFromBase64(email: String, base64URL: String) -> String? {
-        guard base64URL.hasPrefix("data:image") else { return nil }
-
-        // Extract base64 data
-        guard let commaIndex = base64URL.firstIndex(of: ",") else { return nil }
-        let base64String = String(base64URL[base64URL.index(after: commaIndex)...])
-        guard let imageData = Data(base64Encoded: base64String) else { return nil }
-
-        // Save to file
-        return saveAvatar(for: email, imageData: imageData)
     }
 
     // MARK: - Private Helpers

@@ -187,9 +187,14 @@ final class RegexSanitizerTests: XCTestCase {
 
     // MARK: - removeTags
 
+    /// The pair the sanitizer calls: a pattern compiled for each tag name, then every pattern run.
+    private func removeTags(_ tags: [String], from html: String) -> String {
+        RegexSanitizer.removeTags(from: html, compiledPatterns: tags.compactMap(RegexSanitizer.compileTagPattern))
+    }
+
     func testRemoveTags_singleTagWithContent_removesEntirely() {
         let html = "<p>before</p><script>alert(1)</script><p>after</p>"
-        let result = RegexSanitizer.removeTags(from: html, tags: ["script"])
+        let result = removeTags(["script"], from: html)
         XCTAssertFalse(result.contains("<script"))
         XCTAssertFalse(result.contains("alert"))
         XCTAssertTrue(result.contains("<p>before</p>"))
@@ -198,21 +203,21 @@ final class RegexSanitizerTests: XCTestCase {
 
     func testRemoveTags_selfClosingTag_removed() {
         let html = "<p>x</p><script src=\"bad.js\" /><p>y</p>"
-        let result = RegexSanitizer.removeTags(from: html, tags: ["script"])
+        let result = removeTags(["script"], from: html)
         XCTAssertFalse(result.contains("<script"))
         XCTAssertFalse(result.contains("bad.js"))
     }
 
     func testRemoveTags_multilineContent_removed() {
         let html = "<p>a</p><script>\nvar x = 1;\nalert(x);\n</script><p>b</p>"
-        let result = RegexSanitizer.removeTags(from: html, tags: ["script"])
+        let result = removeTags(["script"], from: html)
         XCTAssertFalse(result.contains("<script"))
         XCTAssertFalse(result.contains("alert"))
     }
 
     func testRemoveTags_multipleTagNames_allRemoved() {
         let html = "<p>ok</p><script>bad</script><iframe src=\"x\"></iframe><object>z</object>"
-        let result = RegexSanitizer.removeTags(from: html, tags: ["script", "iframe", "object"])
+        let result = removeTags(["script", "iframe", "object"], from: html)
         XCTAssertFalse(result.contains("<script"))
         XCTAssertFalse(result.contains("<iframe"))
         XCTAssertFalse(result.contains("<object"))
@@ -221,7 +226,7 @@ final class RegexSanitizerTests: XCTestCase {
 
     func testRemoveTags_caseInsensitive_uppercaseTagsAlsoRemoved() {
         let html = "<P>ok</P><SCRIPT>x</SCRIPT>"
-        let result = RegexSanitizer.removeTags(from: html, tags: ["script"])
+        let result = removeTags(["script"], from: html)
         XCTAssertFalse(result.uppercased().contains("<SCRIPT"))
     }
 

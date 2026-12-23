@@ -66,12 +66,12 @@ final class StorageMaintenanceTests: XCTestCase {
 
         defer { writer.deleteHTML(for: messageId) }
 
-        XCTAssertEqual(reader.htmlFileSignature(for: messageId), "missing")
+        XCTAssertFalse(reader.htmlFileExists(for: messageId))
 
         _ = writer.saveHTML("<p>first</p>", for: messageId)
 
         XCTAssertEqual(reader.loadHTML(for: messageId), "<p>first</p>")
-        XCTAssertNotEqual(reader.htmlFileSignature(for: messageId), "missing")
+        XCTAssertTrue(reader.htmlFileExists(for: messageId))
 
         _ = writer.saveHTML("<p>second</p>", for: messageId)
 
@@ -80,7 +80,7 @@ final class StorageMaintenanceTests: XCTestCase {
         writer.deleteHTML(for: messageId)
 
         XCTAssertNil(reader.loadHTML(for: messageId))
-        XCTAssertEqual(reader.htmlFileSignature(for: messageId), "missing")
+        XCTAssertFalse(reader.htmlFileExists(for: messageId))
     }
 
     func testHTMLContentHandler_cleanupOrphanedFiles_preservesValidMessageFiles() throws {

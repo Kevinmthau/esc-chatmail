@@ -605,18 +605,6 @@ final class HTMLContentHandler: @unchecked Sendable {
         invalidateCaches(for: fileURL)
     }
 
-    func deleteAllHTML() {
-        _ = accountBoundary.perform(directoryKey: directoryKey, expectedGeneration: nil) {
-            // Delete contents instead of directory to avoid race conditions
-            // This prevents other operations from failing when directory is temporarily missing
-            let contents = FileSystemErrorHandler.contentsOfDirectory(at: messagesDirectory, category: .general)
-            for fileURL in contents {
-                FileSystemErrorHandler.removeItem(at: fileURL, category: .general)
-            }
-            clearCaches()
-        }
-    }
-
     func htmlFileExists(for messageId: String) -> Bool {
         htmlFileExists(for: messageId, expectedGeneration: nil)
     }
@@ -657,13 +645,6 @@ final class HTMLContentHandler: @unchecked Sendable {
         ) {
             cachedFileSignature(for: fileURL, cacheMissing: true) != "missing"
         } ?? false
-    }
-
-    func htmlFileSignature(for messageId: String) -> String {
-        let fileURL = messagesDirectory.appendingPathComponent("\(messageId).html")
-        return accountBoundary.perform(directoryKey: directoryKey, expectedGeneration: nil) {
-            cachedFileSignature(for: fileURL, cacheMissing: true)
-        } ?? "missing"
     }
 
     func htmlSourceSignature(messageId: String, bodyStorageURI: String?) -> String {
@@ -753,46 +734,6 @@ final class HTMLContentHandler: @unchecked Sendable {
 
     func canonicalHTMLSourceSignature(for html: String) -> String? {
         canonicalHTMLSourceSignature(from: html)
-    }
-
-    func calculateStorageSize() -> Int64 {
-        accountBoundary.perform(directoryKey: directoryKey, expectedGeneration: nil) {
-            var totalSize: Int64 = 0
-
-            if let enumerator = FileManager.default.enumerator(at: messagesDirectory,
-                                                              includingPropertiesForKeys: [.fileSizeKey],
-                                                              options: [.skipsHiddenFiles]) {
-                for case let fileURL as URL in enumerator {
-                    if let fileSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                        totalSize += Int64(fileSize)
-                    }
-                }
-            }
-
-            return totalSize
-        } ?? 0
-    }
-
-    func cleanupOldFiles(olderThan days: Int) {
-        _ = accountBoundary.perform(directoryKey: directoryKey, expectedGeneration: nil) {
-            let cutoffDate = Date().addingTimeInterval(-Double(days * 24 * 60 * 60))
-
-            if let enumerator = FileManager.default.enumerator(at: messagesDirectory,
-                                                              includingPropertiesForKeys: [.creationDateKey],
-                                                              options: [.skipsHiddenFiles]) {
-                for case let fileURL as URL in enumerator {
-                    do {
-                        let values = try fileURL.resourceValues(forKeys: [.creationDateKey])
-                        if let creationDate = values.creationDate, creationDate < cutoffDate {
-                            FileSystemErrorHandler.removeItem(at: fileURL, category: .general)
-                            invalidateCaches(for: fileURL)
-                        }
-                    } catch {
-                        Log.debug("Failed to read creation date for \(fileURL.lastPathComponent)", category: .general)
-                    }
-                }
-            }
-        }
     }
 
     /// Removes the body files no stored row names: the daily cleanup's sweep of `Messages`

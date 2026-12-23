@@ -2287,7 +2287,6 @@ private struct NoHTMLRecoverer: HTMLContentRecovering {
 }
 
 private final class NoContactsResolver: ContactsResolving, @unchecked Sendable {
-    func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
 }

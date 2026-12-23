@@ -128,7 +128,7 @@ final class HTMLSanitizerService {
     }
 
     func sanitizeOriginalReaderURLs(_ html: String) -> String {
-        urlSanitizer.sanitizeHrefAndImageSourceURLs(html, rewriteModernFormatQueryHints: false)
+        urlSanitizer.sanitizeHrefAndImageSourceURLs(html)
     }
 
     private func removeDangerousElementsAndEventHandlersWithLegacyRegex(_ html: String) -> String {
@@ -222,15 +222,13 @@ final class HTMLSanitizerService {
         _ html: String,
         isDarkMode: Bool,
         displayPurpose: HTMLDisplayPurpose = .preview,
-        headSerialization: HTMLHeadInjectionSerialization = .domPreferred,
-        fallbackTypographyWhenUnset: Bool = false
+        headSerialization: HTMLHeadInjectionSerialization = .domPreferred
     ) -> String {
         displayWrapper.wrapHTMLForDisplay(
             html,
             isDarkMode: isDarkMode,
             displayPurpose: displayPurpose,
-            headSerialization: headSerialization,
-            fallbackTypographyWhenUnset: fallbackTypographyWhenUnset
+            headSerialization: headSerialization
         )
     }
 }

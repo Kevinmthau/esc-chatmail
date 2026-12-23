@@ -46,7 +46,6 @@ struct RawMIMEPart: Equatable, Sendable {
         return label.isEmpty ? nil : label
     }
     var boundary: String? { contentTypeParameters["boundary"] }
-    var isMultipart: Bool { contentType.hasPrefix("multipart/") }
     var filename: String? {
         dispositionParameters["filename"] ?? contentTypeParameters["name"]
     }

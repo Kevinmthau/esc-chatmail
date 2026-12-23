@@ -94,11 +94,3 @@ struct BoundedSet<Element: Hashable>: Sendable where Element: Sendable {
         }
     }
 }
-
-// MARK: - Sequence Conformance
-
-extension BoundedSet: Sequence {
-    func makeIterator() -> Set<Element>.Iterator {
-        internalSet.makeIterator()
-    }
-}

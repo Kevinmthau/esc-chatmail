@@ -788,8 +788,6 @@ private final class PerformanceMockContactsResolver: ContactsResolving, @uncheck
         self.contactMap = contactMap
     }
 
-    func ensureAuthorization() async throws {}
-
     func lookup(email: String) async -> ContactMatch? {
         let normalizedEmail = EmailNormalizer.normalize(email)
         return contactMap[normalizedEmail] ?? contactMap[email]

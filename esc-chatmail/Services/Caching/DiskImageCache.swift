@@ -66,10 +66,6 @@ actor DiskImageCache: PeriodicCleanupHandler {
         isCleaningUp = false
     }
 
-    private func updateEstimatedSize(_ size: Int64) {
-        estimatedCacheSize = size
-    }
-
     private static func createDirectoryIfNeeded(at directory: URL) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directory.path) {
@@ -100,21 +96,6 @@ actor DiskImageCache: PeriodicCleanupHandler {
         }
 
         return FileSystemErrorHandler.loadData(from: fileURL, category: .general)
-    }
-
-    /// Gets cached image for a URL, decoded with a bounded bitmap size.
-    /// What disk keeps depends on the writer: `save(_ data:)` keeps the bytes
-    /// it is given, and `save(_ image:)`, the remote image tier's only writer,
-    /// keeps a PNG or JPEG re-encoding of an image `RemoteImageFetcher` has already
-    /// downsampled. Either way the decoded bitmap is capped here, and an entry
-    /// past `ImageDownsampler`'s source-pixel budget (one an earlier build
-    /// wrote) is refused undecoded. Consumers render at most full-screen
-    /// width, and the downsampled result being promoted to the memory cache is
-    /// the desired behavior — it is what keeps the memory cache's cost
-    /// accounting meaningful.
-    func getImage(for urlString: String) -> PlatformImage? {
-        guard let data = getData(for: urlString) else { return nil }
-        return ImageDownsampler.decode(data: data)
     }
 
     /// Saves image data to cache
@@ -169,12 +150,6 @@ actor DiskImageCache: PeriodicCleanupHandler {
     func save(_ image: PlatformImage, for urlString: String, compressionQuality: CGFloat = 0.8) {
         guard let data = Self.needsPNG(image) ? image.pngData() : image.jpegData(compressionQuality: compressionQuality) else { return }
         save(data, for: urlString)
-    }
-
-    /// Removes cached image for URL
-    func remove(for urlString: String) {
-        let fileURL = cacheFileURL(for: urlString)
-        FileSystemErrorHandler.removeItem(at: fileURL, category: .general)
     }
 
     /// Clears all cached images

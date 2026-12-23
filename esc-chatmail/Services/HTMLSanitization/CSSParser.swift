@@ -20,13 +20,6 @@ struct CSSMediaWidthRange {
     let minimum: Int?
     let maximum: Int?
 
-    static var responsiveLayoutViewport: CSSMediaWidthRange {
-        CSSMediaWidthRange(
-            minimum: HTMLDisplayWrapper.minimumFixedLayoutViewportWidth,
-            maximum: HTMLDisplayWrapper.maximumResponsiveLayoutViewportWidth
-        )
-    }
-
     func intersection(with other: CSSMediaWidthRange) -> CSSMediaWidthRange? {
         let minimum = [minimum, other.minimum].compactMap { $0 }.max()
         let maximum = [maximum, other.maximum].compactMap { $0 }.min()

@@ -78,8 +78,7 @@ actor RemoteImageFetcher: RemoteImageFetching {
         }
     }
 
-    /// The image or nil, for a caller that remembers nothing of a failure
-    /// (`ProfilePhotoResolver`).
+    /// The image or nil, for a caller that remembers nothing of a failure.
     func image(from urlString: String) async -> PlatformImage? {
         if case .image(let image) = await fetchImage(from: urlString) {
             return image

@@ -314,7 +314,7 @@ struct NewsletterPreviewBuilder {
     /// source label it repeats.
     private func trimmingLeadingSummaryText(from text: String, excluding excluded: [String?], lines: [String]) -> String {
         var trimmed = trimmedPreviewBoundaryText(text)
-        trimmed = trimmingLeadingPreviewURLNoise(from: trimmed, requiringTrackingURL: true)
+        trimmed = trimmingLeadingPreviewURLNoise(from: trimmed)
         return trimmingLeadingExcludedText(from: trimmed, excluded: excluded, lines: lines)
     }
 
@@ -564,7 +564,7 @@ struct NewsletterPreviewBuilder {
             withoutLeadingWrapper.hasPrefix("www.")
     }
 
-    private func trimmingLeadingPreviewURLNoise(from line: String, requiringTrackingURL: Bool = false) -> String {
+    private func trimmingLeadingPreviewURLNoise(from line: String) -> String {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let match = leadingPreviewURLMatch(in: trimmed) else {
             return line
@@ -573,8 +573,7 @@ struct NewsletterPreviewBuilder {
         let trimmedText = trimmedPreviewBoundaryText(String(trimmed[match.range.upperBound...]))
             .replacingOccurrences(of: #"^[\)\]\}]+\s*"#, with: "", options: .regularExpression)
 
-        guard !requiringTrackingURL ||
-                isTrackingLikePreviewURL(match.url) ||
+        guard isTrackingLikePreviewURL(match.url) ||
                 isUTMTrackingLikePreviewURL(match.url) && postURLTextLooksLikePreviewTeaser(trimmedText) else {
             return line
         }

@@ -64,7 +64,6 @@ actor PersonCache: PeriodicCleanupHandler {
     // Cache entry with timestamp for expiration
     private struct CachedPerson: Sendable {
         let displayName: String?
-        let email: String
         let cachedAt: Date
 
         var isExpired: Bool {
@@ -135,7 +134,6 @@ actor PersonCache: PeriodicCleanupHandler {
         for (email, displayName) in personsData {
             cache[email] = CachedPerson(
                 displayName: displayName,
-                email: email,
                 cachedAt: now
             )
         }
@@ -145,7 +143,6 @@ actor PersonCache: PeriodicCleanupHandler {
             if cache[email] == nil {
                 cache[email] = CachedPerson(
                     displayName: nil,
-                    email: email,
                     cachedAt: now
                 )
             }

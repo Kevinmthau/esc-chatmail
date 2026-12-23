@@ -194,12 +194,6 @@ final class AttachmentDownloaderTests: XCTestCase {
                 attachmentId: attachment.id
             )
         )
-        XCTAssertNil(
-            downloader.downloadProgress(
-                messageId: message.id,
-                attachmentId: attachment.id
-            )
-        )
     }
 
     @MainActor
@@ -271,12 +265,6 @@ final class AttachmentDownloaderTests: XCTestCase {
         XCTAssertNil(persistedState.previewURL)
         XCTAssertFalse(
             downloader.isDownloading(
-                messageId: message.id,
-                attachmentId: attachment.id
-            )
-        )
-        XCTAssertNil(
-            downloader.downloadProgress(
                 messageId: message.id,
                 attachmentId: attachment.id
             )
@@ -1707,12 +1695,6 @@ final class AttachmentDownloaderTests: XCTestCase {
         // sibling's still-active spinner.
         XCTAssertFalse(
             downloader.isDownloading(
-                messageId: firstMessage.id,
-                attachmentId: sharedAttachmentID
-            )
-        )
-        XCTAssertNil(
-            downloader.downloadProgress(
                 messageId: firstMessage.id,
                 attachmentId: sharedAttachmentID
             )

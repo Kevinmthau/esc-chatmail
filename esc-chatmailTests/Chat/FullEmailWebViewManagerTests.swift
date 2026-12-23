@@ -1094,21 +1094,6 @@ private final class SuspendingCanonicalLoader: CanonicalEmailContentLoading, @un
         messageId: String,
         bodyStorageURI: String?,
         bodyText: String?,
-        allowRecovery: Bool
-    ) async -> CanonicalEmailContent? {
-        await waitForRelease()
-        return await base.loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery
-        )
-    }
-
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String?,
         allowRecovery: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
     ) async -> CanonicalEmailContent? {
@@ -1120,10 +1105,6 @@ private final class SuspendingCanonicalLoader: CanonicalEmailContentLoading, @un
             allowRecovery: allowRecovery,
             expectedAccountGeneration: expectedAccountGeneration
         )
-    }
-
-    func recoverCanonicalEmailContent(messageId: String, bodyText: String?) async -> CanonicalEmailContent? {
-        await base.recoverCanonicalEmailContent(messageId: messageId, bodyText: bodyText)
     }
 
     func recoverCanonicalEmailContent(

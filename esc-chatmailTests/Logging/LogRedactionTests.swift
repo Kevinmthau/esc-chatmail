@@ -552,7 +552,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to list contents of \\(url.lastPathComponent)\", category: category)",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): no canonical content\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): sourceKind=\\(content.sourceKind.rawValue) sourceLocation=\\(content.sourceLocation.rawValue) hasHTML=\\(content.hasHTMLSource)\", category: .ui )",
-        "esc-chatmail/Services/HTMLContent/HTMLContentHandler.swift|Log.debug(\"Failed to read creation date for \\(fileURL.lastPathComponent)\", category: .general)",
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+SourcePreparation.swift|Log.debug( \"Warmed attachment-style remote image fallback for message \\(messageId)\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+SourcePreparation.swift|Log.debug( \"wrappedHTMLIfMeaningful: original quality fallback for \\(messageId): \\(evaluation.summary)\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+SourcePreparation.swift|Log.debug(\"wrappedHTMLIfMeaningful: original preferHTML content not meaningful for \\(messageId) (len=\\(safeHTML.count))\", category: .ui)",

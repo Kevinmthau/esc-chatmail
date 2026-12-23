@@ -69,8 +69,6 @@ struct HTMLURLSanitizer {
 
         result = sanitizeURLAttributes(
             result,
-            sanitizeHrefs: true,
-            sanitizeSrcs: true,
             rewriteModernFormatQueryHints: rewriteModernFormatQueryHints
         )
 
@@ -81,25 +79,12 @@ struct HTMLURLSanitizer {
     }
 
     /// Sanitizes hrefs and image/source-bearing `src` attributes without broad CSS/tracking rewrites.
-    func sanitizeHrefAndImageSourceURLs(_ html: String, rewriteModernFormatQueryHints: Bool = true) -> String {
-        var result = sanitizeURLAttributes(
-            html,
-            sanitizeHrefs: true,
-            sanitizeSrcs: true,
-            rewriteModernFormatQueryHints: rewriteModernFormatQueryHints
-        )
-
-        if rewriteModernFormatQueryHints {
-            result = rewriteCloudflareCDNImageURLs(result)
-        }
-
-        return result
+    func sanitizeHrefAndImageSourceURLs(_ html: String) -> String {
+        sanitizeURLAttributes(html, rewriteModernFormatQueryHints: false)
     }
 
     private func sanitizeURLAttributes(
         _ html: String,
-        sanitizeHrefs: Bool,
-        sanitizeSrcs: Bool,
         rewriteModernFormatQueryHints: Bool
     ) -> String {
         let replacements = urlAttributes(in: html).compactMap { attribute -> (NSRange, String)? in
@@ -110,7 +95,6 @@ struct HTMLURLSanitizer {
             let url = String(html[valueRange])
 
             if isHrefAttribute(attribute.lowercasedName) {
-                guard sanitizeHrefs else { return nil }
                 guard isURLSafe(url) else {
                     return (attribute.fullRange, "")
                 }
@@ -120,7 +104,6 @@ struct HTMLURLSanitizer {
 
             switch attribute.lowercasedName {
             case "src":
-                guard sanitizeSrcs else { return nil }
                 guard let replacement = sanitizedSrcReplacement(
                     for: url,
                     rewriteModernFormatQueryHints: rewriteModernFormatQueryHints

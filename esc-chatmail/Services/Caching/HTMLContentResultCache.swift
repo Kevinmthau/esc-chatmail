@@ -163,12 +163,6 @@ final class HTMLContentResultCache {
         }
     }
 
-    func removeAll() {
-        lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
-        removeAllWhileLifecycleLocked()
-    }
-
     func captureAccountGeneration() -> HTMLContentResultCacheAccountGeneration? {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }

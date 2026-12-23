@@ -61,7 +61,6 @@ final class ImageCacheCostTests: XCTestCase {
     /// simulator's Contacts TCC state (.notDetermined would otherwise hang
     /// awaiting a permission dialog on headless runners).
     private struct StubContactsResolver: ContactsResolving {
-        func ensureAuthorization() async throws {}
         func lookup(email: String) async -> ContactMatch? { nil }
         func prewarm(emails: [String]) async {}
     }

@@ -256,7 +256,6 @@ final class ParticipantCacheAccountBoundaryTests: XCTestCase {
 private struct FixedAvatarContactsResolver: ContactsResolving {
     let avatars: [String: Data]
 
-    func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
 
@@ -362,7 +361,6 @@ private actor GatedSinglePhotoContactsResolver: ContactsResolving {
         self.newData = newData
     }
 
-    func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
 
@@ -414,7 +412,6 @@ private actor GatedBatchPhotoContactsResolver: ContactsResolving {
         self.newData = newData
     }
 
-    func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
     func resolveAvatarData(for email: String) async -> Data? { newData }

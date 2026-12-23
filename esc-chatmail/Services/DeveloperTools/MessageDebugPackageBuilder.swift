@@ -52,7 +52,6 @@ enum MessageDebugPackageBuilder {
             snapshot,
             message: message,
             originalHTML: originalHTML,
-            originalPlain: originalPlain,
             redactor: redactor
         )))
         add("environment.json", json(snapshot.environment))
@@ -176,7 +175,6 @@ enum MessageDebugPackageBuilder {
         _ snapshot: MessageDebugSnapshot,
         message: RawMIMEMessage?,
         originalHTML: String?,
-        originalPlain: String?,
         redactor: MessageDebugRedactor?
     ) -> [String: Any] {
         var findings: [String] = []

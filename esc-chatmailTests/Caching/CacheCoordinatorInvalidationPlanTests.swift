@@ -256,30 +256,4 @@ final class CacheCoordinatorInvalidationPlanTests: XCTestCase {
             "A delayed old-account save must not delete a reopened account's artifact"
         )
     }
-
-    func testRetiredAttachmentGenerationCannotDeleteReopenedAccountFile() async throws {
-        let cache = AttachmentCacheActor()
-        let capturedGeneration = await cache.captureAccountGeneration()
-        let staleGeneration = try XCTUnwrap(capturedGeneration)
-        let relativePath = AttachmentPaths.originalPath(
-            idOrUUID: "attachment-cache-boundary-\(UUID().uuidString)",
-            ext: "bin"
-        )
-        defer { AttachmentPaths.deleteFile(at: relativePath) }
-
-        await cache.closeAdmission()
-        await cache.reopenAdmission()
-        AttachmentPaths.setupDirectories()
-        XCTAssertTrue(AttachmentPaths.saveData(Data("new-account".utf8), to: relativePath))
-
-        await cache.deleteFile(
-            at: relativePath,
-            expectedAccountGeneration: staleGeneration
-        )
-
-        XCTAssertEqual(
-            AttachmentPaths.loadData(from: relativePath),
-            Data("new-account".utf8)
-        )
-    }
 }

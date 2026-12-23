@@ -115,7 +115,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
             cacheIdentitiesByAttachmentId.removeAll()
             await fullImageCache.clear()
             await thumbnailCache.clear()
-            await requestManager.clearFailedKeys()
         }
     }
 
@@ -532,17 +531,6 @@ actor AttachmentCacheActor: MemoryWarningHandler {
             cacheIdentity,
             generation: expectedAccountGeneration.value
         )
-    }
-
-    /// Serializes attachment-file deletion with close/reopen admission. The
-    /// synchronous file operation cannot interleave with `closeAdmission()` on
-    /// this actor, and a retired generation is rejected before touching disk.
-    func deleteFile(
-        at relativePath: String,
-        expectedAccountGeneration: AttachmentCacheAccountGeneration
-    ) {
-        guard isAccountGenerationCurrent(expectedAccountGeneration) else { return }
-        AttachmentPaths.deleteFile(at: relativePath)
     }
 
     /// Removes the files of attachments a save deleted, some time after that save.
