@@ -62,30 +62,6 @@ extension Conversation {
         }
     }
 
-    /// Returns participant emails from this conversation.
-    /// - Warning: Triggers Core Data faults for each participant's Person relationship.
-    ///   Ensure fetch requests include `relationshipKeyPathsForPrefetching = ["participants", "participants.person"]`
-    ///   before accessing this property in loops.
-    var participantsArray: [String] {
-        guard let participants = participants else { return [] }
-        return participants.compactMap { $0.person?.email }
-    }
-
-    var lastMessageTime: Date? {
-        get { lastMessageDate }
-        set { lastMessageDate = newValue }
-    }
-
-    var lastMessagePreview: String? {
-        get { snippet }
-        set { snippet = newValue }
-    }
-
-    /// Returns true if this conversation is archived (has been dismissed by the user)
-    var isArchived: Bool {
-        return archivedAt != nil
-    }
-
     /// A retained source shell left behind after every message reroutes away.
     ///
     /// These rows stay durable so pending actions and optimistic-send anchors

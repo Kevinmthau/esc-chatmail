@@ -25,10 +25,4 @@ struct QuoteExtractionResult: Sendable {
 
     /// Extracted quoted parts, in order of appearance
     let quotedParts: [QuotedPart]
-
-    /// Total number of quoted parts
-    var quoteCount: Int { quotedParts.count }
-
-    /// Whether any quotes were extracted
-    var hasQuotes: Bool { !quotedParts.isEmpty }
 }

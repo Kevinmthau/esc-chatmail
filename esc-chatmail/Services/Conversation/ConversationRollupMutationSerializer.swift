@@ -318,22 +318,6 @@ actor ConversationRollupMutationSerializer {
         )
     }
 
-    func performSyncMutation<Value: Sendable>(
-        conversationIDs: Set<NSManagedObjectID>,
-        in context: NSManagedObjectContext,
-        fileID: StaticString = #fileID,
-        line: UInt = #line,
-        operation: @escaping @Sendable () async -> Value
-    ) async -> Value {
-        await perform(conversationKeys: Self.conversationKeys(for: conversationIDs), fileID: fileID, line: line) {
-            await Self.preserveNewerLocalReadState(
-                for: conversationIDs,
-                in: context
-            )
-            return await operation()
-        }
-    }
-
     func performThrowingSyncMutation<Value: Sendable>(
         conversationIDs: Set<NSManagedObjectID>,
         in context: NSManagedObjectContext,

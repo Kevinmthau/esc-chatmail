@@ -729,7 +729,7 @@ final class PerformanceRegressionTests: XCTestCase {
         // `labels`, so nothing joins or prefetches them.
         request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
             NSPredicate(format: "conversation == %@", conversation),
-            MessagePredicates.excludingDrafts
+            SystemLabel.draft.predicate(present: false)
         ])
         request.fetchBatchSize = CoreDataConfig.fetchBatchSize
         request.relationshipKeyPathsForPrefetching = [

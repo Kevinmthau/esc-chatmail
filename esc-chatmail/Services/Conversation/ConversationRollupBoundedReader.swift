@@ -198,7 +198,6 @@ enum ConversationRollupBoundedReader {
         try storedCount(
             matching: MessagePredicates.unreadInInbox(conversationObjectID: conversationID),
             excluding: excluded,
-            limit: nil,
             in: context
         )
     }
@@ -266,15 +265,11 @@ enum ConversationRollupBoundedReader {
     private static func storedCount(
         matching predicate: NSPredicate,
         excluding excluded: [NSManagedObjectID],
-        limit: Int?,
         in context: NSManagedObjectContext
     ) throws -> Int {
         let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Message")
         request.predicate = excludingPredicate([predicate], excluded)
         request.includesPendingChanges = false
-        if let limit {
-            request.fetchLimit = limit
-        }
         return try context.count(for: request)
     }
 

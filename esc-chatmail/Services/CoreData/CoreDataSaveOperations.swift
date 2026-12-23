@@ -53,33 +53,6 @@ extension CoreDataStack {
         return saveSucceeded
     }
 
-    /// Async version of saveIfNeeded that returns success status via completion
-    func saveIfNeededAsync(context: NSManagedObjectContext, caller: String = #function, completion: ((Bool) -> Void)? = nil) {
-        // No `hasChanges` fast path outside `perform`, for the same
-        // off-queue reason as `saveIfNeeded(context:caller:)` above.
-        context.perform {
-            guard context.hasChanges else {
-                completion?(true)
-                return
-            }
-            do {
-                try context.save()
-                completion?(true)
-            } catch let error as NSError {
-                Log.error("Core Data save error in \(unredacted: caller): \(error: error)", category: .coreData)
-
-                // Log additional details for debugging
-                if let detailedErrors = error.userInfo[NSDetailedErrorsKey] as? [NSError] {
-                    for detailedError in detailedErrors {
-                        Log.debug("  - Detail: \(detailedError.localizedDescription)", category: .coreData)
-                    }
-                }
-
-                completion?(false)
-            }
-        }
-    }
-
     func saveAsync(context: NSManagedObjectContext) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             context.perform {

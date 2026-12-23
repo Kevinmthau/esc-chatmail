@@ -196,8 +196,8 @@ final class GateStallWatchTests: XCTestCase {
     }
 
     /// Every wrapper hands its caller's site on, so a report names the caller and not the
-    /// serializer's own line. Pinned from source for all seven, beside the cleanup-sensitive
-    /// gate's behavior test above: the sync wrappers need a context and conversation IDs.
+    /// serializer's own line. Pinned from source for all six, beside the cleanup-sensitive
+    /// gate's behavior test above: the sync wrapper needs a context and conversation IDs.
     ///
     /// Revert-check: drop `fileID: fileID, line: line` from any one wrapper's call.
     func testSerializerWrappers_forwardTheCallersSite() throws {
@@ -208,7 +208,6 @@ final class GateStallWatchTests: XCTestCase {
             "performCleanupSensitiveMutation",
             "performThrowingCleanupSensitiveMutation",
             "performThrowingAnchoredSendMutation",
-            "performSyncMutation",
             "performThrowingSyncMutation"
         ]
         for wrapper in wrappers {

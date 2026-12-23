@@ -122,7 +122,7 @@ final class ScaleStoreSeederTests: XCTestCase {
             manifest.inboxMessageCount
         )
         XCTAssertEqual(
-            try count("Message", MessagePredicates.unread, in: context), manifest.unreadMessageCount
+            try count("Message", NSPredicate(format: "isUnread == YES"), in: context), manifest.unreadMessageCount
         )
         XCTAssertEqual(
             try count(
@@ -167,7 +167,7 @@ final class ScaleStoreSeederTests: XCTestCase {
         XCTAssertEqual(outcome.flaggedMessageCounts[.inbox], manifest.inboxMessageCount)
         XCTAssertEqual(outcome.removedLabelRowCount, ScaleStorePlan.labelIDs.count)
         let context = stack.newBackgroundContext()
-        XCTAssertEqual(try count("Message", MessagePredicates.inbox, in: context), manifest.inboxMessageCount)
+        XCTAssertEqual(try count("Message", SystemLabel.inbox.predicate(), in: context), manifest.inboxMessageCount)
         XCTAssertEqual(try count("Label", in: context), 0)
         XCTAssertEqual(
             try count("Message", NSPredicate(format: "labels.@count > 0"), in: context),

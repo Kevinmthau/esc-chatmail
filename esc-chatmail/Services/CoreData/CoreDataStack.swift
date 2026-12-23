@@ -262,12 +262,6 @@ final class CoreDataStack: @unchecked Sendable {
         setStoreLoadError(error)
     }
 
-    /// Test-only: forces the store-loaded flag so readiness gating (pending /
-    /// slow-load branches) can be exercised without loading a real store.
-    func debugSetStoreLoadedForTesting(_ loaded: Bool) {
-        setStoreLoaded(loaded)
-    }
-
     /// Test-only: holds the in-flight claim as a running load would, so a
     /// test can ask what refuses while one runs.
     func debugClaimStoreLoadForTesting() -> Bool {

@@ -387,7 +387,7 @@ final class MessageActionsTests: XCTestCase {
 
     private func existingOrNewLabel(id: String) throws -> Label {
         let request = Label.fetchRequest()
-        request.predicate = LabelPredicates.id(id)
+        request.predicate = NSPredicate(format: "id == %@", id)
         if let label = try viewContext.fetch(request).first { return label }
         return LabelBuilder().withId(id).build(in: viewContext)
     }

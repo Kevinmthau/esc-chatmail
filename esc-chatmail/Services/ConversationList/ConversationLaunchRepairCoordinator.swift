@@ -857,10 +857,9 @@ final class ConversationLaunchRepairCoordinator {
 
     // MARK: - Damaged bodies
 
-    /// The scan's latch and cursor (`BodyDamageScan.migrationKey`, `cursorKey`),
-    /// which an account transition removes with the queue.
+    /// The scan's latch (`BodyDamageScan.migrationKey`), which an account
+    /// transition removes with the queue.
     nonisolated static let bodyDamageScanMigrationKey = BodyDamageScan.migrationKey
-    nonisolated static let bodyDamageScanCursorKey = BodyDamageScan.cursorKey
     private static let bodyDamageScanTaskKey = "scanForDamagedBodies"
 
     /// Received rows examined per lease. The scan reads two columns of each and
