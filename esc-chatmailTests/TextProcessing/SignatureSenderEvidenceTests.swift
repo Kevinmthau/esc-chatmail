@@ -135,6 +135,17 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         try assertKept(["See you then.", "Jane Smith"] + unplaced.dropLast() + contacts, sender: Self.jane, ["See you then."])
     }
 
+    /// A row taken on the name above it is the signature's only once the scan has got there. Here
+    /// a list of products above a title ends the scan in between.
+    ///
+    /// Revert-check: the `awaitsOwnName` guard in `removeSignature` fails this.
+    func testDOMScan_scanThatEndsBelowTheName_givesBackWhatItTookOnItsWord() throws {
+        let lines = ["See you then.", "Jane Smith", "Loans | Cards | Savings", "Senior Partner", "Research Fellow, Physics",
+                     "jane@acme.example.com", "555-123-4567"]
+
+        try assertKept(lines, sender: Self.jane, lines)
+    }
+
     /// A firm's name is a banner line, which stands only under a sign-off; dropping it gave back
     /// the sender's own name row above it too, and the signature stayed.
     ///
@@ -293,7 +304,9 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         for title in ["Vice Chairman", "Research Fellow, Dept. of Physics"] {
             let text = "See you then.\nJane Smith\n\(title)\njane@acme.example.com\n555-123-4567"
 
-            XCTAssertEqual(PlainTextSignatureRemover.removeTrailingContactSignature(from: text, sender: Self.jane), "See you then.")
+            for sender in [Self.jane, SignatureSender(displayName: "Jane Smith", address: nil)] {
+                XCTAssertEqual(PlainTextSignatureRemover.removeTrailingContactSignature(from: text, sender: sender), "See you then.")
+            }
             XCTAssertEqual(PlainTextSignatureRemover.removeTrailingContactSignature(from: text, sender: .unknown), text)
         }
     }

@@ -318,7 +318,34 @@ final class ChatPreviewRepairTests: XCTestCase {
         withExtendedLifetime(repair) {}
     }
 
-    // Revert-check: CacheVersioning.chatPreviewDerivationVersion "2026-12-22-hidden-attribute-v1"
+    // Revert-check: CacheVersioning.chatPreviewDerivationVersion "2026-12-23-signature-sender-v1"
+    // re-derives a row the hidden-attribute version already completed: under that version the
+    // signature stayed, because its title is in no list. `sender: message.signatureSender` in
+    // `derivedText(for:generation:)`, given `.unknown`, leaves it there too.
+    func testRepairPersistedChatPreviews_signatureSenderVersion_rederivesPreviewAndListLine() async throws {
+        let received = try message("001")
+        received.setValue("Jane Smith", forKey: "senderName")
+        received.setValue("jane@acme.example.com", forKey: "senderEmail")
+        let html = "<div>The courier comes on Thursday.</div><div>Jane Smith</div>"
+            + "<div>Research Fellow, Dept. of Physics</div><div>jane@acme.example.com</div><div>555-123-4567</div>"
+        received.bodyStorageURI = try XCTUnwrap(handler.saveHTML(html, for: "001")).absoluteString
+        received.chatPreviewText = "The courier comes on Thursday.\n\nJane Smith\nResearch Fellow, Dept. of Physics"
+        received.cleanedSnippet = "The courier comes on Thursday. Jane Smith Research Fellow, Dept. of Physics"
+        try viewContext.save()
+        flags.set(true, forKey: "chatPreviewRepair.2026-12-22-hidden-attribute-v1")
+
+        let repair = coordinator()
+        repair.repairPersistedChatPreviews()
+        await repair.waitForChatPreviewRepairCompletion()
+        XCTAssertTrue(flags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
+        viewContext.refreshAllObjects()
+
+        XCTAssertEqual(received.chatPreviewText, "The courier comes on Thursday.")
+        XCTAssertEqual(received.cleanedSnippet, "The courier comes on Thursday.")
+        withExtendedLifetime(repair) {}
+    }
+
+    // Revert-check: CacheVersioning.chatPreviewDerivationVersion, from "2026-12-22-hidden-attribute-v1" on,
     // re-derives a preview the signature-logo version already completed: under that version a
     // reply laid out in an `aria-hidden` table read as empty once cleaned, and kept its quote.
     func testRepairPersistedChatPreviews_hiddenAttributeVersion_rederivesPreviewThatKeptAQuote() async throws {
