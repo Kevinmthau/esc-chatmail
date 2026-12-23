@@ -47,6 +47,17 @@ final class CursorStagingSourceTests: XCTestCase {
         XCTAssertEqual(calls, [2, 1])
     }
 
+    /// The page loop both paged runs share stages a listing's progress and a held window, and
+    /// never the cursor: each run stages its own advance in its own orchestrator, where the
+    /// count above sees it.
+    ///
+    /// Revert-check: a `setAccountHistoryId(` call in `PagedSyncListingAttempt.swift` fails
+    /// this.
+    func testPagedSyncListingAttempt_stagesNoCursor() throws {
+        let source = try repositorySource("esc-chatmail/Services/Sync/PagedSyncListingAttempt.swift")
+        XCTAssertEqual(source.components(separatedBy: "setAccountHistoryId(").count - 1, 0)
+    }
+
     /// Revert-check: putting `recordSuccess()` or `reset()` back on
     /// `SyncFailureTracker`.
     func testFailureTracker_hasNoSuccessOrResetOutsideCommit() throws {

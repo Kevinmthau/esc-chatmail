@@ -186,8 +186,11 @@ final class IncrementalSyncCursorTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("esc-chatmail/Services/Sync", isDirectory: true)
+        // `PagedSyncListingAttempt.swift` is the page loop history recovery shares with
+        // initial sync: it reads no defaults, and must not start to.
         let files = [
             "IncrementalSyncOrchestrator.swift",
+            "PagedSyncListingAttempt.swift",
             "SyncReconciliation.swift",
             "SyncTimeCalculator.swift",
             "Phases/ReconciliationPhase.swift"
