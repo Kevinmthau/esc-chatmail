@@ -233,11 +233,8 @@ final class ChatBubbleTextProcessorTests: XCTestCase {
 
     /// An Outlook reply ending in an Exclaimer signature (debug package 2026-12-19, names and
     /// numbers changed): the bubble is the reply, and so is the conversation list's line.
-    /// Revert-check: `EmailDOMQuoteRemover.removeExclaimerSignatures` for the bubble (it is
-    /// `ExclaimerSignatureFixture.leakedChatText`), and `font-size:0` out of
-    /// `HiddenElementRule.snippet` for the list line (it is `leakedSnippet`). The list line
-    /// needs only the second: with the rows whole, the plain-text signature pass that the
-    /// snippet runs after the HTML one removes them without the Exclaimer rule.
+    /// Revert-check: `EmailDOMQuoteRemover.removeExclaimerSignatures` (the bubble is then
+    /// `ExclaimerSignatureFixture.leakedChatText`, and the list line the same text on one line).
     func testChatBubbleTextProcessor_exclaimerSignatureBelowReply_bubbleAndListLineAreTheReply() {
         let result = ChatBubbleTextProcessor.htmlCompatibilityFallback(
             from: ExclaimerSignatureFixture.html,

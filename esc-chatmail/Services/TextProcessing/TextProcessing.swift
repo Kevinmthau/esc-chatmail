@@ -28,7 +28,14 @@ enum TextProcessing {
         let range = NSRange(location: 0, length: min(line.utf16.count, 10)) // Only check first 10 chars
         return regex.firstMatch(in: line, options: [], range: range) != nil
     }
-    static func extractPlainText(from html: String) -> String {
+
+    /// - Parameter skippingHidden: leaves out the elements the email keeps from the eye
+    ///   (`EmailDocument.visiblePlainText`). True for the text a person reads, the bubble's and the
+    ///   conversation list's; false everywhere else, the stored `bodyText` among them. Where the
+    ///   document's visible text is empty and its whole text is not, the answer is empty: the
+    ///   recovery below has no test for a hidden element and would give the hidden text back.
+    ///   HTML too malformed to parse is read by that recovery, hidden elements and all.
+    static func extractPlainText(from html: String, skippingHidden: Bool = false) -> String {
         if containsUnclosedOpeningTag(html) {
             return recoverPlainTextFromMalformedHTML(from: html)
         }
@@ -38,9 +45,15 @@ enum TextProcessing {
         }
 
         if let document = EmailDocument.tryParse(html) {
+            if skippingHidden {
+                let visible = document.visiblePlainText(divsAsLineBreaks: true)
+                if !visible.isEmpty {
+                    return visible
+                }
+            }
             let text = document.plainText(preserveParagraphs: true, divsAsLineBreaks: true)
             if !text.isEmpty {
-                return text
+                return skippingHidden ? "" : text
             }
             // SwiftSoup can parse malformed fragments into an empty body. Let
             // the existing malformed-HTML recovery recover visible text after it.

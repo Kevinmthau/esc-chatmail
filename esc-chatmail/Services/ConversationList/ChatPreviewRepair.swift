@@ -722,8 +722,8 @@ struct ChatPreviewRepair {
         var cleanedSnippet: String?
     }
 
-    /// The re-derivation reads the row's HTML once for both its preview and its
-    /// snippet, each by ingest's own derivation, so a cleanup fix reaches the
+    /// The re-derivation reads and derives the row's HTML once for both its preview
+    /// and its snippet, by ingest's own derivation, so a cleanup fix reaches the
     /// bubble and the list line of a row ingested before it. The blank backfill
     /// fills the preview alone.
     private func derivedText(
@@ -737,11 +737,10 @@ struct ChatPreviewRepair {
                     .flatMap { htmlContentHandler.loadHTML(from: $0, expectedGeneration: generation) }
             guard let html else { return DerivedText() }
             // The row's own sender, which is the header's that ingest derived with.
-            let sender = message.signatureSender
-            return DerivedText(
-                preview: MessageProcessor.deriveHTMLChatPreview(from: html, sender: sender),
-                cleanedSnippet: MessageProcessor.deriveHTMLCleanedSnippet(from: html, sender: sender)
+            let derived = MessageProcessor.deriveHTMLChatPreviewAndVerdict(
+                from: html, classifiesRichContent: false, sender: message.signatureSender
             )
+            return DerivedText(preview: derived.mainText, cleanedSnippet: derived.listLine)
         case .blankPreviewBackfill:
             return DerivedText(preview: Self.backfilledPreview(
                 messageId: message.id,

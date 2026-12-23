@@ -131,6 +131,37 @@ final class EmailDocument {
         )
     }
 
+    /// `plainText` without the elements the email keeps from the eye: a preheader's text, which
+    /// is written for a client's own list and drawn nowhere in the message
+    /// (`isKeptFromTheEye`).
+    func visiblePlainText(divsAsLineBreaks: Bool) -> String {
+        EmailDOMTextExtractor.paragraphAwareText(
+            from: document,
+            divsAsLineBreaks: divsAsLineBreaks,
+            skipping: Self.isKeptFromTheEye
+        )
+    }
+
+    /// Whether an element's own tag hides it from someone reading the email: the `hidden`
+    /// attribute, a style that keeps it from being drawn, or one of the three class names
+    /// templates give a preheader. The meaningful-content check's three tests
+    /// (`HiddenElementRule.meaningfulContentRules`) but for `mso-hide:all`, which hides an
+    /// element from Outlook for Windows alone. What is doubtful is visible: a wrong answer here
+    /// takes the author's words out of the bubble.
+    private static func isKeptFromTheEye(_ element: Element) -> Bool {
+        if element.hasAttr("hidden") { return true }
+        if let style = try? element.attr("style"), !style.isEmpty,
+           HiddenElementStyle.hides(element: element.tagNameNormal(), style: style, counting: .drawnByWebKit) {
+            return true
+        }
+        guard let className = try? element.attr("class"), !className.isEmpty else { return false }
+        return namesHiddenClass(className)
+    }
+
+    private static func namesHiddenClass(_ className: String) -> Bool {
+        className.lowercased().range(of: #"\bm-hide\b|\bpreheader\b|\bpreview-text\b"#, options: .regularExpression) != nil
+    }
+
     // MARK: - Inline content IDs
 
     /// Returns the set of `cid:` references found in image/link attributes and
@@ -569,8 +600,7 @@ final class EmailDocument {
             return true
         }
 
-        let className = ((try? element.attr("class")) ?? "").lowercased()
-        return className.range(of: #"\bm-hide\b|\bpreheader\b|\bpreview-text\b"#, options: .regularExpression) != nil
+        return Self.namesHiddenClass((try? element.attr("class")) ?? "")
     }
 
     private static func styleDeclarationRemovesRenderableContent(_ style: String) -> Bool {

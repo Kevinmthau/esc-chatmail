@@ -37,14 +37,15 @@ struct ChatBubbleTextProcessorOptions: Sendable {
 
 struct ChatBubbleTextProcessingResult: Sendable {
     let mainText: String?
+    /// The same derivation as one line, for the conversation list and its search
+    /// (`Message.cleanedSnippet`): the list shows what the bubble shows. Read before sign-off
+    /// formatting, which writes a comma of its own after a closing and is off for own mail, and
+    /// never capped: a long body's text past `ChatBubbleTextProcessor.extractedTextUTF16Limit`
+    /// follows, unless a quote or a signature was cut from the text before it, when everything
+    /// below that cut is quote or signature too.
+    let listLine: String?
     let quotedParts: [QuotedPart]
     let hasRichContent: Bool
-
-    init(mainText: String?, quotedParts: [QuotedPart] = [], hasRichContent: Bool = false) {
-        self.mainText = mainText
-        self.quotedParts = quotedParts
-        self.hasRichContent = hasRichContent
-    }
 }
 
 /// Derives chat-bubble text from HTML or plain-text email content for the
@@ -86,8 +87,13 @@ enum ChatBubbleTextProcessor {
     /// primitives (`unwrapEmailLineBreaks`, `PlainTextQuoteRemover`), which
     /// also build the reader and outgoing reply quotes.
     static func cappedExtractedText(_ text: String) -> String {
+        splitAtExtractedTextLimit(text).capped
+    }
+
+    /// `text` as `cappedExtractedText` cuts it, and what it cut off.
+    static func splitAtExtractedTextLimit(_ text: String) -> (capped: String, remainder: String) {
         let utf16 = text.utf16
-        guard utf16.count > extractedTextUTF16Limit else { return text }
+        guard utf16.count > extractedTextUTF16Limit else { return (text, "") }
         let nsText = text as NSString
         var cut = nsText.rangeOfComposedCharacterSequence(at: extractedTextUTF16Limit).location
         // One character can be any length (a base and 70,000 combining
@@ -99,13 +105,41 @@ enum ChatBubbleTextProcessor {
                 cut -= 1
             }
         }
-        let prefix = nsText.substring(to: cut) as NSString
         let secondHalf = NSRange(location: cut / 2, length: cut - cut / 2)
-        let lastLineBreak = prefix.range(of: "\n", options: .backwards, range: secondHalf)
+        let lastLineBreak = nsText.range(of: "\n", options: .backwards, range: secondHalf)
         if lastLineBreak.location != NSNotFound {
-            return prefix.substring(to: lastLineBreak.location)
+            cut = lastLineBreak.location
         }
-        return prefix as String
+        return (nsText.substring(to: cut), nsText.substring(from: cut))
+    }
+
+    /// `text` on one line, its runs of white space each one space, with `remainder` after it
+    /// where no pass between `capped` and `text` cut the end off. Every such pass keeps a prefix
+    /// (a quote and all below it, a signature and all below it), so what lies past the cap is
+    /// then below the cut, and appending it put a quoted thread back into the list line. A cut
+    /// shows as text missing: the passes otherwise move white space alone.
+    ///
+    /// HONEST SCOPE: an appended remainder has had the HTML cleanup and no pass over its text.
+    /// `droppedLinesInside` is for the one cleanup mode that takes attribution lines out of the
+    /// middle, where the text's own end is compared instead of its length.
+    static func listLine(
+        of text: String, capped: String, remainder: String, droppedLinesInside: Bool = false
+    ) -> String? {
+        var line = condensed(text)
+        if !remainder.isEmpty {
+            func visible(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+            let kept = visible(text), whole = visible(capped)
+            let isWhole = droppedLinesInside ? whole.hasSuffix(kept.suffix(64)) : kept == whole
+            if isWhole, !kept.isEmpty {
+                line += " " + condensed(remainder)
+            }
+        }
+        line = line.trimmingCharacters(in: .whitespaces)
+        return line.isEmpty ? nil : line
+    }
+
+    private static func condensed(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     static func process(
@@ -113,7 +147,7 @@ enum ChatBubbleTextProcessor {
         options: ChatBubbleTextProcessorOptions
     ) -> ChatBubbleTextProcessingResult {
         guard let content, !content.isEmpty else {
-            return ChatBubbleTextProcessingResult(mainText: nil, quotedParts: [], hasRichContent: false)
+            return ChatBubbleTextProcessingResult(mainText: nil, listLine: nil, quotedParts: [], hasRichContent: false)
         }
 
         let inputKind = resolvedInputKind(for: content, requestedKind: options.inputKind)
@@ -224,7 +258,7 @@ enum ChatBubbleTextProcessor {
         // (e.g., transactional templates), fall back to quote-only cleanup or original HTML.
         let cleanup = cleanedHTMLForProcessing(html, sender: sender)
 
-        var plainText = extractPlainTextFromHTML(
+        var extracted = extractPlainTextFromHTML(
             from: cleanup.html,
             decodeHTMLEntities: decodeHTMLEntities,
             formatSignOffLineBreaks: formatSignOffLineBreaks,
@@ -234,8 +268,8 @@ enum ChatBubbleTextProcessor {
             sender: sender
         )
 
-        if plainText == nil {
-            plainText = extractPlainTextFromHTML(
+        if extracted == nil {
+            extracted = extractPlainTextFromHTML(
                 from: html,
                 decodeHTMLEntities: decodeHTMLEntities,
                 formatSignOffLineBreaks: formatSignOffLineBreaks,
@@ -244,21 +278,39 @@ enum ChatBubbleTextProcessor {
             )
         }
 
-        if cleanup.applyTrailingContactSignatureRemoval, let currentText = plainText {
-            plainText = RepeatedSignatureRemover.removeSignature(from: currentText) {
+        var mainText = extracted?.text
+        var listLine = extracted?.listLine
+        if cleanup.applyTrailingContactSignatureRemoval, let extracted {
+            // Projected once, for the two texts below and only where one of them asks.
+            var history: String?
+            func quotedHistory() -> String {
+                if let history { return history }
                 // Only project the source for a surviving, corroborated contact block.
                 // History is evidence for preview cleanup; canonical HTML remains untouched.
-                // The projection removes no signature, so it makes no signature decision
-                // and has no use for the sender.
-                let sourceText = cappedExtractedText(TextProcessing.extractPlainText(from: html))
-                return PlainTextQuoteRemover.extractQuotes(from: sourceText, removingSignature: false, sender: .unknown)
+                // Without its hidden text, as the text it is compared with word for word: a
+                // signature that holds one hidden element otherwise matched no quoted copy.
+                let sourceText = cappedExtractedText(TextProcessing.extractPlainText(from: html, skippingHidden: true))
+                let projected = PlainTextQuoteRemover.extractQuotes(from: sourceText, removingSignature: false, sender: .unknown)
                     .quotedParts.map(\.text).joined(separator: "\n")
+                history = projected
+                return projected
+            }
+            let withoutRepeat = RepeatedSignatureRemover.removeSignature(from: extracted.text, quotedText: quotedHistory)
+            mainText = withoutRepeat
+            if withoutRepeat != extracted.text {
+                // The rule found the signature in the formatted text, which may be what put its
+                // closing on a line of its own; then the list takes that text.
+                let unformatted = RepeatedSignatureRemover.removeSignature(from: extracted.unformatted, quotedText: quotedHistory)
+                listLine = Self.listLine(
+                    of: unformatted == extracted.unformatted ? withoutRepeat : unformatted, capped: "", remainder: ""
+                )
             }
         }
 
         let hasRichContent = classifyRichContent ? RichContentClassifier.hasGenuineRichContent(cleanup.html) : false
         return ChatBubbleTextProcessingResult(
-            mainText: plainText,
+            mainText: mainText,
+            listLine: listLine,
             quotedParts: [],
             hasRichContent: hasRichContent
         )
@@ -281,9 +333,9 @@ enum ChatBubbleTextProcessor {
         if decodeHTMLEntities {
             processed = HTMLEntityDecoder.decode(processed)
         }
-        processed = cappedExtractedText(processed)
+        let (capped, remainder) = splitAtExtractedTextLimit(processed)
 
-        let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: processed)
+        let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: capped)
         let extractionResult = PlainTextQuoteRemover.extractQuotes(from: unwrapped, sender: sender)
         let mainContent = formatSignOffLineBreaks
             ? TextProcessing.formatSignOffLineBreaks(in: extractionResult.mainContent)
@@ -292,6 +344,7 @@ enum ChatBubbleTextProcessor {
 
         return ChatBubbleTextProcessingResult(
             mainText: trimmed.isEmpty ? nil : trimmed,
+            listLine: listLine(of: extractionResult.mainContent, capped: capped, remainder: remainder),
             quotedParts: extractionResult.quotedParts,
             hasRichContent: false
         )

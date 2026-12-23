@@ -1,8 +1,7 @@
 import Foundation
 
-/// Linear forms of the steps of `TextProcessing.extractPlainText` (and of the
-/// snippet's preparation, `MessageProcessor.prepareHTMLForSnippet`) that read
-/// a sender's markup more than once.
+/// Linear forms of the steps of `TextProcessing.extractPlainText` that read a
+/// sender's markup more than once.
 ///
 /// Each gives the same answer as the code it replaced, which was quadratic on
 /// markup a sender can write: 40 KB of unclosed `<!--` held a message's text
@@ -458,12 +457,4 @@ enum HTMLMarkupScan {
     }
 
     private static let whitespaceRunsRegex = try? NSRegularExpression(pattern: "\\s+", options: [])
-
-    // MARK: - Hidden elements
-
-    /// `MessageProcessor.prepareHTMLForSnippet`'s hidden elements removed
-    /// (`HiddenElementRule.snippet`).
-    static func removingHiddenElements(from text: String) -> String {
-        HiddenElementRule.snippet?.removing(from: text) ?? text
-    }
 }

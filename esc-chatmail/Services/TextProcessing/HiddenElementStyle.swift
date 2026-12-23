@@ -11,19 +11,38 @@ import Foundation
 /// and a declaration a browser cannot read replaces nothing (`display:none;display:`).
 ///
 /// Not `font-size:0` or `line-height:0`, which table templates put on visible wrappers.
-/// `mso-hide:all` counts, as it does in `HiddenElementRule.snippet` and `EmailDocument`,
-/// though only Outlook reads it.
+/// `mso-hide:all` counts for the meaningful-content check, though only Outlook reads it. A
+/// caller that asks what the eye sees leaves it out (`Declarations.drawnByWebKit`).
 enum HiddenElementStyle {
-    static func hides(element: String, style: String) -> Bool {
+    /// The hiding declarations a caller counts. Each reader of a style keeps its own list; what
+    /// they share is how a declaration is read.
+    struct Declarations: OptionSet, Sendable {
+        let rawValue: Int
+        static let noDisplay = Declarations(rawValue: 1 << 0)
+        static let notVisible = Declarations(rawValue: 1 << 1)
+        static let outlookHidden = Declarations(rawValue: 1 << 2)
+        static let noOpacity = Declarations(rawValue: 1 << 3)
+        static let noHeight = Declarations(rawValue: 1 << 4)
+
+        static let all: Declarations = [.noDisplay, .notVisible, .outlookHidden, .noOpacity, .noHeight]
+        /// What keeps text from the eye in every client this app's reader is one of. Outlook for
+        /// Windows alone reads `mso-hide`: a message written twice, in an `mso-hide:all` wrapper
+        /// and in a conditional comment for Outlook, is drawn from the wrapper everywhere else.
+        static let drawnByWebKit: Declarations = [.noDisplay, .notVisible, .noOpacity, .noHeight]
+    }
+
+    static func hides(element: String, style: String, counting counted: Declarations = .all) -> Bool {
         let declarations = declarations(in: style)
         guard !declarations.isEmpty else { return false }
 
-        return declarations["display"] == "none" ||
-            declarations["visibility"] == "hidden" ||
-            declarations["mso-hide"] == "all" ||
+        return (counted.contains(.noDisplay) && declarations["display"] == "none") ||
+            (counted.contains(.notVisible) && declarations["visibility"] == "hidden") ||
+            (counted.contains(.outlookHidden) && declarations["mso-hide"] == "all") ||
             // An element with no box of its own has no opacity: WebKit draws its text.
-            (declarations["opacity"].map(isZeroOpacity) == true && declarations["display"] != "contents") ||
-            clipsToNoHeight(element: element.lowercased(), declarations: declarations)
+            (counted.contains(.noOpacity) &&
+                declarations["opacity"].map(isZeroOpacity) == true && declarations["display"] != "contents") ||
+            (counted.contains(.noHeight) &&
+                clipsToNoHeight(element: element.lowercased(), declarations: declarations))
     }
 
     /// The preheader hidden by `max-height:0;overflow:hidden` alone. Each part is needed, as

@@ -79,7 +79,21 @@ final class HTMLMarkupScanTests: XCTestCase {
         }
     }
 
-    /// The regex `HTMLMarkupScan.removingHiddenElements` replaced.
+    /// A rule on a quoted `style`, as the conversation list's preparation used until 2026-12-23.
+    /// The scan behind it is what `HiddenElementRule.meaningfulContentRules`' class rule runs on,
+    /// and this one's many alternatives reach more of it.
+    private static let quotedStyleRule = HiddenElementRule(
+        elementStart: "<([a-zA-Z0-9]+)\\b",
+        quotedWord: "style",
+        declaration: "display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|" +
+            "(?:max-height\\s*:\\s*0(?:\\.0+)?[a-z%]*|opacity\\s*:\\s*0(?:\\.0+)?%?)(?:\\s*!\\s*important)?\\s*(?=[;'\"])"
+    )
+
+    private static func removingHiddenByQuotedStyle(_ html: String) -> String {
+        quotedStyleRule?.removing(from: html) ?? ""
+    }
+
+    /// The regex `quotedStyleRule` stands for.
     private static let hiddenElementRegex = try? NSRegularExpression(
         pattern: "<([a-zA-Z0-9]+)\\b[^>]*style\\s*=\\s*['\"][^'\"]*(?:display\\s*:\\s*none|visibility\\s*:\\s*hidden|mso-hide\\s*:\\s*all|(?:max-height\\s*:\\s*0(?:\\.0+)?[a-z%]*|opacity\\s*:\\s*0(?:\\.0+)?%?)(?:\\s*!\\s*important)?\\s*(?=[;'\"]))[^'\"]*['\"][^>]*>[\\s\\S]*?</\\1>",
         options: [.caseInsensitive]
@@ -100,7 +114,7 @@ final class HTMLMarkupScanTests: XCTestCase {
             let html = generator.next()
             if html.unicodeScalars.contains(where: Self.fullyFoldedScalars.contains) { continue }
             XCTAssertEqual(
-                HTMLMarkupScan.removingHiddenElements(from: html),
+                Self.removingHiddenByQuotedStyle(html),
                 Self.replacing(regex, in: html, with: ""),
                 html.debugDescription
             )
@@ -124,57 +138,50 @@ final class HTMLMarkupScanTests: XCTestCase {
             "<kbd style=\"display:none\">x</KBD>",
         ]
         for html in shapes {
-            XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), Self.replacing(regex, in: html, with: ""), html)
+            XCTAssertEqual(Self.removingHiddenByQuotedStyle(html), Self.replacing(regex, in: html, with: ""), html)
         }
     }
 
     /// A `font-size:0` wrapper is no hidden element: table templates set the size again on
     /// what it holds (an Exclaimer signature's rows, debug package 2026-12-19).
-    /// Revert-check: `font-size:0` out of `HiddenElementRule.snippet`'s declarations (with it
-    /// each wrapper goes through the first `</tr>` after it, the sized row inside included).
-    func testHiddenElements_zeroFontSizeWrapperAroundSizedRows_isLeftInPlace() {
+    /// Revert-check: `font-size:0` read as hiding in `HiddenElementStyle.hides` (with it the
+    /// wrapper goes with every row in it).
+    func testVisibleText_zeroFontSizeWrapperAroundSizedRows_isRead() {
         let html = "<table style=\"font-size:1px;\"><tr style=\"font-size:0;\"><td><table>" +
             "<tr style=\"font-size:13.33px;\"><td>Avery Fenwick</td></tr></table></td></tr>" +
             "<tr style=\"font-size:13.33px;\"><td>Director</td></tr></table>"
-        XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), html)
+        XCTAssertEqual(MessageProcessor.deriveHTMLCleanedSnippet(from: html), "Avery Fenwick Director")
         // The declarations that do hide an element still do.
         XCTAssertEqual(
-            HTMLMarkupScan.removingHiddenElements(from: "<div style=\"display:none;font-size:0\">Preheader</div>Hello"),
+            MessageProcessor.deriveHTMLCleanedSnippet(from: "<div style=\"display:none;font-size:0\">Preheader</div>Hello"),
             "Hello"
         )
     }
 
-    /// An opacity or a maximum height that only starts with 0 hides nothing: the values had
-    /// no end, so `opacity:0.8` and `max-height:0.5em` read as `opacity:0` and `max-height:0`,
-    /// and the element went through the first close tag of its name (code review of PR 760).
-    /// Revert-check: the values' end in `HiddenElementRule.snippet`'s declarations (with
-    /// `max-height\s*:\s*0|opacity\s*:\s*0` each of the first shapes loses its element).
-    func testHiddenElements_valuesThatOnlyStartWithZero_areLeftInPlace() {
+    /// An opacity that only starts with 0 hides nothing: the value had no end, so `opacity:0.8`
+    /// read as `opacity:0` (code review of PR 760). A maximum height of zero hides nothing by
+    /// itself either: without `overflow:hidden` WebKit draws the text below the box.
+    /// Revert-check: `EmailDocument.isKeptFromTheEye` reading the style by substring (each of the
+    /// first shapes loses its element), or without its style test (each of the second is read).
+    func testVisibleText_ofAStyleThatOnlyLooksLikeHiding_isRead() {
         for style in [
             "opacity:0.8", "opacity: 0.25; color:red", "OPACITY:0.5 !important", "opacity:05",
-            "max-height:0.5em", "max-height: 05px; overflow:hidden", "max-height:0.75rem"
+            "max-height:0.5em", "max-height: 05px; overflow:hidden", "max-height:0.75rem", "max-height:0",
+            "backface-visibility:hidden", "mso-hide:all", "display:none;display:block", "/* display:none */color:red"
         ] {
-            for quote in ["\"", "'"] {
-                let html = "<div style=\(quote)\(style)\(quote)>Your order has shipped.</div><div>Track it here.</div>"
-                XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), html, style)
-            }
+            let html = "<div style=\"\(style)\">Your order has shipped.</div><div>Track it here.</div>"
+            XCTAssertEqual(
+                MessageProcessor.deriveHTMLCleanedSnippet(from: html), "Your order has shipped. Track it here.", style
+            )
         }
-        // Zero itself still hides the element, with a unit, a priority or more declarations.
         for style in [
-            "opacity:0", "opacity: 0;", "opacity:0.0", "opacity:0%", "opacity:0 !important", "color:red;opacity : 0 ! important ; x:y",
-            "max-height:0", "max-height:0px;overflow:hidden", "max-height: 0 !important", "max-height:0.0em", "MAX-HEIGHT:0PX"
+            "opacity:0", "opacity: 0;", "opacity:0.0", "opacity:0 !important", "color:red;opacity : 0 ! important ; x:y",
+            "max-height:0px;overflow:hidden", "visibility:hidden", "display:none!important"
         ] {
-            for quote in ["\"", "'"] {
-                let html = "<div style=\(quote)\(style)\(quote)>Preheader</div>Hello"
-                XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), "Hello", style)
-            }
+            let html = "<div style=\"\(style)\">Preheader</div>Hello"
+            XCTAssertEqual(MessageProcessor.deriveHTMLCleanedSnippet(from: html), "Hello", style)
+            XCTAssertEqual(MessageProcessor.deriveHTMLChatPreview(from: html), "Hello", style)
         }
-        XCTAssertEqual(
-            MessageProcessor.deriveHTMLCleanedSnippet(
-                from: "<div style=\"opacity:0.8\">Your order has shipped.</div><div>Track it here.</div>"
-            ),
-            "Your order has shipped. Track it here."
-        )
     }
 
     /// The class rule of `HiddenElementRule.meaningfulContentRules` against the regex it
@@ -256,7 +263,7 @@ final class HTMLMarkupScanTests: XCTestCase {
                 " style=\"display:none\"", " style=\"display:none\"", " style='visibility:hidden'", " style=display:none",
                 " style=\"font-family:'Arial';display:none\"", " STYLE = \"opacity:0\"", " style=\"max-height:0;overflow:hidden\"",
                 " style=\"color:red\"", " data-style=\"display:none\"", " style=\"", " style=", "display:none"
-            ], HiddenElementStyle.hides(element:style:))
+            ], { HiddenElementStyle.hides(element: $0, style: $1) })
         ]
         for (rule, expectation) in zip(HiddenElementRule.meaningfulContentRules, cases) {
             var generator = MarkupGenerator(seed: 0x41D, pieces: tags + expectation.pieces)
@@ -307,7 +314,7 @@ final class HTMLMarkupScanTests: XCTestCase {
     /// The one deliberate difference: a name meets its close tag ignoring
     /// ASCII case only, where the regex's backreference folded case fully.
     /// Revert-check: none; this pins the documented difference in
-    /// `HTMLMarkupScan.removingHiddenElements`, which a return to the regex for
+    /// `HiddenElementRule.removing(from:)`, which a return to the regex for
     /// such names would undo (and make quadratic again).
     func testHiddenElements_fullCaseFoldedNames_areLeftInPlace() throws {
         let regex = try XCTUnwrap(Self.hiddenElementRegex)
@@ -318,7 +325,7 @@ final class HTMLMarkupScanTests: XCTestCase {
             "<div\u{212A} style=\"display:none\">hidden</div\u{212A}>visible",
         ] {
             XCTAssertEqual(Self.replacing(regex, in: html, with: ""), "visible", html)
-            XCTAssertEqual(HTMLMarkupScan.removingHiddenElements(from: html), html, html)
+            XCTAssertEqual(Self.removingHiddenByQuotedStyle(html), html, html)
         }
     }
 
@@ -355,11 +362,11 @@ final class HTMLMarkupScanTests: XCTestCase {
 
     /// One close tag with a name outside ASCII must not slow every element.
     /// Revert-check: handing such names to the regex in
-    /// `HTMLMarkupScan.removingHiddenElements` (24.7 s at this size, -O).
+    /// `HiddenElementRule.removing(from:)` (24.7 s at this size, -O).
     func testHiddenElements_aNameOutsideASCII_keepsTheScanLinear() {
         let html = "</\u{212A}>" + String(repeating: "<div style=\"display:none\">x", count: 8_000)
         let started = Date()
-        _ = HTMLMarkupScan.removingHiddenElements(from: html)
+        _ = Self.removingHiddenByQuotedStyle(html)
         XCTAssertLessThan(Date().timeIntervalSince(started), 5)
     }
 
@@ -423,7 +430,7 @@ final class HTMLMarkupScanTests: XCTestCase {
     /// at a quarter of this size, and the time grew with the square of the size.
     /// Revert-check: `HTMLMarkupScan.containsLikelyHTMLMarkup`,
     /// `replacingBlocks`, `replacingTagsEndingAtTagEnd` and
-    /// `removingHiddenElements` (each in its caller), and
+    /// `HiddenElementRule.removing(from:)` (each in its caller), and
     /// `LineStartMarkerSearch` in `EmailDOMQuoteRemover+TextMarkers`: put back
     /// one walk or regex and its input here runs past the limit.
     func testCraftedMarkup_ingestsQuickly() async throws {

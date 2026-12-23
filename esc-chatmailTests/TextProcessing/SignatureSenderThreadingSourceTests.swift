@@ -66,7 +66,7 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         "esc-chatmail/Services/TextProcessing/PlainTextQuoteRemover.swift": ["removeQuotes", "extractQuotes", "removeSignature"],
         "esc-chatmail/Services/TextProcessing/PlainTextSignatureRemover.swift": ["removeSignature", "removeTrailingContactSignature"],
         "esc-chatmail/Services/TextProcessing/TextSnippetCreator.swift": ["createSnippet"],
-        "esc-chatmail/Services/TextProcessing/EmailTextProcessor.swift": ["removeQuotedFromHTML", "createCleanSnippet"],
+        "esc-chatmail/Services/TextProcessing/EmailTextProcessor.swift": ["createCleanSnippet"],
         "esc-chatmail/Services/TextProcessing/ChatBubbleTextProcessor.swift": [
             "htmlCompatibilityFallback", "plainTextOnlyFallback", "legacyAutoDetectedFallback", "processHTML", "processPlainText",
         ],
@@ -75,8 +75,8 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         ],
         "esc-chatmail/Services/TextProcessing/RichContentClassifier.swift": ["hasGenuineRichContentAfterCleanup"],
         "esc-chatmail/Services/Sync/MessageProcessor.swift": [
-            "deriveHTMLCleanedSnippet", "deriveHTMLChatPreview", "deriveHTMLChatPreviewAndVerdict", "createCleanedSnippet",
-            "createChatPreviewText", "processedChatPreviewText", "createOutgoingForwardChatPreviewText",
+            "deriveHTMLCleanedSnippet", "deriveHTMLChatPreview", "deriveHTMLChatPreviewAndVerdict", "derivePlainText",
+            "createChatPreviewText", "createOutgoingForwardChatPreviewText",
         ],
         "esc-chatmail/Services/Chat/MessageBubbleContentSource.swift": ["processMessage", "bodyTextFallback"],
         "esc-chatmail/Services/Chat/MessageBubbleHTMLAnalysisBuilder.swift": [

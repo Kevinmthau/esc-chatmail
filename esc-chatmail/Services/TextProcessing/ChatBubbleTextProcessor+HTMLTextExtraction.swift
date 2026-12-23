@@ -21,6 +21,14 @@ extension ChatBubbleTextProcessor {
         options: [.caseInsensitive]
     )
 
+    /// The bubble's text of one cleaned body, and the conversation list's line of the same text.
+    struct HTMLTextExtraction {
+        let text: String
+        /// `text` before sign-off formatting (`TextProcessing.formatSignOffLineBreaks`).
+        let unformatted: String
+        let listLine: String?
+    }
+
     static func extractPlainTextFromHTML(
         from html: String,
         decodeHTMLEntities: Bool = false,
@@ -29,14 +37,18 @@ extension ChatBubbleTextProcessor {
         stripStandaloneQuoteAttributionLines: Bool = false,
         applyTrailingContactSignatureRemoval: Bool = false,
         sender: SignatureSender
-    ) -> String? {
+    ) -> HTMLTextExtraction? {
         // HTML compatibility fallback for records missing chatPreviewText. The
         // extraction itself is DOM-backed; the plain-text quote cleanup below is
         // only used when HTML quote cleanup leaves no meaningful content.
-        let extracted = TextProcessing.extractPlainText(from: html)
+        // What the email keeps from the eye is left out here and nowhere else: the stored
+        // `bodyText` and the preview cards read the whole document.
+        let extracted = TextProcessing.extractPlainText(from: html, skippingHidden: true)
         guard !extracted.isEmpty else { return nil }
 
-        let decoded = cappedExtractedText(decodeHTMLEntities ? HTMLEntityDecoder.decode(extracted) : extracted)
+        let (decoded, remainder) = splitAtExtractedTextLimit(
+            decodeHTMLEntities ? HTMLEntityDecoder.decode(extracted) : extracted
+        )
         let textBeforeUnwrap = applyPlainTextQuoteRemoval
             ? decoded
             : removeConsecutivePlainTextQuoteLines(from: decoded)
@@ -62,7 +74,15 @@ extension ChatBubbleTextProcessor {
             ? TextProcessing.formatSignOffLineBreaks(in: quoteRemoved)
             : quoteRemoved
         let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty else { return nil }
+        return HTMLTextExtraction(
+            text: trimmed,
+            unformatted: quoteRemoved.trimmingCharacters(in: .whitespacesAndNewlines),
+            listLine: listLine(
+                of: quoteRemoved, capped: decoded, remainder: remainder,
+                droppedLinesInside: stripStandaloneQuoteAttributionLines
+            )
+        )
     }
 
     private static func removeConsecutivePlainTextQuoteLines(from text: String) -> String {

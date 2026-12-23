@@ -2044,7 +2044,7 @@ final class GoldenCorpusReplayTests: XCTestCase {
                     body: nil, parts: parts
                 ), sizeEstimate: nil
             )
-            // Pins createCleanedSnippet through its production ingest caller;
+            // Pins the list line through its production ingest caller;
             // no private helper is exposed and the chat-preview pipeline stays separate.
             let processed = try await processor.processGmailMessage(message, myAliases: ["me@example.com"])
             XCTAssertNotNil(processed, scenario.id)
