@@ -250,7 +250,8 @@ struct SignatureSender: Sendable, Hashable {
     /// still be a field and not a sentence that opens with the name ("Jane Smith, our CFO,
     /// will join us on Thursday"): not typed text (`EmailDOMQuoteRemover.readsAsTypedText`,
     /// which also bounds its words at `maximumSignatureFieldWords`) and not in the author's
-    /// voice (`isInTheAuthorsVoice`).
+    /// voice (`isInTheAuthorsVoice`), and with no figure but a contact detail's
+    /// (`holdsFigureOfItsOwn`).
     ///
     /// A row longer than `maximumRowUTF16Count` units, or whose name part is longer than
     /// `maximumNameLength`, is refused before anything is folded: the scan asks this of
@@ -261,7 +262,7 @@ struct SignatureSender: Sendable, Hashable {
         guard !row.isEmpty, row.utf16.count <= Self.maximumRowUTF16Count,
               let part = Self.namePart(of: SignatureSignOffPolicy.nameLineForNameTest(row)),
               Self.words(in: part).count <= Self.maximumNamePartWordCount,
-              holdsOwnName(Self.nameTokens(in: part)) else { return false }
+              holdsOwnName(Self.nameTokens(in: part)), !Self.holdsFigureOfItsOwn(row) else { return false }
         return !EmailDOMQuoteRemover.readsAsTypedText(row) && !EmailDOMQuoteRemover.isInTheAuthorsVoice(row)
     }
 
@@ -272,6 +273,33 @@ struct SignatureSender: Sendable, Hashable {
         let name = SignatureSignOffPolicy.nameLineForNameTest(text.trimmingCharacters(in: .whitespacesAndNewlines))
         return Self.namePart(of: name) == name
     }
+
+    /// Whether `row` holds a figure that is no part of a phone number, an address or a link:
+    /// "Harbor Dental $450.00", "Harbor Dental #20418", "Harbor Dental - 12/29/2026". A figure is
+    /// what such a row was typed for, and a number is no name word, so the name was read past it
+    /// and the amount went with the signature (review comment on PR 771).
+    ///
+    /// The doubt goes to the text: a phone number written in no form `phoneNumberPattern` knows, a
+    /// suite, a class year, and a firm with a figure in its name leave the row to the rules that
+    /// read no sender.
+    private static func holdsFigureOfItsOwn(_ row: String) -> Bool {
+        guard row.rangeOfCharacter(from: .decimalDigits) != nil else { return false }
+        let withoutAddresses = words(in: row)
+            .filter { !$0.contains("@") && !$0.contains("://") && !$0.lowercased().hasPrefix("www.") }
+            .joined(separator: " ")
+        return withoutAddresses
+            .replacingOccurrences(of: phoneNumberPattern, with: " ", options: [.regularExpression, .caseInsensitive])
+            .rangeOfCharacter(from: .decimalDigits) != nil
+    }
+
+    /// A phone number written as one: ten digits in groups, with or without the country's 1, or
+    /// "+", a country code and groups; an extension may follow. Bare digits are no phone number
+    /// here, because an order's number is written so. Every repeat is bounded, and the row it is
+    /// asked of is at most `maximumRowUTF16Count` units.
+    private static let phoneNumberPattern =
+        #"(?<![\p{L}\p{N}\p{Sc}#.,-])(?:(?:\+?1[ .-]?)?(?:\([0-9]{3}\) ?|[0-9]{3}[ .-])[0-9]{3}[ .-][0-9]{4}"# +
+        #"|\+[0-9]{1,3}(?:[ .()-]{1,2}[0-9]{1,4}){2,6})"# +
+        #"(?: ?(?:x|ext\.?|extension) ?[0-9]{1,6})?(?![\p{L}\p{N}])"#
 
     private func holdsOwnName(_ rowTokens: [String]) -> Bool {
         guard rowTokens.first == nameTokens.first, rowTokens.last == nameTokens.last else { return false }

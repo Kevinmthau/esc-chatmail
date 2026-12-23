@@ -314,6 +314,20 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         XCTAssertTrue(snippet?.contains("See you Monday at noon") == true, snippet ?? "nil")
     }
 
+    /// An amount beside a business's name, over its phone and address, stays in the message with
+    /// the rows below it, as it did before the sender was asked (review comment on PR 771).
+    ///
+    /// Revert-check: `!Self.holdsFigureOfItsOwn(row)` in `SignatureSender.isOwnNameRow(_:)`.
+    func testDOMScan_figureBesideTheOwnName_stays() throws {
+        let harbor = SignatureSender(displayName: "Harbor Dental", address: "billing@harbor.example.com")
+        for row in ["Harbor Dental $450.00", "Harbor Dental #20418", "Harbor Dental - 12/29/2026"] {
+            let lines = ["Your invoice is ready.", row, "212-555-0142", "billing@harbor.example.com"]
+            XCTAssertTrue(try kept(lines, sender: harbor).contains(row), row)
+        }
+        let named = ["Your invoice is ready.", "Harbor Dental 212-555-0142", "www.harbor.example.com", "billing@harbor.example.com"]
+        XCTAssertEqual(try kept(named, sender: harbor), ["Your invoice is ready."])
+    }
+
     /// The address row by itself, with a floor and with a ZIP+4.
     ///
     /// Revert-check: the unit term of `signatureNamedAddressPattern` fails the second.

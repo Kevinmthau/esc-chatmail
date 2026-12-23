@@ -181,6 +181,25 @@ final class SignatureSenderTests: XCTestCase {
         XCTAssertFalse(jane.isOwnNameRow("jane smith"))
     }
 
+    /// A figure beside the name is what the row was typed for: an amount, an order's number, an
+    /// appointment (review comment on PR 771). A phone number's, an address's and a link's are not.
+    /// Revert-check: `!Self.holdsFigureOfItsOwn(row)` in `SignatureSender.isOwnNameRow(_:)` for the
+    /// first list, and either pattern `holdsFigureOfItsOwn(_:)` takes out for the second.
+    func testIsOwnNameRow_figureBesideTheName_isNoNameRowUnlessAContactDetails() {
+        let harbor = sender(named: "Harbor Dental")
+        assertRows([
+            "Harbor Dental $450.00", "Harbor Dental 450.00", "Harbor Dental \u{20AC}450", "Harbor Dental #20418",
+            "Harbor Dental - 12/29/2026", "Harbor Dental 2026-12-29", "Harbor Dental 24/7", "Harbor Dental, Suite 400",
+            "Harbor Dental #212-555-0142", "Harbor Dental 5550142", "Harbor Dental | 212-555-0142 | $450.00",
+            "Harbor Dental \u{0664}\u{0665}\u{0660}",
+        ], areOwnNameRows: false, of: harbor)
+        assertRows([
+            "Harbor Dental 212-555-0142", "Harbor Dental | (212) 555-0142", "Harbor Dental | +1 212.555.0142 ext. 12",
+            "Harbor Dental | +44 20 7946 0958", "Harbor Dental | front2@harbor.example.com",
+            "Harbor Dental | www.harbor24.example.com", "Harbor Dental | https://harbor.example.com/24",
+        ], areOwnNameRows: true, of: harbor)
+    }
+
     /// A row that is no typed text by its words and is still the author speaking: a question,
     /// or the first person.
     /// Revert-check: `!EmailDOMQuoteRemover.isInTheAuthorsVoice(row)` in
