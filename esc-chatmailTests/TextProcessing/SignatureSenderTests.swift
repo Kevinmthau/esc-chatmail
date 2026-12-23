@@ -332,6 +332,10 @@ final class SignatureSenderTests: XCTestCase {
         XCTAssertTrue(unknown.isUnknown)
         XCTAssertFalse(unknown.isOwnNameRow("Jane Smith"))
         XCTAssertFalse(unknown.isOwnNameRow(""))
+        // A row with no name word in it holds every one of no words: without the guard it
+        // would name a sender that has no name.
+        XCTAssertFalse(unknown.isOwnNameRow("555-123-4567"))
+        XCTAssertFalse(SignatureSender(displayName: "Jane", address: "jane@example.com").isOwnNameRow("555-123-4567"))
         XCTAssertFalse(unknown.holdsOwnAddress("jane@example.com"))
         XCTAssertFalse(unknown.holdsOwnAddress(""))
         XCTAssertFalse(unknown.holdsOwnAddress(inLinkTarget: "mailto:jane@example.com"))
