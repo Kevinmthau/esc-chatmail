@@ -1037,6 +1037,7 @@ extension EmailDOMQuoteRemover {
         var beforeBannerLines: ScanState?
         var lastBannerLine: Int?
         var bannerLinesAreNames = true
+        var bannerLinesHoldFigure = false
         func takesBannerLine(_ index: Int) -> Bool {
             bannerElements.count < maximumSignatureBannerLines && contactLineCount >= 2 &&
                 isSignatureBannerLine(lines[index], contactElement: lines[lastContact].element)
@@ -1190,6 +1191,7 @@ extension EmailDOMQuoteRemover {
                     if beforeBannerLines == nil { beforeBannerLines = scanState() }
                     bannerElements.append(lines[scanIndex].element)
                     bannerLinesAreNames = bannerLinesAreNames && readsAsOrganizationName(text)
+                    bannerLinesHoldFigure = bannerLinesHoldFigure || text.contains(where: \.isNumber)
                     lastBannerLine = scanIndex
                     signatureStart = scanIndex
                     scanIndex -= 1
@@ -1239,9 +1241,10 @@ extension EmailDOMQuoteRemover {
         // back past them) stand only under a sign-off outside their container, or under the
         // sender's own name row, which says whose block it is wherever its container starts. A
         // firm's name between the two is the commonest banner line of a signature with no
-        // sign-off, and dropping it gave back the name row above it with it.
+        // sign-off, and dropping it gave back the name row above it with it. A row with a figure is
+        // no firm's name: "Amount Due $450.00" in bold under a business's name is its message.
         func standsUnderOwnName() -> Bool {
-            guard let lastBannerLine, let ownName = senderEvidence.topOwnNameRow else { return false }
+            guard !bannerLinesHoldFigure, let lastBannerLine, let ownName = senderEvidence.topOwnNameRow else { return false }
             return ownName < lastBannerLine
         }
         // Or between the author's sign-off and their own address, where every one of them is

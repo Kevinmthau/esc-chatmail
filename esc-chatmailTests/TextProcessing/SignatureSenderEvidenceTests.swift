@@ -328,6 +328,21 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         XCTAssertEqual(try kept(named, sender: harbor), ["Your invoice is ready."])
     }
 
+    /// A bold row with a figure under a business's name is what the email is about, and stays as it
+    /// did before the sender was asked. A firm's name in bold there still goes.
+    ///
+    /// Revert-check: `!bannerLinesHoldFigure` in `standsUnderOwnName()`.
+    func testDOMScan_boldFigureUnderTheOwnName_stays() throws {
+        let harbor = SignatureSender(displayName: "Harbor Dental", address: "billing@harbor.example.com")
+        func rows(_ bold: String) -> [String] {
+            ["Your invoice is ready.", "Harbor Dental", "<b>\(bold)</b>", "212-555-0142", "billing@harbor.example.com"]
+        }
+        for bold in ["Amount Due $450.00", "Friday, January 5"] {
+            XCTAssertTrue(try kept(rows(bold), sender: harbor).contains(bold), bold)
+        }
+        try assertKept(rows("Example Dental Group"), sender: harbor, ["Your invoice is ready."])
+    }
+
     /// The address row by itself, with a floor and with a ZIP+4.
     ///
     /// Revert-check: the unit term of `signatureNamedAddressPattern` fails the second.
