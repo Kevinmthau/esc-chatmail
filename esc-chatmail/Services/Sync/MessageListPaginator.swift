@@ -4,10 +4,6 @@ struct MessageIDPage: Equatable, Sendable {
     let pageIndex: Int
     let messageIds: [String]
     let nextPageToken: String?
-
-    var hasMorePages: Bool {
-        nextPageToken != nil
-    }
 }
 
 struct PagedSyncCheckpoint: Equatable, Sendable {

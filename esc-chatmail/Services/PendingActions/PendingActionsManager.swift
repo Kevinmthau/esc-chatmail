@@ -36,7 +36,7 @@ struct PendingActionLifecycleHooks: Sendable {
 /// The implementation is split across multiple files:
 /// - `PendingActionsManagerProtocol.swift`: Protocol definition
 /// - `PendingActionProcessor.swift`: Action execution and retry logic
-/// - `PendingActionQueries.swift`: Query methods (count, hasPending, abandoned rows)
+/// - `PendingActionQueries.swift`: Query methods (count, abandoned rows)
 /// - `PendingActionOversizedBatchRequeue.swift`: One-shot requeue of archive
 ///   and spam rows abandoned by the unchunked batchModify
 ///
@@ -540,7 +540,7 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         return true
     }
 
-    /// Also the banner's Retry (`retryAbandonedAction`, `retryAllAbandonedActions`):
+    /// Also the banner's Retry (`retryAllAbandonedActions`):
     /// the user asked for the queue now, so the head's backoff is not theirs.
     func resetTransientRetryBackoff() {
         cancelTransientRetryTask()

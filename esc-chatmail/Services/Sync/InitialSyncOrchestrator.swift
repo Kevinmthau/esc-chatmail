@@ -9,11 +9,6 @@ struct InitialSyncResult {
     let hadWarnings: Bool
 }
 
-struct InitialSyncCompletionDisposition: Equatable {
-    let shouldAdvanceHistoryId: Bool
-    let hadWarnings: Bool
-}
-
 /// Result of the completion policy: whether the run ends with warnings, and —
 /// when the failure tracker was consulted — the staged advancement plan whose
 /// success-side effects must be committed only after the final save.
@@ -598,12 +593,7 @@ final class InitialSyncOrchestrator {
             }
             let stillFailedIds = retryOutcome.blockingFailureIds
 
-            let disposition = Self.completionDisposition(
-                hadInitialFailures: true,
-                permanentlyFailedCount: stillFailedIds.count
-            )
-
-            if disposition.hadWarnings {
+            if !stillFailedIds.isEmpty {
                 log.warning("\(stillFailedIds.count) messages remain failed after initial-sync retry")
                 // Stages deferred ledger rows into the sync context; they commit
                 // with the run's final save. There is no cursor yet, so no
@@ -667,23 +657,6 @@ final class InitialSyncOrchestrator {
             counterToStage: advancePlan.shouldAdvance ? 0 : nil,
             accountEmail: profile.emailAddress,
             cursorHistoryId: cursorHistoryId
-        )
-    }
-
-    nonisolated static func completionDisposition(
-        hadInitialFailures: Bool,
-        permanentlyFailedCount: Int
-    ) -> InitialSyncCompletionDisposition {
-        guard hadInitialFailures else {
-            return InitialSyncCompletionDisposition(
-                shouldAdvanceHistoryId: true,
-                hadWarnings: false
-            )
-        }
-
-        return InitialSyncCompletionDisposition(
-            shouldAdvanceHistoryId: permanentlyFailedCount == 0,
-            hadWarnings: permanentlyFailedCount > 0
         )
     }
 
