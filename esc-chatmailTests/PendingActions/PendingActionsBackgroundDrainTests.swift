@@ -118,8 +118,8 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
     /// The gates a scheduled run observes hold the drain too: here the credential park a
     /// scheduled run's revoked credentials set.
     ///
-    /// Revert-check: dropping `!isWaitingForCredentialRecovery` from the drain's guard fails
-    /// this.
+    /// Revert-check: dropping the `isWaitingForCredentialRecovery` line from
+    /// `closedProcessingGate`, or the drain's guard on it, fails this.
     func testDrain_whileTheQueueIsParked_sendsNothing() async throws {
         let executor = DrainRecordingExecutor(failures: ["head": APIError.credentialsRevoked])
         let manager = makeManager(executor: executor)
@@ -363,8 +363,9 @@ final class PendingActionsBackgroundDrainTests: XCTestCase {
     /// not returned (the device slept) still resumes the queue when it does, after a drain that
     /// found the boundary busy.
     ///
-    /// Revert-check: `transientRetryGateIsClosed()` in place of `transientRetryWaitIsPending()`
-    /// in `drainForBackgroundTask`'s guard fails this: the timer's wake-up is lost.
+    /// Revert-check: `retiringAnExpiredTransientWait: true` in `drainForBackgroundTask`'s call of
+    /// `closedProcessingGate` (so `transientRetryGateIsClosed()` in place of
+    /// `transientRetryWaitIsPending()`) fails this: the timer's wake-up is lost.
     func testDrain_leavesAnExpiredTransientTimer_toResumeTheQueue() async throws {
         let executor = DrainRecordingExecutor(failures: ["head": APIError.serverError(503)])
         let gate = DrainTestGate()

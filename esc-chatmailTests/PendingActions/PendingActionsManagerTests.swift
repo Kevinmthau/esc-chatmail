@@ -897,8 +897,8 @@ final class PendingActionsManagerTests: XCTestCase {
 
     // Revert-check: fails if the `isWaitingForCredentialRecovery` latch loses
     // either end — the assignment in clearPendingTask's `.credentialsRevoked`
-    // arm or the `guard !isWaitingForCredentialRecovery` at the top of
-    // scheduleProcessing(): the enqueue made during revocation immediately
+    // arm or the `isWaitingForCredentialRecovery` line of `closedProcessingGate`,
+    // which scheduleProcessing() asks first: the enqueue made during revocation immediately
     // rescans, so "queued-during-reauth" executes before recovery. It equally
     // fails if authenticationDidRecover() stops clearing the latch and
     // rescanning, since the queue then never drains.

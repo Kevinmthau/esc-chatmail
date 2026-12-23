@@ -242,40 +242,10 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     /// Schedules processing with deduplication to prevent multiple concurrent processing tasks
     /// during network flaps (rapid connect/disconnect cycles)
     private func scheduleProcessing() {
-        // Revoked credentials need an interactive sign-in, so autonomous
-        // scans stay parked while new enqueues remain durable.
-        guard !isWaitingForCredentialRecovery else {
-            processingWasRequested = true
-            return
-        }
-
-        // A transient authentication failure has its own bounded wake-up.
-        // Do not let an enqueue turn that delay into a hot loop.
-        guard authenticationRetryTask == nil else {
-            processingWasRequested = true
-            return
-        }
-
-        // Quota exhaustion gates every automatic request until the existing
-        // bounded retry expires. Enqueues are already durable; remember their
-        // signal without cancelling the timer or starting an immediate scan.
-        guard quotaRetryTask == nil else {
-            processingWasRequested = true
-            return
-        }
-
-        // A transient failure's wait is the queue head's backoff. An enqueue
-        // or a connectivity edge during it is remembered, not run: the head
-        // goes first (strict FIFO) and would only spend its budget faster.
-        guard !transientRetryGateIsClosed() else {
-            processingWasRequested = true
-            return
-        }
-
-        // Coalesce duplicate work without discarding the signal. In particular,
-        // an enqueue may land after a run releases the sync boundary but before
-        // its quota outcome clears pendingProcessTask.
-        guard pendingProcessTask == nil, !isProcessing else {
+        // A closed gate keeps the signal and starts nothing: enqueues are
+        // already durable, and the gate's own wake-up (or the run in flight)
+        // reads `processingWasRequested`.
+        guard closedProcessingGate(retiringAnExpiredTransientWait: true) == nil else {
             processingWasRequested = true
             return
         }
@@ -514,6 +484,54 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         transientRetryTask = nil
         transientRetryTaskID = nil
         transientRetryDeadline = nil
+    }
+
+    /// What holds the queue: a run starts only where `closedProcessingGate` answers nil.
+    private enum ProcessingGate {
+        /// Revoked credentials need an interactive sign-in, so autonomous scans stay parked
+        /// while new enqueues remain durable.
+        case credentialRecovery
+        /// A transient authentication failure has its own bounded wake-up. An enqueue must
+        /// not turn that delay into a hot loop.
+        case authenticationWait
+        /// Quota exhaustion gates every automatic request until its bounded retry expires.
+        /// The timer is neither cancelled nor bypassed.
+        case quotaWait
+        /// A transient failure's wait is the queue head's backoff. An enqueue or a
+        /// connectivity edge during it is remembered, not run: the head goes first (strict
+        /// FIFO) and would only spend its budget faster.
+        case transientWait
+        /// A run of this process is scheduled or in flight. Duplicate work is coalesced
+        /// without discarding the signal: an enqueue may land after a run releases the sync
+        /// boundary but before its quota outcome clears `pendingProcessTask`.
+        case runInFlight
+    }
+
+    /// The gate that holds the queue now, or nil where a run may start. The one definition
+    /// of "may a run start": `scheduleProcessing`, `processAllPendingActions` and
+    /// `drainForBackgroundTask` each wrote these five tests out, and a gate added to two of
+    /// them and not the third would let that entry past a backoff. A new gate is a case of
+    /// `ProcessingGate` and a line here.
+    ///
+    /// The tests run in this order and stop at the first that holds, so the transient wait is
+    /// read (and, for the first two entries, an expired timer retired) only where the three
+    /// before it are open, as it was when each entry wrote them out.
+    ///
+    /// - Parameter retiringAnExpiredTransientWait: true for the scheduled and direct entries,
+    ///   which read the wait through `transientRetryGateIsClosed` and so cancel a timer whose
+    ///   deadline has passed. False for the background drain, which must not
+    ///   (`transientRetryWaitIsPending`): a drain that retired the timer and then sent nothing
+    ///   left the head to the next foreground trigger.
+    private func closedProcessingGate(retiringAnExpiredTransientWait: Bool) -> ProcessingGate? {
+        if isWaitingForCredentialRecovery { return .credentialRecovery }
+        if authenticationRetryTask != nil { return .authenticationWait }
+        if quotaRetryTask != nil { return .quotaWait }
+        let transientWaitHolds = retiringAnExpiredTransientWait
+            ? transientRetryGateIsClosed()
+            : transientRetryWaitIsPending()
+        if transientWaitHolds { return .transientWait }
+        if pendingProcessTask != nil || isProcessing { return .runInFlight }
+        return nil
     }
 
     /// The transient wait as `transientRetryGateIsClosed` reads it, without retiring a timer
@@ -774,34 +792,12 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     // MARK: - Process Actions
 
     public func processAllPendingActions() async {
-        guard !isWaitingForCredentialRecovery else {
-            processingWasRequested = true
-            return
-        }
-
-        // A direct request observes the same authentication gate as an
-        // enqueue, so callers cannot bypass bounded recovery backoff.
-        guard authenticationRetryTask == nil else {
-            processingWasRequested = true
-            return
-        }
-
-        // A direct request that races a quota-failed scheduled run observes the
-        // same gate as an enqueue. Keep its signal for the already scheduled
-        // retry instead of bypassing backoff with an immediate rescan.
-        guard quotaRetryTask == nil else {
-            processingWasRequested = true
-            return
-        }
-
-        // The head's transient backoff gates a direct request too (every
-        // foreground start makes one), or it would bypass the wait.
-        guard !transientRetryGateIsClosed() else {
-            processingWasRequested = true
-            return
-        }
-
-        guard pendingProcessTask == nil, !isProcessing else {
+        // A direct request observes every gate an enqueue does
+        // (`closedProcessingGate`), so a caller cannot bypass a bounded
+        // backoff with an immediate rescan: every foreground start makes one,
+        // and one can race a quota-failed scheduled run. Its signal is kept
+        // for the gate's own wake-up.
+        guard closedProcessingGate(retiringAnExpiredTransientWait: true) == nil else {
             processingWasRequested = true
             return
         }
@@ -877,12 +873,7 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
     /// - iOS calls it from its background tasks alone; the Mac's session runs in process and
     ///   drains the queue on every reconnect.
     func drainForBackgroundTask(limit: Int, timeLimit: Duration) async -> BackgroundPendingActionDrainOutcome {
-        guard !isWaitingForCredentialRecovery,
-              authenticationRetryTask == nil,
-              quotaRetryTask == nil,
-              !transientRetryWaitIsPending(),
-              pendingProcessTask == nil,
-              !isProcessing else {
+        guard closedProcessingGate(retiringAnExpiredTransientWait: false) == nil else {
             return .gated
         }
         guard syncPathIsUsable() else { return .offline }

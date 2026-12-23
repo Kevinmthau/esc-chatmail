@@ -667,13 +667,17 @@ final class RenderedMessageCacheTests: XCTestCase {
         return Task.isCancelled ? "degraded" : value
     }
 
-    private func waitUntil(timeout: TimeInterval = 5, _ condition: () async -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if await condition() { return }
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        XCTFail("Timed out waiting for the condition")
+    /// Through the shared `pollUntil`, which asks the condition once more after the deadline:
+    /// this suite's own loop did not, so a runner that stalled past the deadline failed a
+    /// condition that already held.
+    private func waitUntil(
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () async -> Bool
+    ) async {
+        let held = await pollUntil(timeout: timeout, condition)
+        XCTAssertTrue(held, "Timed out waiting for the condition", file: file, line: line)
     }
 
     /// `enforceLimits()` reads a running size total that `storeValue`
