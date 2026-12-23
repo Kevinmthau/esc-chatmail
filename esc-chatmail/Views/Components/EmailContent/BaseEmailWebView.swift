@@ -14,12 +14,10 @@ enum EmailWebViewMode {
     /// Preview modes follow the preview policy: the native background and the web view take the
     /// appearance of the page the HTML was wrapped with (`HTMLPreviewPage`).
     case scaledPreview(scale: CGFloat)
-    /// Simple non-interactive preview at full size.
-    case simplePreview
     /// The Forward sheet's original, at full size, scrolling inside the card.
     ///
-    /// Chat previews stay `.scaledPreview` and `.simplePreview`. Those call
-    /// `makeNonInteractive()` so a card does not take the transcript's scroll.
+    /// Chat previews stay `.scaledPreview`, which calls `makeNonInteractive()` so a card does
+    /// not take the transcript's scroll.
     case scrollingSimplePreview
 }
 
@@ -40,9 +38,8 @@ extension EmailWebViewMode {
 struct BaseEmailWebView: WebViewRepresentable {
     let htmlContent: String
     let mode: EmailWebViewMode
-    /// The appearance of the page `htmlContent` was wrapped with (`HTMLPreviewPage.isDark`), nil
-    /// where the caller names none.
-    var isDarkMode: Bool? = nil
+    /// The appearance of the page `htmlContent` was wrapped with (`HTMLPreviewPage.isDark`).
+    var isDarkMode: Bool
     var senderEmail: String? = nil
     /// Optional message for resolving cid: URLs to inline attachments.
     var message: Message?
@@ -53,16 +50,9 @@ struct BaseEmailWebView: WebViewRepresentable {
 
     /// The page's own appearance, never the window's: an email that sets colors is on a light page
     /// in a dark app, and there a dark web view applies the email's dark rules, light text
-    /// included, to the light page. Unspecified only where the caller names no appearance.
+    /// included, to the light page.
     var userInterfaceStyle: PlatformInterfaceStyle {
-        switch isDarkMode {
-        case true:
-            return .dark
-        case false:
-            return .light
-        case nil:
-            return .unspecified
-        }
+        isDarkMode ? .dark : .light
     }
 
     func makeWebView(context: Context) -> WKWebView {
@@ -175,7 +165,7 @@ struct BaseEmailWebView: WebViewRepresentable {
                     "HTML_PREVIEW scale_milli=\(scaleMilli) estimated_width=\(Int((HTMLPreviewScaleCalculator.estimatedLayoutWidth(from: parent.htmlContent) ?? 0).rounded()))",
                     category: .ui
                 )
-            case .simplePreview, .scrollingSimplePreview:
+            case .scrollingSimplePreview:
                 htmlToLoad = parent.htmlContent
             }
 
@@ -312,18 +302,8 @@ struct BaseEmailWebView: WebViewRepresentable {
         }
 
         private func modeSignature(for mode: EmailWebViewMode) -> String {
-            let colorSchemeSignature: String
-            switch parent.isDarkMode {
-            case true:
-                colorSchemeSignature = "dark"
-            case false:
-                colorSchemeSignature = "light"
-            case nil:
-                colorSchemeSignature = "unspecified"
-            }
+            let colorSchemeSignature = parent.isDarkMode ? "dark" : "light"
             switch mode {
-            case .simplePreview:
-                return "simplePreview:\(colorSchemeSignature)"
             case .scrollingSimplePreview:
                 return "scrollingSimplePreview:\(colorSchemeSignature)"
             case .scaledPreview(let scale):
@@ -335,8 +315,6 @@ struct BaseEmailWebView: WebViewRepresentable {
 
         private func readinessModeDescription() -> String {
             switch parent.mode {
-            case .simplePreview:
-                return "simplePreview"
             case .scrollingSimplePreview:
                 return "scrollingSimplePreview"
             case .scaledPreview(let scale):
@@ -345,18 +323,8 @@ struct BaseEmailWebView: WebViewRepresentable {
         }
 
         private func nativeBackgroundColor(for mode: EmailWebViewMode) -> PlatformColor? {
-            if parent.isDarkMode == nil {
-                switch mode {
-                case .simplePreview, .scrollingSimplePreview:
-                    // Preserve the old transparent simple-preview surface unless the caller opts into theming.
-                    return .clear
-                case .scaledPreview:
-                    break
-                }
-            }
-
             let theme = HTMLDisplayWrapper.theme(
-                isDarkMode: parent.isDarkMode ?? false,
+                isDarkMode: parent.isDarkMode,
                 displayPurpose: mode.displayPurpose
             )
             return PlatformColor(hex: theme.backgroundColorHex) ?? .systemBackground

@@ -5,11 +5,6 @@ import Foundation
 /// Protocol for contact resolution services.
 /// Enables dependency injection and testing.
 protocol ContactsResolving: Sendable {
-    /// Verifies the app has authorization to access contacts. Must never
-    /// present the system permission dialog: `.notDetermined` throws so
-    /// callers degrade gracefully until an explicit request runs.
-    func ensureAuthorization() async throws
-
     /// Looks up contact information for an email address.
     /// - Parameter email: The email address to look up
     /// - Returns: A ContactMatch if found, nil otherwise

@@ -46,7 +46,6 @@ Features:
 - Type-safe key definitions
 - Multiple access levels (when unlocked, after first unlock, etc.)
 - Automatic error handling
-- Support for Codable types
 
 ### Token Manager
 The `TokenManager` handles OAuth token lifecycle:

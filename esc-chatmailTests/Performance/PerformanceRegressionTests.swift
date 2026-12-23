@@ -729,7 +729,7 @@ final class PerformanceRegressionTests: XCTestCase {
         // `labels`, so nothing joins or prefetches them.
         request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
             NSPredicate(format: "conversation == %@", conversation),
-            MessagePredicates.excludingDrafts
+            SystemLabel.draft.predicate(present: false)
         ])
         request.fetchBatchSize = CoreDataConfig.fetchBatchSize
         request.relationshipKeyPathsForPrefetching = [
@@ -787,8 +787,6 @@ private final class PerformanceMockContactsResolver: ContactsResolving, @uncheck
     init(contactMap: [String: ContactMatch]) {
         self.contactMap = contactMap
     }
-
-    func ensureAuthorization() async throws {}
 
     func lookup(email: String) async -> ContactMatch? {
         let normalizedEmail = EmailNormalizer.normalize(email)

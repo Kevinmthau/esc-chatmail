@@ -81,7 +81,8 @@ enum IncrementalSyncAccountError: LocalizedError, Equatable {
 /// 2. MessageFetchPhase - Fetch and persist new messages
 /// 3. LabelProcessingPhase - Process label changes
 /// 4. ReconciliationPhase - Catch missed changes
-/// 5. ConversationUpdatePhase - Update conversation rollups
+///
+/// The conversation rollups are applied in the run's commit (`SyncRunCommit`).
 @MainActor
 final class IncrementalSyncOrchestrator {
 
@@ -146,10 +147,6 @@ final class IncrementalSyncOrchestrator {
         messageFetcher: messageFetcher,
         messagePersister: messagePersister,
         defaults: defaults
-    )
-
-    private lazy var conversationUpdatePhase = ConversationUpdatePhase(
-        conversationManager: conversationManager
     )
 
     // MARK: - Initialization
@@ -643,7 +640,6 @@ final class IncrementalSyncOrchestrator {
             )
 
             // Keep historyId advancement and rollup updates in the same durable save.
-            let conversationUpdatePhase = self.conversationUpdatePhase
             var persistenceTimer: SyncPhaseTimer?
             let labelReconciliationOutcome = reconciliationResult.labelOutcome
             let finalUpdates = try await runCommit.finalize(
@@ -682,11 +678,7 @@ final class IncrementalSyncOrchestrator {
                 beforeSave: {
                     progressHandler(0.99, "Saving changes...")
                     persistenceTimer = timing.start("conversationUpdatesAndSave")
-                    phaseContext.reportProgress(
-                        0,
-                        status: "Updating conversations...",
-                        phase: conversationUpdatePhase
-                    )
+                    progressHandler(0.95, "Updating conversations...")
                 },
                 // Inside the conversations' turns, so an Archive or a mark-read
                 // of one of them is wholly before or after it.
@@ -746,11 +738,7 @@ final class IncrementalSyncOrchestrator {
                     )
                 }
             )
-            phaseContext.reportProgress(
-                1,
-                status: "Conversations updated",
-                phase: conversationUpdatePhase
-            )
+            progressHandler(1.0, "Conversations updated")
             if let persistenceTimer {
                 timing.finish(
                     persistenceTimer,
@@ -1596,12 +1584,6 @@ final class IncrementalSyncOrchestrator {
             }
             return .release
         }
-    }
-
-    nonisolated static func shouldFlushUIVisibleChanges(
-        afterLabelProcessingFor records: [HistoryRecord]
-    ) -> Bool {
-        allowsIntermediateContextSaves(for: records)
     }
 
 }

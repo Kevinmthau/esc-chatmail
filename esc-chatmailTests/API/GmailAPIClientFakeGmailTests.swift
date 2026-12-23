@@ -132,12 +132,12 @@ final class GmailAPIClientFakeGmailTests: XCTestCase {
 
     /// Archive goes up as one `batchModify`, whose empty answer the client accepts, and Gmail
     /// records the change in its history.
-    func testArchiveMessages_takesTheMessagesOutOfTheInbox_andLeavesARecordInTheHistory() async throws {
+    func testBatchModify_removingInbox_takesTheMessagesOutOfTheInbox_andLeavesARecordInTheHistory() async throws {
         mailbox.deliver(makeMessage(id: "m1", labels: ["INBOX", "UNREAD"]))
         mailbox.deliver(makeMessage(id: "m2", labels: ["INBOX"]))
         let before = mailbox.historyId
 
-        try await client.archiveMessages(ids: ["m1", "m2"])
+        try await client.batchModify(ids: ["m1", "m2"], removeLabelIds: ["INBOX"])
 
         XCTAssertEqual(mailbox.labels(ofMessage: "m1"), ["UNREAD"])
         XCTAssertEqual(mailbox.labels(ofMessage: "m2"), [])

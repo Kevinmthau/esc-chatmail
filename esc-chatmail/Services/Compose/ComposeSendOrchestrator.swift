@@ -458,11 +458,7 @@ struct ComposeSendOrchestrator {
                     // not extend the send's limited background allowance.
                     backgroundLease.end()
                     reconciliationHooks.onSuccess?(
-                        .init(
-                            optimisticMessageID: optimisticMessageID,
-                            sentMessageID: result.messageId,
-                            threadID: result.threadId
-                        )
+                        .init(optimisticMessageID: optimisticMessageID)
                     )
                 }
 

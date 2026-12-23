@@ -150,7 +150,6 @@ final class ChatTranscriptRevealHostedTests: XCTestCase {
         authSession.userEmail = "me@example.com"
         let dependencies = Dependencies(
             coreDataStack: CoreDataStack(persistentContainerForTesting: stack.persistentContainer),
-            keychainService: MockKeychainService(),
             authSession: authSession,
             tokenManager: tokenManager,
             gmailAPIClient: GmailAPIClient(tokenManager: tokenManager),

@@ -90,7 +90,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
 
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationNameRefreshMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
             )
         }
         await waitUntil {
@@ -133,7 +133,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
 
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationNameRefreshMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
             )
         }
         await waitUntil {
@@ -153,7 +153,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
 
         XCTAssertFalse(
             migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationNameRefreshMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
             )
         )
 
@@ -169,7 +169,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
 
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationNameRefreshMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
             )
         }
         let refreshed = try fetchConversation(conversation.objectID)
@@ -180,7 +180,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
     func testRepairListConversationTitles_healsMachineTitleWhenNameRefreshFlagAlreadyConsumed() async throws {
         migrationFlags.set(
             true,
-            forKey: ConversationListViewModel.conversationNameRefreshMigrationKey
+            forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
         )
 
         let conversation = ConversationBuilder()
@@ -221,7 +221,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         try await Task.sleep(nanoseconds: 500_000_000)
         XCTAssertFalse(
             migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationPreviewRepairMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
             )
         )
     }
@@ -254,7 +254,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         }
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationPreviewRepairMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
             )
         }
     }
@@ -285,7 +285,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         }
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationPreviewRepairMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
             )
         }
 
@@ -351,7 +351,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         // with this store, and foreign writers only ever set it to true.
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationPreviewRepairMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
             )
         }
     }
@@ -387,7 +387,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         }
         await waitUntil {
             self.migrationFlags.bool(
-                forKey: ConversationListViewModel.conversationPreviewRepairMigrationKey
+                forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
             )
         }
 
@@ -401,7 +401,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         // previews broken forever once the flag was consumed. It now re-runs every launch.
         migrationFlags.set(
             true,
-            forKey: ConversationListViewModel.conversationPreviewRepairMigrationKey
+            forKey: ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
         )
 
         let date = Date(timeIntervalSince1970: 1_700_000_000)
@@ -567,7 +567,7 @@ final class ConversationNameRefreshMigrationTests: XCTestCase {
         viewModel.onAppear(in: viewContext)
         try await Task.sleep(nanoseconds: 300_000_000)
 
-        XCTAssertFalse(migrationFlags.bool(forKey: ConversationListViewModel.conversationNameRefreshMigrationKey))
+        XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey))
         XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.chatPreviewRepairMigrationKey))
         XCTAssertFalse(migrationFlags.bool(forKey: ConversationLaunchRepairCoordinator.richContentVerdictBackfillMigrationKey))
     }

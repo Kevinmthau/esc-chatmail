@@ -55,7 +55,6 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
         XCTAssertEqual(session.initialArtifact, artifact)
         XCTAssertEqual(session.readerState, .preparedArtifact(artifact, placeholder: session.immediatePlaceholder))
         XCTAssertEqual(session.immediatePlaceholder.subject, "Prepared subject")
-        XCTAssertTrue(session.hasImmediateVisualSurface)
         XCTAssertEqual(opener.preparedPayloadRequests.count, 1)
         XCTAssertEqual(opener.preparedPayloadRequests.first?.request.messageId, "prepared-message")
         XCTAssertNil(opener.preparedPayloadRequests.first?.width)
@@ -130,9 +129,8 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
         XCTAssertNil(session.initialArtifact)
         XCTAssertEqual(session.readerState, .loading(session.immediatePlaceholder))
         XCTAssertEqual(session.immediatePlaceholder.subject, "Miss subject")
-        XCTAssertEqual(session.immediatePlaceholder.senderDisplayText, "Miss Sender")
+        XCTAssertEqual(session.immediatePlaceholder.senderName ?? session.immediatePlaceholder.senderEmail, "Miss Sender")
         XCTAssertEqual(session.immediatePlaceholder.previewText, "Miss snippet")
-        XCTAssertTrue(session.hasImmediateVisualSurface)
         XCTAssertEqual(opener.preparedPayloadRequests.count, 1)
         XCTAssertEqual(opener.prewarmedMessages.map(\.message.id), ["miss-message"])
     }
@@ -153,10 +151,9 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
 
         XCTAssertNil(session.initialArtifact)
         XCTAssertEqual(session.immediatePlaceholder.subject, "No Subject")
-        XCTAssertEqual(session.immediatePlaceholder.senderDisplayText, "fallback@example.com")
+        XCTAssertEqual(session.immediatePlaceholder.senderName ?? session.immediatePlaceholder.senderEmail, "fallback@example.com")
         XCTAssertEqual(session.immediatePlaceholder.previewText, "Body preview from the message")
         XCTAssertEqual(session.readerState, .loading(session.immediatePlaceholder))
-        XCTAssertTrue(session.hasImmediateVisualSurface)
     }
 
     func testPlaceholder_bodyTextFallbackOnlyNormalizesBoundedPrefix() {
@@ -419,7 +416,7 @@ final class FullEmailReaderCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(readerView.session.messageObjectID, message.objectID)
         XCTAssertNil(readerView.session.initialArtifact)
-        XCTAssertTrue(readerView.session.hasImmediateVisualSurface)
+        XCTAssertFalse(readerView.session.isInvalidatedForAccountTransition)
     }
 
     private func makeMessage(

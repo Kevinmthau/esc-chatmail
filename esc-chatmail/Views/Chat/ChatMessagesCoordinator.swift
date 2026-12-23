@@ -308,7 +308,6 @@ final class ChatMessagesCoordinator: ObservableObject {
 
     typealias BottomAnchorAction = @MainActor (BottomAnchorStep) -> Void
     typealias SenderGroupingLoader = ([String]) async -> [String: String]
-    typealias AsyncAction = () async -> Void
     typealias LatestWindowLoader = (Int?) async -> Void
     typealias MessageVisibilityEnsurer = (NSManagedObjectID) async -> Bool
     typealias MessagePublicationCheck = (NSManagedObjectID) -> Bool

@@ -27,7 +27,6 @@ final class MacMainWindowCloseObserverTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        observer.stop()
         observer = nil
         center = nil
         try await super.tearDown()
@@ -99,23 +98,12 @@ final class MacMainWindowCloseObserverTests: XCTestCase {
         XCTAssertEqual(quitCount, 1)
     }
 
-    /// Revert-check: deleting the `removeObserver` call from `MacMainWindowCloseObserver.stop`
-    /// makes this fail.
-    func testAfterStop_asksNothing() {
-        observer.start()
-        observer.stop()
-
-        postWillClose(windowIdentifier: MacMainWindowPolicy.windowID)
-
-        XCTAssertEqual(quitCount, 0)
-    }
-
     /// The block holds the quit and not the observer, so only the observer's `deinit` takes
     /// it off the center.
     ///
     /// Revert-check: deleting the `deinit` from `MacMainWindowCloseObserver` makes this fail:
     /// an observer nobody holds would still quit the app.
-    func testReleasedWithoutStop_asksNothing() {
+    func testReleased_asksNothing() {
         autoreleasepool {
             let released = MacMainWindowCloseObserver(notificationCenter: center, quit: { [weak self] in
                 self?.quitCount += 1

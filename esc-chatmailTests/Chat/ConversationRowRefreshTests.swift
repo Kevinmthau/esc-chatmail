@@ -217,7 +217,6 @@ final class ConversationRowRefreshTests: XCTestCase {
             waiters.removeAll()
             for waiter in pending { waiter.resume() }
         }
-        func ensureAuthorization() async throws {}
         func prewarm(emails: [String]) async {}
         func lookup(email: String) async -> ContactMatch? {
             if holding {

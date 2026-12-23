@@ -119,7 +119,7 @@ final class FullEmailReaderHandOverTests: XCTestCase {
         let (coordinator, webView, _) = makeLoadedReader(adopter: adopter)
         coordinator.webView(webView, didFinish: nil)
         coordinator.adoptAlreadyLoadedContent(html, messageId: coordinator.parent.message?.id)
-        XCTAssertTrue(coordinator.hasAdoptedPrerenderedWebViewForTesting, "Precondition: the view reads as adopted")
+        XCTAssertTrue(coordinator.showsAdoptedPrerenderedWebView, "Precondition: the view reads as adopted")
 
         FullEmailReaderWebView.dismantleUIView(webView, coordinator: coordinator)
 
@@ -144,7 +144,7 @@ final class FullEmailReaderHandOverTests: XCTestCase {
         coordinator.loadContentIfReady(in: webView)
 
         XCTAssertEqual(adopter.discardCount, 1)
-        XCTAssertFalse(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertFalse(coordinator.showsAdoptedPrerenderedWebView)
 
         coordinator.webView(webView, didFinish: nil)
         FullEmailReaderWebView.dismantleUIView(webView, coordinator: coordinator)

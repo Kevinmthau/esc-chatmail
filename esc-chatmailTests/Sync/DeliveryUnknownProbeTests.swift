@@ -489,7 +489,7 @@ final class DeliveryUnknownProbeTests: XCTestCase {
         message.messageId = MimeBuilder.messageId(forOptimisticMessageID: id)
         let attachment = AttachmentBuilder().withId("local_\(id)").withFilename("photo.jpg").build(in: context)
         attachment.state = .uploaded
-        message.addToAttachments(attachment)
+        attachment.message = message
         try context.save()
     }
 

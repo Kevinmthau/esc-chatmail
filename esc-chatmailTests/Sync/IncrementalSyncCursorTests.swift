@@ -4754,7 +4754,8 @@ final class IncrementalSyncCursorTests: XCTestCase {
 
         XCTAssertEqual(apiClient.getMessageCalledIds, ["m-damaged"])
         let bodyText = try await storedBodyText(ofMessage: "m-damaged")
-        XCTAssertEqual(bodyText.map(BodyDamage.isDamaged), false, "The row was rewritten: \(String(describing: bodyText))")
+        let isDamaged = bodyText.map { $0.contains(BodyDamage.replacementCharacter) || $0.contains(BodyDamage.escape) }
+        XCTAssertEqual(isDamaged, false, "The row was rewritten: \(String(describing: bodyText))")
         XCTAssertTrue(bodyText?.contains("Café crème") == true)
         XCTAssertEqual(queue.count, 0, "A rewritten row leaves the queue")
         let historyId = await fetchAccountHistoryId()

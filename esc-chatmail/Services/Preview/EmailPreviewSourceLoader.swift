@@ -314,10 +314,6 @@ enum EmailPreviewContentExtractor {
         return normalized.isEmpty ? nil : normalized
     }
 
-    static func normalizedHTMLText(from html: String) -> String? {
-        normalizedHTMLText(from: html, parsedEmail: nil, domQuery: EmailPreviewDOMQuery(html: html))
-    }
-
     private static func normalizedHTMLText(
         from html: String,
         parsedEmail: ParsedEmail?,
@@ -333,11 +329,6 @@ enum EmailPreviewContentExtractor {
 
         let recoveredText = normalizedText(TextProcessing.extractPlainText(from: html))
         return recoveredText.isEmpty ? nil : recoveredText
-    }
-
-    static func normalizedOptionalText(_ text: String?) -> String? {
-        let normalized = normalizedText(text)
-        return normalized.isEmpty ? nil : normalized
     }
 
     static func normalizedText(_ text: String?) -> String {

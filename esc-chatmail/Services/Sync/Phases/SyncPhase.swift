@@ -6,7 +6,6 @@ protocol SyncPhase {
     associatedtype Input
     associatedtype Output
 
-    var name: String { get }
     var progressRange: ClosedRange<Double> { get }
 
     func execute(

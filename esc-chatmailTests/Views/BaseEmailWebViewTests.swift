@@ -258,8 +258,8 @@ final class BaseEmailWebViewTests: XCTestCase {
         XCTAssertEqual(readiness, .deferred(reason: "missing-height"))
     }
 
-    func testSimplePreviewLoadReadinessStillRequiresMeasuredHeight() {
-        let coordinator = BaseEmailWebView.Coordinator(makeWebView(message: nil, mode: .simplePreview))
+    func testScrollingSimplePreviewLoadReadinessStillRequiresMeasuredHeight() {
+        let coordinator = BaseEmailWebView.Coordinator(makeWebView(message: nil, mode: .scrollingSimplePreview))
 
         let readiness = coordinator.loadReadiness(windowPresent: true, width: 320, height: 0.5, networkRulesPermitLoading: true)
 
@@ -267,7 +267,7 @@ final class BaseEmailWebViewTests: XCTestCase {
     }
 
     func testPreviewLoadReadinessRequiresWindowAndWidth() {
-        let coordinator = BaseEmailWebView.Coordinator(makeWebView(message: nil, mode: .simplePreview))
+        let coordinator = BaseEmailWebView.Coordinator(makeWebView(message: nil, mode: .scrollingSimplePreview))
 
         XCTAssertEqual(
             coordinator.loadReadiness(windowPresent: false, width: 320, height: 200, networkRulesPermitLoading: true),
@@ -281,22 +281,19 @@ final class BaseEmailWebViewTests: XCTestCase {
 
     func testModeDisplayPurposeUsesPreviewPolicy() {
         XCTAssertEqual(EmailWebViewMode.scaledPreview(scale: 0.5).displayPurpose, .preview)
-        XCTAssertEqual(EmailWebViewMode.simplePreview.displayPurpose, .preview)
         XCTAssertEqual(EmailWebViewMode.scrollingSimplePreview.displayPurpose, .preview)
         XCTAssertTrue(EmailWebViewMode.scrollingSimplePreview.scrollsInsideItsFrame)
-        XCTAssertFalse(EmailWebViewMode.simplePreview.scrollsInsideItsFrame)
     }
 
     func testUserInterfaceStyle_isThePagesOwn() {
         XCTAssertEqual(makeWebView(message: nil, isDarkMode: true).userInterfaceStyle, .dark)
         XCTAssertEqual(makeWebView(message: nil, isDarkMode: false).userInterfaceStyle, .light)
-        XCTAssertEqual(makeWebView(message: nil, isDarkMode: nil).userInterfaceStyle, .unspecified)
     }
 
     private func makeWebView(
         message: Message?,
-        mode: EmailWebViewMode = .simplePreview,
-        isDarkMode: Bool? = nil,
+        mode: EmailWebViewMode = .scrollingSimplePreview,
+        isDarkMode: Bool = false,
         html: String = "<html><body><img src=\"cid:image001@example.com\"></body></html>"
     ) -> BaseEmailWebView {
         BaseEmailWebView(

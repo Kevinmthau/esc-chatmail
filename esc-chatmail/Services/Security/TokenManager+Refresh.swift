@@ -113,9 +113,6 @@ extension TokenManager {
                             ifCacheEpochMatches: epochAtStart
                         )
                     }
-                    await MainActor.run {
-                        self.lastRefreshError = thrownError
-                    }
                     throw thrownError
                 }
 
@@ -129,9 +126,6 @@ extension TokenManager {
             throw CancellationError()
         }
         let finalError = lastError ?? TokenManagerError.refreshFailed(NSError(domain: "TokenManager", code: -1))
-        await MainActor.run {
-            self.lastRefreshError = finalError
-        }
         throw finalError
     }
 

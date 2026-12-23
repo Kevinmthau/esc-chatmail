@@ -257,7 +257,6 @@ private actor RecordingContactsResolver: ContactsResolving {
         avatarsByNormalizedEmail[EmailNormalizer.normalize(email)] = data
     }
 
-    func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
 
@@ -299,7 +298,6 @@ private actor GatedPhotoContactsResolver: ContactsResolving {
         firstWaiter = nil
     }
 
-    func ensureAuthorization() async throws {}
     func lookup(email: String) async -> ContactMatch? { nil }
     func prewarm(emails: [String]) async {}
 

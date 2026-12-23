@@ -10,6 +10,15 @@ final class PastedImageEncoderTests: XCTestCase {
 
     // MARK: - As it came, or written again
 
+    /// `data` as it is attached: what the paste does with a preparation (`MacReplyTextView`).
+    private func prepared(from data: Data) -> PastedImageEncoder.Attachable? {
+        switch PastedImageEncoder.preparation(from: data) {
+        case .ready(let attachable): return attachable
+        case .reencode(let bytes): return PastedImageEncoder.reencoded(from: bytes)
+        case nil: return nil
+        }
+    }
+
     func testPreparation_classifiesKnownTIFFAndUnreadableHeaders() throws {
         let jpeg = try TestImageData.encoded(as: .jpeg, pixelSize: size, picture: .photograph, hasAlphaChannel: false)
         let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [size])
@@ -27,22 +36,22 @@ final class PastedImageEncoderTests: XCTestCase {
     /// A picture of a kind the import knows is written as it came: these are the page's own
     /// bytes where they come out of what a web view copied.
     ///
-    /// Revert-check: answering `reencoded(from: source)` for every picture in
-    /// `PastedImageEncoder.attachable`, without the `mimeType(forPathExtension:)` branch,
+    /// Revert-check: answering `.reencode(data)` for every picture in
+    /// `PastedImageEncoder.preparation`, without the `mimeType(forPathExtension:)` branch,
     /// makes the JPEG's assertions fail: its bytes are a new encoding.
-    func testAttachable_ofAKindTheImportKnows_isTheBytesAsTheyCame() throws {
+    func testPrepared_ofAKindTheImportKnows_isTheBytesAsTheyCame() throws {
         let jpeg = try TestImageData.encoded(as: .jpeg, pixelSize: size, picture: .photograph, hasAlphaChannel: false)
         let png = try TestImageData.encoded(as: .png, pixelSizes: [size])
         let gif = try TestImageData.encoded(as: .gif, pixelSizes: [size])
 
-        XCTAssertEqual(PastedImageEncoder.attachable(from: jpeg), .init(data: jpeg, fileExtension: "jpeg"))
-        XCTAssertEqual(PastedImageEncoder.attachable(from: png), .init(data: png, fileExtension: "png"))
-        XCTAssertEqual(PastedImageEncoder.attachable(from: gif), .init(data: gif, fileExtension: "gif"))
+        XCTAssertEqual(prepared(from: jpeg), .init(data: jpeg, fileExtension: "jpeg"))
+        XCTAssertEqual(prepared(from: png), .init(data: png, fileExtension: "png"))
+        XCTAssertEqual(prepared(from: gif), .init(data: gif, fileExtension: "gif"))
     }
 
     /// The extension a picture is written under is one the import takes as an image, or the
     /// picture would be attached as a plain file.
-    func testAttachable_alwaysNamesAnExtensionTheImportTakesAsAnImage() throws {
+    func testPrepared_alwaysNamesAnExtensionTheImportTakesAsAnImage() throws {
         let pictures = [
             try TestImageData.encoded(as: .jpeg, pixelSize: size, picture: .photograph, hasAlphaChannel: false),
             try TestImageData.encoded(as: .png, pixelSizes: [size]),
@@ -53,7 +62,7 @@ final class PastedImageEncoderTests: XCTestCase {
         ]
 
         for picture in pictures {
-            let attachable = try XCTUnwrap(PastedImageEncoder.attachable(from: picture))
+            let attachable = try XCTUnwrap(prepared(from: picture))
             let mimeType = DocumentAttachmentImporter.mimeType(forPathExtension: attachable.fileExtension)
             XCTAssertTrue(mimeType.hasPrefix("image/"), attachable.fileExtension)
         }
@@ -65,32 +74,33 @@ final class PastedImageEncoderTests: XCTestCase {
     /// Revert-check: adding `"tiff", "tif"` as `image/tiff` to
     /// `DocumentAttachmentImporter.mimeType(forPathExtension:)` makes this fail: the TIFF is
     /// written as it came.
-    func testAttachable_ofATIFF_isWrittenAgain() throws {
+    func testPrepared_ofATIFF_isWrittenAgain() throws {
         let tiff = try TestImageData.encoded(as: .tiff, pixelSizes: [size])
 
-        let attachable = try XCTUnwrap(PastedImageEncoder.attachable(from: tiff))
+        let attachable = try XCTUnwrap(prepared(from: tiff))
 
         XCTAssertEqual(attachable.fileExtension, "png")
         XCTAssertEqual(TestImageData.typeIdentifier(of: attachable.data), UTType.png.identifier)
         XCTAssertEqual(TestImageData.pixelSizes(of: attachable.data), [size])
     }
 
-    /// Revert-check: answering `Attachable(data: data, fileExtension: "png")` from
-    /// `PastedImageEncoder.attachable` where no image could be read makes this fail.
-    func testAttachable_ofBytesThatAreNoImage_isNil() {
-        XCTAssertNil(PastedImageEncoder.attachable(from: Data("not an image".utf8)))
-        XCTAssertNil(PastedImageEncoder.attachable(from: Data()))
+    /// Revert-check: answering `.ready(Attachable(data: data, fileExtension: "png"))` from
+    /// `PastedImageEncoder.preparation` where no image could be read makes this fail.
+    func testPreparation_ofBytesThatAreNoImage_isNil() {
+        XCTAssertNil(PastedImageEncoder.preparation(from: Data("not an image".utf8)))
+        XCTAssertNil(PastedImageEncoder.preparation(from: Data()))
         XCTAssertNil(PastedImageEncoder.reencoded(from: Data("not an image".utf8)))
     }
 
-    /// A PDF attached in rich text is not a picture, and is not made into one. ImageIO names
-    /// a PDF's kind and cannot write it again (measured 2026-11-14 on macOS 27.2.1: the PNG
-    /// was not made), which is what leaves it out.
+    /// A PDF attached in rich text is not a picture, and is not made into one.
+    /// `PastedImageEncoder.preparation` asks whether the kind it read is an image, and
+    /// ImageIO cannot write a PDF again in any case (measured 2026-11-14 on macOS 27.2.1: the
+    /// PNG was not made).
     ///
-    /// HONEST SCOPE: no line of `PastedImageEncoder` is behind this, so there is no
-    /// revert-check. It pins what ImageIO does: if it fails, ImageIO has started drawing
-    /// PDFs, and `attachable` has to ask whether the kind it read is an image.
-    func testAttachable_ofAPDF_isNil() throws {
+    /// HONEST SCOPE: no one line undone makes this fail. With the `conforms(to: .image)`
+    /// check dropped it still passed (tried 2026-12-23 on iOS 27.0): the terms before it in
+    /// the same guard leave a PDF out too.
+    func testPreparation_ofAPDF_isNil() throws {
         let data = NSMutableData()
         var box = CGRect(x: 0, y: 0, width: 200, height: 100)
         let consumer = try XCTUnwrap(CGDataConsumer(data: data))
@@ -102,7 +112,6 @@ final class PastedImageEncoderTests: XCTestCase {
         context.closePDF()
         XCTAssertGreaterThan(data.length, 0)
 
-        XCTAssertNil(PastedImageEncoder.attachable(from: data as Data))
         XCTAssertNil(PastedImageEncoder.preparation(from: data as Data))
     }
 

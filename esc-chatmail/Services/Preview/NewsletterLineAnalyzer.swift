@@ -18,7 +18,7 @@ struct NewsletterLineAnalyzer {
     private let lineLooksLikePreviewNoise: (String) -> Bool
     private let isSkippedLinkTarget: (String) -> Bool
     private let isFooterLeadInQuestion: (String) -> Bool
-    private let trimmingLeadingPreviewURLNoise: (String, Bool) -> String
+    private let trimmingLeadingPreviewURLNoise: (String) -> String
 
     init(
         lineProcessor: PreviewLineProcessor,
@@ -26,7 +26,7 @@ struct NewsletterLineAnalyzer {
         lineLooksLikePreviewNoise: @escaping (String) -> Bool,
         isSkippedLinkTarget: @escaping (String) -> Bool,
         isFooterLeadInQuestion: @escaping (String) -> Bool,
-        trimmingLeadingPreviewURLNoise: @escaping (String, Bool) -> String
+        trimmingLeadingPreviewURLNoise: @escaping (String) -> String
     ) {
         self.lineProcessor = lineProcessor
         self.shouldSkipLine = shouldSkipLine
@@ -78,7 +78,7 @@ struct NewsletterLineAnalyzer {
                 continue
             }
 
-            let lineWithoutLeadingURL = trimmingLeadingPreviewURLNoise(normalizedLine, true)
+            let lineWithoutLeadingURL = trimmingLeadingPreviewURLNoise(normalizedLine)
             let usesLeadingURLFallback = lineWithoutLeadingURL != normalizedLine
             let candidateLine = usesLeadingURLFallback ? lineWithoutLeadingURL : normalizedLine
 

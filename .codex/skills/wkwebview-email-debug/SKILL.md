@@ -18,7 +18,7 @@ Find the failing layer quickly, keep preview and full-message behavior separated
 1. Classify the surface first.
    - Full message: `EmailReaderView` -> `FullEmailReaderView` -> `HTMLMessageView` in `esc-chatmail/Views/Chat/`, then `HTMLWebView` (`esc-chatmail/Views/Components/EmailContent/HTMLFullWebView.swift`) -> `FullEmailReaderWebView.swift`
    - Chat preview: `esc-chatmail/Views/Components/EmailContent/EmailContentSection.swift` uses `esc-chatmail/Services/Preview/EmailPreviewPipeline.swift` to select native cards or `EmailPreviewSnapshotView.swift`
-   - Snapshot failure fallback: `MiniEmailWebView.swift` -> `BaseEmailWebView` in `.scaledPreview`; compose HTML previews use `.simplePreview`
+   - Snapshot failure fallback: `MiniEmailWebView.swift` -> `BaseEmailWebView` in `.scaledPreview`; compose HTML previews use `.scrollingSimplePreview`
 
 2. Trace content generation separately from WebKit.
    - Source selection and recovery: `OriginalEmailSourceLoader.swift`, `HTMLContentLoader.swift`, `HTMLContentHandler.swift`, and `HTMLContentRecoveryService.swift` in `esc-chatmail/Services/HTMLContent/`; `esc-chatmail/Services/Preview/EmailPreviewSourceLoader.swift` owns preview source loading

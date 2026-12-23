@@ -15,15 +15,6 @@ import Combine
 ///   guards, notification-payload helpers)
 @MainActor
 final class ConversationListViewModel: ObservableObject {
-    /// Alias for `ConversationLaunchRepairCoordinator`'s key, kept so existing
-    /// call sites and tests keep addressing the flag through the view model.
-    static let conversationNameRefreshMigrationKey =
-        ConversationLaunchRepairCoordinator.conversationNameRefreshMigrationKey
-    /// Alias for `ConversationLaunchRepairCoordinator`'s key, kept so existing
-    /// call sites and tests keep addressing the flag through the view model.
-    static let conversationPreviewRepairMigrationKey =
-        ConversationLaunchRepairCoordinator.conversationPreviewRepairMigrationKey
-
     // MARK: - Composed Services
 
     let searchService: ConversationSearchService

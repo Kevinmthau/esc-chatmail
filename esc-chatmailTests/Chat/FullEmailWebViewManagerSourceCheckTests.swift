@@ -245,20 +245,6 @@ private final class RecordingCanonicalLoader: CanonicalEmailContentLoading, @unc
         messageId: String,
         bodyStorageURI: String?,
         bodyText: String?,
-        allowRecovery: Bool
-    ) async -> CanonicalEmailContent? {
-        await base.loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery
-        )
-    }
-
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String?,
         allowRecovery: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
     ) async -> CanonicalEmailContent? {
@@ -272,10 +258,6 @@ private final class RecordingCanonicalLoader: CanonicalEmailContentLoading, @unc
         )
         takeAfterRead()?()
         return content
-    }
-
-    func recoverCanonicalEmailContent(messageId: String, bodyText: String?) async -> CanonicalEmailContent? {
-        await base.recoverCanonicalEmailContent(messageId: messageId, bodyText: bodyText)
     }
 
     func recoverCanonicalEmailContent(

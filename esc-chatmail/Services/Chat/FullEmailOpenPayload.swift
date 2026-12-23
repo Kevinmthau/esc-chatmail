@@ -60,19 +60,6 @@ struct FullEmailOpenPayload: Equatable, Sendable {
         self.imageRepairContext = imageRepairContext
     }
 
-    var originalEmailSource: OriginalEmailSource {
-        OriginalEmailSource(
-            presentation: presentation,
-            html: presentation == .html ? html : nil,
-            plainText: nil,
-            sourceKind: sourceKind,
-            sourceLocation: sourceLocation,
-            sourceSignature: sourceSignature,
-            hasHTMLSource: hasHTMLSource,
-            imageRepairContext: imageRepairContext
-        )
-    }
-
     func artifact(
         metadata: EmailMetadataSnapshot,
         message: Message?,

@@ -145,7 +145,7 @@ final class ChatReplyDraftStoreTests: XCTestCase {
         XCTAssertEqual(try mutationRecord(id: handle.optimisticMessageID).failureReason, "Rejected by Gmail")
         let message = try XCTUnwrap(context.existingObject(with: handle.optimisticMessageObjectID) as? Message)
         let id = conversation.id
-        _ = try store.recover(message, conversation: conversation, currentUserEmail: "me@example.com")
+        _ = try store.recover(message, conversation: conversation)
         context.reset()
 
         let (draft, attachments) = try XCTUnwrap(store.load(conversationID: id))
@@ -245,7 +245,7 @@ final class ChatReplyDraftStoreTests: XCTestCase {
         )
         try service.recordAmbiguousRemoteSend(optimisticMessageID: handle.optimisticMessageID)
         let message = try XCTUnwrap(context.existingObject(with: handle.optimisticMessageObjectID) as? Message)
-        XCTAssertThrowsError(try store.recover(message, conversation: conversation, currentUserEmail: "me@example.com"))
+        XCTAssertThrowsError(try store.recover(message, conversation: conversation))
         XCTAssertFalse(message.isDeleted)
         XCTAssertNil(try store.load(conversationID: conversation.id))
     }

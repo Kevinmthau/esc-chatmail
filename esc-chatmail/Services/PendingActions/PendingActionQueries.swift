@@ -56,98 +56,7 @@ extension PendingActionsManager {
         }
     }
 
-    /// Checks if there's a pending action for a specific message and type.
-    public func hasPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async -> Bool {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            return false
-        }
-        return await hasPendingAction(
-            forMessageId: messageId,
-            type: type,
-            accountWorkRequest: accountWorkRequest
-        )
-    }
-
-    func hasPendingAction(
-        forMessageId messageId: String,
-        type: PendingAction.ActionType,
-        accountWorkRequest: AccountWorkRequest
-    ) async -> Bool {
-        await withPendingActionRun(for: accountWorkRequest) { syncRun in
-            await self.hasPendingAction(
-                forMessageId: messageId,
-                type: type,
-                within: syncRun
-            )
-        } ?? false
-    }
-
-    private func hasPendingAction(
-        forMessageId messageId: String,
-        type: PendingAction.ActionType,
-        within syncRun: SyncRun
-    ) async -> Bool {
-        guard await syncRunCoordinator.isActiveRun(syncRun) else { return false }
-
-        let context = coreDataStack.newBackgroundContext()
-        return await context.perform {
-            let request = NSFetchRequest<PendingAction>(entityName: "PendingAction")
-            request.predicate = NSPredicate(
-                format: "actionType == %@ AND (status == %@ OR status == %@)",
-                type.rawValue, "pending", "processing"
-            )
-            request.fetchBatchSize = 20
-
-            do {
-                return try context.fetch(request).contains { action in
-                    if action.messageIdValue == messageId {
-                        return true
-                    }
-                    guard let messageIds = PendingActionPayload(json: action.payloadValue)?.messageIds else {
-                        return false
-                    }
-                    return messageIds.contains(messageId)
-                }
-            } catch {
-                Log.error("Failed to check for pending action", category: .sync, error: error)
-                return false  // Assume no pending action on error
-            }
-        }
-    }
-
     // MARK: - Abandoned Action Queries
-
-    /// Returns the count of permanently failed (abandoned) actions.
-    public func abandonedActionCount() async -> Int {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            return 0
-        }
-        return await abandonedActionCount(accountWorkRequest: accountWorkRequest)
-    }
-
-    func abandonedActionCount(accountWorkRequest: AccountWorkRequest) async -> Int {
-        await withPendingActionRun(for: accountWorkRequest) { syncRun in
-            await self.abandonedActionCount(within: syncRun)
-        } ?? 0
-    }
-
-    private func abandonedActionCount(within syncRun: SyncRun) async -> Int {
-        guard await syncRunCoordinator.isActiveRun(syncRun) else { return 0 }
-
-        let context = coreDataStack.newBackgroundContext()
-        return await context.perform {
-            let request = NSFetchRequest<NSNumber>(entityName: "PendingAction")
-            request.predicate = NSPredicate(format: "status == %@", "abandoned")
-            request.resultType = .countResultType
-
-            do {
-                return try context.fetch(request).first?.intValue ?? 0
-            } catch {
-                Log.error("Failed to count abandoned actions", category: .sync, error: error)
-                return 0
-            }
-        }
-    }
 
     /// Returns all permanently failed (abandoned) actions.
     public func fetchAbandonedActions() async -> [AbandonedActionInfo] {
@@ -210,66 +119,6 @@ extension PendingActionsManager {
         }
     }
 
-    /// Retries an abandoned action by resetting its status and retry count.
-    public func retryAbandonedAction(objectID: NSManagedObjectID) async {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            return
-        }
-        await retryAbandonedAction(
-            objectID: objectID,
-            accountWorkRequest: accountWorkRequest
-        )
-    }
-
-    func retryAbandonedAction(
-        objectID: NSManagedObjectID,
-        accountWorkRequest: AccountWorkRequest
-    ) async {
-        let didReset = await withPendingActionRun(for: accountWorkRequest) { syncRun in
-            let didReset = await self.resetAbandonedAction(
-                objectID: objectID,
-                within: syncRun
-            )
-            if didReset {
-                await self.lifecycleHooks.retryMutationDidResetAction?(syncRun)
-            }
-            return didReset
-        } ?? false
-
-        // Processing acquires its own cancellable run. Start it only after the
-        // mutation lease has been released to avoid recursive acquisition.
-        // The user asked for it now: a transient backoff does not hold it.
-        if didReset {
-            resetTransientRetryBackoff()
-            await processAllPendingActions()
-        }
-    }
-
-    private func resetAbandonedAction(
-        objectID: NSManagedObjectID,
-        within syncRun: SyncRun
-    ) async -> Bool {
-        guard await syncRunCoordinator.isActiveRun(syncRun) else { return false }
-
-        let context = coreDataStack.newBackgroundContext()
-        return await context.perform {
-            do {
-                guard let action = try context.existingObject(with: objectID) as? PendingAction else {
-                    Log.warning("Abandoned action not found for retry", category: .sync)
-                    return false
-                }
-                action.setValue("pending", forKey: "status")
-                action.setValue(Int16(0), forKey: "retryCount")
-                try context.save()
-                Log.info("Abandoned action reset for retry", category: .sync)
-                return true
-            } catch {
-                Log.error("Failed to retry abandoned action", category: .sync, error: error)
-                return false
-            }
-        }
-    }
-
     /// Retries all abandoned actions by resetting their status and retry count.
     public func retryAllAbandonedActions() async {
         guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
@@ -280,9 +129,16 @@ extension PendingActionsManager {
 
     func retryAllAbandonedActions(accountWorkRequest: AccountWorkRequest) async {
         let didReset = await withPendingActionRun(for: accountWorkRequest) { syncRun in
-            await self.resetAllAbandonedActions(within: syncRun)
+            let didReset = await self.resetAllAbandonedActions(within: syncRun)
+            if didReset {
+                await self.lifecycleHooks.retryMutationDidResetAction?(syncRun)
+            }
+            return didReset
         } ?? false
 
+        // Processing acquires its own cancellable run. Start it only after the
+        // mutation lease has been released to avoid recursive acquisition.
+        // The user asked for it now: a transient backoff does not hold it.
         if didReset {
             resetTransientRetryBackoff()
             await processAllPendingActions()
@@ -309,48 +165,6 @@ extension PendingActionsManager {
             } catch {
                 Log.error("Failed to retry all abandoned actions", category: .sync, error: error)
                 return false
-            }
-        }
-    }
-
-    /// Dismisses (deletes) an abandoned action permanently.
-    public func dismissAbandonedAction(objectID: NSManagedObjectID) async {
-        guard let accountWorkRequest = await syncRunCoordinator.makeAccountWorkRequest() else {
-            return
-        }
-        await dismissAbandonedAction(
-            objectID: objectID,
-            accountWorkRequest: accountWorkRequest
-        )
-    }
-
-    func dismissAbandonedAction(
-        objectID: NSManagedObjectID,
-        accountWorkRequest: AccountWorkRequest
-    ) async {
-        _ = await withPendingActionRun(for: accountWorkRequest) { syncRun in
-            await self.dismissAbandonedAction(objectID: objectID, within: syncRun)
-        }
-    }
-
-    private func dismissAbandonedAction(
-        objectID: NSManagedObjectID,
-        within syncRun: SyncRun
-    ) async {
-        guard await syncRunCoordinator.isActiveRun(syncRun) else { return }
-
-        let context = coreDataStack.newBackgroundContext()
-        await context.perform {
-            do {
-                guard let action = try context.existingObject(with: objectID) as? PendingAction else {
-                    Log.warning("Abandoned action not found for dismissal", category: .sync)
-                    return
-                }
-                context.delete(action)
-                try context.save()
-                Log.info("Dismissed abandoned action", category: .sync)
-            } catch {
-                Log.error("Failed to dismiss abandoned action", category: .sync, error: error)
             }
         }
     }

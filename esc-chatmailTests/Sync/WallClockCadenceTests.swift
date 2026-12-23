@@ -133,7 +133,6 @@ final class WallClockCadenceTests: XCTestCase {
                 }
                 XCTAssertTrue(changedLabels.isSubset(of: labelIDs), label)
                 XCTAssertEqual(apiClient.getMessageCallCount, 0, label)
-                XCTAssertEqual(apiClient.archiveMessagesCallCount, 0, label)
             }
         }
     }

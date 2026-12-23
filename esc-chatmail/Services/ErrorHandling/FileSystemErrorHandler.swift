@@ -59,25 +59,6 @@ enum FileSystemErrorHandler {
         }
     }
 
-    /// Creates a directory at the specified path with intermediate directories.
-    /// - Parameters:
-    ///   - path: The path at which to create the directory
-    ///   - category: The log category for error reporting
-    /// - Returns: `true` if the directory was created or already exists, `false` on failure
-    @discardableResult
-    static func createDirectory(atPath path: String, category: LogCategory) -> Bool {
-        do {
-            try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
-            return true
-        } catch {
-            Log.warning(
-                "Failed to create directory \(hashed: (path as NSString).lastPathComponent): \(error: error)",
-                category: category
-            )
-            return false
-        }
-    }
-
     // MARK: - File Removal
 
     /// Removes the item at the specified URL.
@@ -98,27 +79,6 @@ enum FileSystemErrorHandler {
         } catch {
             Log.warning(
                 "Failed to remove item \(hashed: url.lastPathComponent): \(error: error)",
-                category: category
-            )
-        }
-    }
-
-    /// Removes the item at the specified path.
-    /// - Parameters:
-    ///   - path: The path of the item to remove
-    ///   - category: The log category for error reporting
-    static func removeItem(atPath path: String, category: LogCategory) {
-        do {
-            try fileManager.removeItem(atPath: path)
-        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
-            logExpectedMissOnce(
-                key: "remove-path:\(path)",
-                message: "Item to remove does not exist: \(path)",
-                category: category
-            )
-        } catch {
-            Log.warning(
-                "Failed to remove item \(hashed: (path as NSString).lastPathComponent): \(error: error)",
                 category: category
             )
         }
@@ -168,79 +128,6 @@ enum FileSystemErrorHandler {
         } catch {
             Log.warning(
                 "Failed to write data to \(hashed: url.lastPathComponent): \(error: error)",
-                category: category
-            )
-            return false
-        }
-    }
-
-    // MARK: - File Existence & Attributes
-
-    /// Checks if a file exists at the specified URL.
-    /// - Parameter url: The URL to check
-    /// - Returns: `true` if the file exists
-    static func fileExists(at url: URL) -> Bool {
-        fileManager.fileExists(atPath: url.path)
-    }
-
-    /// Checks if a file exists at the specified path.
-    /// - Parameter path: The path to check
-    /// - Returns: `true` if the file exists
-    static func fileExists(atPath path: String) -> Bool {
-        fileManager.fileExists(atPath: path)
-    }
-
-    /// Gets the size of a file at the specified URL.
-    /// - Parameters:
-    ///   - url: The URL of the file
-    ///   - category: The log category for error reporting
-    /// - Returns: The file size in bytes, or `nil` if the file doesn't exist or can't be read
-    static func fileSize(at url: URL, category: LogCategory) -> Int? {
-        do {
-            let attributes = try fileManager.attributesOfItem(atPath: url.path)
-            return attributes[.size] as? Int
-        } catch {
-            Log.debug("Failed to get file size for \(url.lastPathComponent)", category: category)
-            return nil
-        }
-    }
-
-    // MARK: - File Moving/Copying
-
-    /// Moves a file from one URL to another.
-    /// - Parameters:
-    ///   - sourceURL: The source URL
-    ///   - destinationURL: The destination URL
-    ///   - category: The log category for error reporting
-    /// - Returns: `true` if successfully moved, `false` on failure
-    @discardableResult
-    static func moveItem(from sourceURL: URL, to destinationURL: URL, category: LogCategory) -> Bool {
-        do {
-            try fileManager.moveItem(at: sourceURL, to: destinationURL)
-            return true
-        } catch {
-            Log.warning(
-                "Failed to move \(hashed: sourceURL.lastPathComponent) to \(hashed: destinationURL.lastPathComponent): \(error: error)",
-                category: category
-            )
-            return false
-        }
-    }
-
-    /// Copies a file from one URL to another.
-    /// - Parameters:
-    ///   - sourceURL: The source URL
-    ///   - destinationURL: The destination URL
-    ///   - category: The log category for error reporting
-    /// - Returns: `true` if successfully copied, `false` on failure
-    @discardableResult
-    static func copyItem(from sourceURL: URL, to destinationURL: URL, category: LogCategory) -> Bool {
-        do {
-            try fileManager.copyItem(at: sourceURL, to: destinationURL)
-            return true
-        } catch {
-            Log.warning(
-                "Failed to copy \(hashed: sourceURL.lastPathComponent) to \(hashed: destinationURL.lastPathComponent): \(error: error)",
                 category: category
             )
             return false

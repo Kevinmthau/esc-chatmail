@@ -2322,7 +2322,7 @@ final class PendingActionsManagerTests: XCTestCase {
         XCTAssertTrue(try context.fetch(PendingAction.fetchRequest()).isEmpty)
     }
 
-    func testRetryAbandonedActionReleasesMutationRunBeforeProcessing() async throws {
+    func testRetryAllAbandonedActionsReleasesMutationRunBeforeProcessing() async throws {
         let coordinator = SyncRunCoordinator()
         let lifecycleProbe = PendingActionLifecycleProbe()
         let executor = LeaseObservingActionExecutor(
@@ -2340,16 +2340,15 @@ final class PendingActionsManagerTests: XCTestCase {
                 }
             )
         )
-        let abandonedAction = PendingActionBuilder()
+        _ = PendingActionBuilder()
             .markAsRead()
             .forMessage("retry-after-release")
             .withStatus("abandoned")
             .withRetryCount(5)
             .build(in: context)
         try saveViewContext()
-        let objectID = abandonedAction.objectID
 
-        await manager.retryAbandonedAction(objectID: objectID)
+        await manager.retryAllAbandonedActions()
 
         let activeRunKind = await coordinator.activeRunKind()
         let executedMessageIds = await executor.executedMessageIds

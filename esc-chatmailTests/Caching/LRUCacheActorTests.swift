@@ -183,49 +183,6 @@ final class LRUCacheActorTests: XCTestCase {
         XCTAssertEqual(result, "value1", "Non-expired entry should return value")
     }
 
-    func testCleanupExpired_removesOldEntries() async {
-        let config = CacheConfiguration(maxItems: 100, ttlSeconds: 0.1)
-        let cache = LRUCacheActor<String, String>(config: config)
-
-        await cache.set("key1", value: "value1")
-        await cache.set("key2", value: "value2")
-
-        // Wait for TTL to expire
-        try? await Task.sleep(nanoseconds: 150_000_000) // 150ms
-
-        await cache.cleanupExpired()
-
-        let stats = await cache.getStatistics()
-        XCTAssertEqual(stats.currentItemCount, 0, "All expired entries should be removed")
-        XCTAssertEqual(stats.evictions, 2, "Both entries should be evicted")
-    }
-
-    func testCleanupExpired_preservesNonExpiredEntries() async {
-        let config = CacheConfiguration(maxItems: 100, ttlSeconds: 10.0)
-        let cache = LRUCacheActor<String, String>(config: config)
-
-        await cache.set("key1", value: "value1")
-        await cache.set("key2", value: "value2")
-
-        await cache.cleanupExpired()
-
-        let stats = await cache.getStatistics()
-        XCTAssertEqual(stats.currentItemCount, 2, "Non-expired entries should remain")
-        XCTAssertEqual(stats.evictions, 0, "No evictions should occur")
-    }
-
-    func testCleanupExpired_noTTL_doesNothing() async {
-        let config = CacheConfiguration(maxItems: 100, ttlSeconds: nil)
-        let cache = LRUCacheActor<String, String>(config: config)
-
-        await cache.set("key1", value: "value1")
-
-        await cache.cleanupExpired()
-
-        let stats = await cache.getStatistics()
-        XCTAssertEqual(stats.currentItemCount, 1, "Entry should remain when no TTL")
-    }
-
     // MARK: - Memory Limits
 
     // Revert-check: `fitWithinLimits(sparing:)` after the insert in `LRUCacheActor.set`. Check
@@ -336,28 +293,6 @@ final class LRUCacheActorTests: XCTestCase {
 
         let stats = await cache.getStatistics()
         XCTAssertEqual(stats.evictions, 2)
-    }
-
-    func testHitRate_calculatesCorrectly() async {
-        let cache = LRUCacheActor<String, String>(config: .default)
-
-        await cache.set("key1", value: "value1")
-
-        _ = await cache.get("key1") // hit
-        _ = await cache.get("key1") // hit
-        _ = await cache.get("key1") // hit
-        _ = await cache.get("nonexistent") // miss
-
-        let stats = await cache.getStatistics()
-        XCTAssertEqual(stats.hitRate, 0.75, accuracy: 0.001)
-        XCTAssertEqual(stats.missRate, 0.25, accuracy: 0.001)
-    }
-
-    func testHitRate_noAccesses_returnsZero() async {
-        let cache = LRUCacheActor<String, String>(config: .default)
-
-        let stats = await cache.getStatistics()
-        XCTAssertEqual(stats.hitRate, 0.0)
     }
 
     // MARK: - Contains & AllKeys

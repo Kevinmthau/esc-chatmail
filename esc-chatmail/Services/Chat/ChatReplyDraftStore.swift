@@ -325,7 +325,7 @@ struct ChatReplyDraftStore {
         )
     }
 
-    func recover(_ message: Message, conversation: Conversation, currentUserEmail: String) throws -> (StoredChatReplyDraft, [Attachment]) {
+    func recover(_ message: Message, conversation: Conversation) throws -> (StoredChatReplyDraft, [Attachment]) {
         guard message.conversation == conversation,
               OutboundSendDeliveryState.resolve(for: message) == .notSent else {
             throw RecoveryError.notDefinitelyUnsent

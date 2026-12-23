@@ -337,27 +337,6 @@ struct ReplyTargetSnapshot: Sendable {
             deferredOriginalHTML: deferredOriginalHTML
         )
     }
-
-    func withOriginalHTML(_ originalHTML: String?) -> ReplyTargetSnapshot {
-        ReplyTargetSnapshot(
-            participantEmails: participantEmails,
-            subject: subject,
-            threadId: threadId,
-            messageId: messageId,
-            references: references,
-            deliveredToAddress: deliveredToAddress,
-            replyFromAddress: replyFromAddress,
-            originalMessage: QuotedMessage(
-                senderName: originalMessage.senderName,
-                senderEmail: originalMessage.senderEmail,
-                date: originalMessage.date,
-                body: originalMessage.body,
-                originalHTML: originalHTML
-            ),
-            participantEvidence: participantEvidence,
-            usesReplyTo: usesReplyTo
-        )
-    }
 }
 
 private enum ReplyParticipantSnapshot {

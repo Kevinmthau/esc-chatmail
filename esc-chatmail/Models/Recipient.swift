@@ -1,5 +1,4 @@
 import Foundation
-import Contacts
 
 /// Unified recipient model for message composition
 /// Consolidates RecipientField.Recipient, RecipientToken, and inline tuples
@@ -29,20 +28,6 @@ struct Recipient: Identifiable, Equatable, Hashable {
         self.email = isValid && !preserveAddressCase ? trimmed.lowercased() : trimmed
         self.normalizedEmail = EmailNormalizer.normalize(trimmed)
         self.displayName = displayName
-    }
-
-    init(from contact: CNContact) {
-        let fullName = "\(contact.givenName) \(contact.familyName)".trimmingCharacters(in: .whitespaces)
-        let email = contact.emailAddresses.first?.value as String? ?? ""
-        self.init(email: email, displayName: fullName.isEmpty ? nil : fullName)
-    }
-
-    init(from person: Person) {
-        self.init(email: person.email, displayName: person.name)
-    }
-
-    init(from match: ContactsService.ContactMatch, email: String? = nil) {
-        self.init(email: email ?? match.primaryEmail, displayName: match.displayName)
     }
 
     // MARK: - Hashable

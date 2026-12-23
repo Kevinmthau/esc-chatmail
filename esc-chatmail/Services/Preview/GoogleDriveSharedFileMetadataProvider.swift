@@ -9,9 +9,7 @@ actor GoogleDriveSharedFileMetadataProvider {
     static let shared = GoogleDriveSharedFileMetadataProvider()
 
     private let session: URLSession
-    private var requestManager = InFlightRequestManager<String, FetchResult>(
-        maxFailedKeys: 256
-    )
+    private var requestManager = InFlightRequestManager<String, FetchResult>()
     private enum FetchResult: Sendable {
         case success(GoogleDriveSharedFileMetadata)
         case failure(TimeInterval)
@@ -73,7 +71,7 @@ actor GoogleDriveSharedFileMetadataProvider {
     }
 
     func clearCache() {
-        requestManager = InFlightRequestManager(maxFailedKeys: 256)
+        requestManager = InFlightRequestManager()
         cachedMetadata.removeAll()
         failures.removeAll()
     }

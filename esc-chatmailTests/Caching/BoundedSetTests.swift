@@ -127,19 +127,6 @@ final class BoundedSetTests: XCTestCase {
         XCTAssertEqual(set.count, 2)
     }
 
-    // MARK: - Sequence Conformance
-
-    func testIteration() {
-        var set = BoundedSet<Int>(maxSize: 10)
-
-        set.insert(1)
-        set.insert(2)
-        set.insert(3)
-
-        let collected = Set(set)
-        XCTAssertEqual(collected, [1, 2, 3])
-    }
-
     // MARK: - Integer Keys
 
     func testWithIntegerKeys() {

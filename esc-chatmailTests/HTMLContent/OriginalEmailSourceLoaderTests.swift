@@ -1370,25 +1370,6 @@ private actor PausingAccountTransitionCanonicalLoader: CanonicalEmailContentLoad
         messageId: String,
         bodyStorageURI _: String?,
         bodyText: String?,
-        allowRecovery _: Bool
-    ) async -> CanonicalEmailContent? {
-        switch pausePoint {
-        case .initialLoad:
-            await pause()
-            return saveCanonicalContent(
-                messageId: messageId,
-                bodyText: bodyText,
-                expectedAccountGeneration: nil
-            )
-        case .recovery:
-            return unusableCanonicalContent(bodyText: bodyText)
-        }
-    }
-
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI _: String?,
-        bodyText: String?,
         allowRecovery _: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
     ) async -> CanonicalEmailContent? {
@@ -1404,19 +1385,6 @@ private actor PausingAccountTransitionCanonicalLoader: CanonicalEmailContentLoad
         case .recovery:
             return unusableCanonicalContent(bodyText: bodyText)
         }
-    }
-
-    func recoverCanonicalEmailContent(
-        messageId: String,
-        bodyText: String?
-    ) async -> CanonicalEmailContent? {
-        guard pausePoint == .recovery else { return nil }
-        await pause()
-        return saveRecoveredContent(
-            messageId: messageId,
-            bodyText: bodyText,
-            expectedAccountGeneration: nil
-        )
     }
 
     func recoverCanonicalEmailContent(

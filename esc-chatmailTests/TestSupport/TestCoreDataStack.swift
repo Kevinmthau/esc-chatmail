@@ -336,22 +336,4 @@ final class TestCoreDataStack: @unchecked Sendable {
 
         return saveSucceeded
     }
-
-    /// Async version of saveIfNeeded
-    func saveIfNeededAsync(context: NSManagedObjectContext, caller: String = #function, completion: ((Bool) -> Void)? = nil) {
-        // No `hasChanges` fast path outside `perform`, for the same
-        // off-queue reason as `saveIfNeeded(context:caller:)` above.
-        context.perform {
-            guard context.hasChanges else {
-                completion?(true)
-                return
-            }
-            do {
-                try context.save()
-                completion?(true)
-            } catch {
-                completion?(false)
-            }
-        }
-    }
 }

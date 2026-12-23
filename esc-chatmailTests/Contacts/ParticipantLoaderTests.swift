@@ -3527,8 +3527,6 @@ private final class MockContactsResolving: ContactsResolving, @unchecked Sendabl
         self.contactMap = contactMap
     }
 
-    func ensureAuthorization() async throws {}
-
     func lookup(email: String) async -> ContactMatch? {
         let normalized = EmailNormalizer.normalize(email)
         return contactMap[normalized] ?? contactMap[email]
@@ -3551,8 +3549,6 @@ private final class CountingContactsResolving: ContactsResolving, @unchecked Sen
         defer { lock.unlock() }
         return _lookupCount
     }
-
-    func ensureAuthorization() async throws {}
 
     func lookup(email: String) async -> ContactMatch? {
         let normalized = EmailNormalizer.normalize(email)

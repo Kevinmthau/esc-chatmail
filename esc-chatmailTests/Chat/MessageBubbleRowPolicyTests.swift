@@ -27,11 +27,6 @@ final class MessageBubbleRowPolicyTests: XCTestCase {
         }
     }
 
-    /// Revert-check: deleting the `style.showAvatar` guard makes this fail.
-    func testLeadingSlot_compact_none() {
-        XCTAssertEqual(Policy.leadingSlot(style: .compact, isOneToOneConversation: false, endsRun: true), .none)
-    }
-
     /// Revert-check: deleting the one-to-one rule from `leadingSlot` makes this fail.
     func testLeadingSlot_mac_noneInAOneToOneChat() {
         for endsRun in [true, false] {

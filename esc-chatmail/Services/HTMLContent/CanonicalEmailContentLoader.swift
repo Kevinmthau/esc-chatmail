@@ -5,20 +5,8 @@ protocol CanonicalEmailContentLoading: Sendable {
         messageId: String,
         bodyStorageURI: String?,
         bodyText: String?,
-        allowRecovery: Bool
-    ) async -> CanonicalEmailContent?
-
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String?,
         allowRecovery: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
-    ) async -> CanonicalEmailContent?
-
-    func recoverCanonicalEmailContent(
-        messageId: String,
-        bodyText: String?
     ) async -> CanonicalEmailContent?
 
     func recoverCanonicalEmailContent(
@@ -314,17 +302,6 @@ final class CanonicalEmailContentLoader: CanonicalEmailContentLoading, @unchecke
             ),
             messageId: messageId,
             accountGeneration: accountGeneration
-        )
-    }
-
-    func recoverCanonicalEmailContent(
-        messageId: String,
-        bodyText: String?
-    ) async -> CanonicalEmailContent? {
-        await recoverCanonicalEmailContent(
-            messageId: messageId,
-            bodyText: bodyText,
-            expectedAccountGeneration: nil
         )
     }
 

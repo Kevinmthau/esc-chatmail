@@ -459,7 +459,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
                 _ = unsetenv(key)
             }
         }
-        XCTAssertTrue(FullEmailWebViewAdoptionPolicy.explicitlyDisablesPrerenderedWebViewAdoption)
+        XCTAssertFalse(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
 
         XCTAssertFalse(fixture.offerHandOver(prepared, webView: fixture.makeReaderWebView()))
         XCTAssertFalse(fixture.manager.hasPrerenderedWebViewEntryForTesting(messageId: prepared.messageId))
@@ -683,7 +683,6 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
         XCTAssertNil(session.initialArtifact)
         XCTAssertEqual(session.immediatePlaceholder, .redacted)
         XCTAssertNil(session.activeHTMLSourceSignature)
-        XCTAssertFalse(session.hasImmediateVisualSurface)
 
         manager.reopenAccountWork()
         session.retry()
@@ -739,7 +738,7 @@ final class FullEmailWebViewManagerPreparedPayloadEvictionTests: XCTestCase {
 
         XCTAssertNil(checkout.cidHandler.message)
         XCTAssertTrue(coordinator.isInvalidatedForAccountTransitionForTesting)
-        XCTAssertFalse(coordinator.hasAdoptedPrerenderedWebViewForTesting)
+        XCTAssertFalse(coordinator.showsAdoptedPrerenderedWebView)
         XCTAssertEqual(coordinator.parent.htmlContent, "")
         XCTAssertNil(coordinator.parent.message)
         manager.reopenAccountWork()
@@ -963,33 +962,20 @@ final class FullEmailWebViewAdoptionPolicyTests: XCTestCase {
     }
 
     func testRenderingConfigurationEnablesOffscreenWebViewAdoptionByDefault() {
-        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertTrue(
-                    FullEmailWebViewAdoptionPolicy.isEnabled(
-                        arguments: [],
-                        environment: [:]
-                    )
+        withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
+            XCTAssertTrue(
+                FullEmailWebViewAdoptionPolicy.isEnabled(
+                    arguments: [],
+                    environment: [:]
                 )
-                XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-            }
-        }
-    }
-
-    func testRenderingConfigurationKeepsOffscreenWebViewAdoptionWhenLegacyEnableFlagSet() {
-        // The legacy enable flag is a no-op; adoption stays on (as it already is by default).
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue(nil, for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-            }
+            )
+            XCTAssertTrue(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
         }
     }
 
     func testRenderingConfigurationDisableOverrideWins() {
-        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.enableEnvironmentKey) {
-            withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
-                XCTAssertFalse(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
-            }
+        withEnvironmentValue("1", for: FullEmailWebViewAdoptionPolicy.disableEnvironmentKey) {
+            XCTAssertFalse(EmailReaderRenderingConfiguration.enablesOffscreenWebViewAdoption)
         }
     }
 
@@ -1059,72 +1045,6 @@ final class FullEmailWebViewAdoptionPolicyTests: XCTestCase {
             )
         }
     }
-
-    func testLegacyEnableLaunchArgumentIsNoOp() {
-        // Adoption is on by default with or without the legacy enable launch argument.
-        XCTAssertTrue(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [FullEmailWebViewAdoptionPolicy.enableLaunchArgument],
-                environment: [:]
-            )
-        )
-        XCTAssertTrue(
-            FullEmailWebViewAdoptionPolicy.isEnabled(arguments: [], environment: [:])
-        )
-    }
-
-    func testLegacyEnableEnvironmentVariableIsNoOp() {
-        // The enable env var no longer gates adoption; on by default regardless of its value.
-        for value in ["1", "0", "", "false", "true"] {
-            XCTAssertTrue(
-                FullEmailWebViewAdoptionPolicy.isEnabled(
-                    arguments: [],
-                    environment: [FullEmailWebViewAdoptionPolicy.enableEnvironmentKey: value]
-                ),
-                "value=\(value)"
-            )
-        }
-    }
-
-    func testCompatibilityEnableAliasesAreNoOps() {
-        // The legacy aliases point at the now-no-op enable flags; the kill switch still wins.
-        XCTAssertTrue(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [FullEmailWebViewAdoptionPolicy.launchArgument],
-                environment: [FullEmailWebViewAdoptionPolicy.environmentKey: "1"]
-            )
-        )
-        XCTAssertFalse(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [FullEmailWebViewAdoptionPolicy.launchArgument],
-                environment: [FullEmailWebViewAdoptionPolicy.disableEnvironmentKey: "1"]
-            )
-        )
-    }
-
-    func testDisableLaunchArgumentWinsOverEnableLaunchArgument() {
-        XCTAssertFalse(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [
-                    FullEmailWebViewAdoptionPolicy.enableLaunchArgument,
-                    FullEmailWebViewAdoptionPolicy.disableLaunchArgument
-                ],
-                environment: [:]
-            )
-        )
-    }
-
-    func testDisableEnvironmentVariableWinsOverEnableEnvironmentVariable() {
-        XCTAssertFalse(
-            FullEmailWebViewAdoptionPolicy.isEnabled(
-                arguments: [],
-                environment: [
-                    FullEmailWebViewAdoptionPolicy.enableEnvironmentKey: "1",
-                    FullEmailWebViewAdoptionPolicy.disableEnvironmentKey: "1"
-                ]
-            )
-        )
-    }
 }
 
 /// The real canonical loader, with every body read held until `release()`, so a test can land an
@@ -1174,21 +1094,6 @@ private final class SuspendingCanonicalLoader: CanonicalEmailContentLoading, @un
         messageId: String,
         bodyStorageURI: String?,
         bodyText: String?,
-        allowRecovery: Bool
-    ) async -> CanonicalEmailContent? {
-        await waitForRelease()
-        return await base.loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery
-        )
-    }
-
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String?,
         allowRecovery: Bool,
         expectedAccountGeneration: HTMLContentAccountGeneration?
     ) async -> CanonicalEmailContent? {
@@ -1200,10 +1105,6 @@ private final class SuspendingCanonicalLoader: CanonicalEmailContentLoading, @un
             allowRecovery: allowRecovery,
             expectedAccountGeneration: expectedAccountGeneration
         )
-    }
-
-    func recoverCanonicalEmailContent(messageId: String, bodyText: String?) async -> CanonicalEmailContent? {
-        await base.recoverCanonicalEmailContent(messageId: messageId, bodyText: bodyText)
     }
 
     func recoverCanonicalEmailContent(
@@ -1251,7 +1152,7 @@ final class FullEmailWebViewPreRenderKeyTests: XCTestCase {
         FullEmailWebViewPreRenderKey.make(
             messageId: messageId,
             sourceSignature: sourceSignature,
-            wrappedHTML: html,
+            htmlFingerprint: ReaderContentFingerprint.make(html),
             cidAvailabilityFingerprint: cid,
             width: width
         )

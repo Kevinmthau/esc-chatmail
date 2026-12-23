@@ -387,7 +387,7 @@ final class MessageActionsTests: XCTestCase {
 
     private func existingOrNewLabel(id: String) throws -> Label {
         let request = Label.fetchRequest()
-        request.predicate = LabelPredicates.id(id)
+        request.predicate = NSPredicate(format: "id == %@", id)
         if let label = try viewContext.fetch(request).first { return label }
         return LabelBuilder().withId(id).build(in: viewContext)
     }
@@ -2139,15 +2139,9 @@ private actor BlockingReadStatePendingActionsManager: PendingActionsManagerProto
 
     func processAllPendingActions() async {}
     func pendingActionCount() async -> Int { actionTypes.count }
-    func hasPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async -> Bool {
-        actionTypes.contains(type)
-    }
     func stopMonitoring() {}
-    func abandonedActionCount() async -> Int { 0 }
     func fetchAbandonedActions() async -> [AbandonedActionInfo] { [] }
-    func retryAbandonedAction(objectID: NSManagedObjectID) async {}
     func retryAllAbandonedActions() async {}
-    func dismissAbandonedAction(objectID: NSManagedObjectID) async {}
     func dismissAllAbandonedActions() async {}
 }
 
@@ -2407,18 +2401,8 @@ actor MockPendingActionsManager: PendingActionsManagerProtocol {
     func pendingActionCount() async -> Int {
         queuedSingleActions.count + queuedConversationActions.count
     }
-
-    func hasPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async -> Bool {
-        queuedSingleActions.contains { $0.messageId == messageId && $0.type == type } ||
-            queuedConversationActions.contains { action in
-                action.type == type && action.messageIds.contains(messageId)
-            }
-    }
     func stopMonitoring() {}
-    func abandonedActionCount() async -> Int { 0 }
     func fetchAbandonedActions() async -> [AbandonedActionInfo] { [] }
-    func retryAbandonedAction(objectID: NSManagedObjectID) async {}
     func retryAllAbandonedActions() async {}
-    func dismissAbandonedAction(objectID: NSManagedObjectID) async {}
     func dismissAllAbandonedActions() async {}
 }

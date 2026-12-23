@@ -309,40 +309,7 @@ struct ConversationRollupUpdater: Sendable {
 
     // MARK: - Batch Rollup Operations
 
-    /// Updates rollups for ALL conversations - expensive O(n*m) operation.
-    /// Prefer updateRollupsForModified when possible.
-    @MainActor
-    func updateAllRollups(
-        in context: NSManagedObjectContext,
-        myEmail: String
-    ) async {
-        await context.perform {
-            let request = Conversation.fetchRequest()
-            request.fetchBatchSize = 50
-            // Prefetch relationships to avoid N+1 queries when accessing messages/participants
-            request.relationshipKeyPathsForPrefetching = [
-                "messages",
-                "participants",
-                "participants.person"
-            ]
-
-            let conversations: [Conversation]
-            do {
-                conversations = try context.fetch(request)
-            } catch {
-                Log.error("Failed to fetch conversations for rollup update", category: .conversation, error: error)
-                return
-            }
-
-            let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
-            for conversation in conversations {
-                self.updateRollups(for: conversation, myEmail: myEmail, normalizedSelfAddresses: selfAddresses)
-            }
-        }
-    }
-
     /// Updates rollups only for conversations that were modified.
-    /// Much more efficient than updateAllRollups - O(k*m) where k << n.
     @MainActor
     @discardableResult
     func updateRollupsForModified(
@@ -397,41 +364,6 @@ struct ConversationRollupUpdater: Sendable {
                 )
             }
             return true
-        }
-    }
-
-    /// Updates rollups for conversations by keyHash.
-    @MainActor
-    func updateRollupsForConversations(
-        keyHashes: Set<String>,
-        in context: NSManagedObjectContext,
-        myEmail: String
-    ) async {
-        guard !keyHashes.isEmpty else { return }
-
-        await context.perform {
-            let request = Conversation.fetchRequest()
-            request.predicate = ConversationPredicates.keyHashes(Array(keyHashes))
-            request.fetchBatchSize = 50
-            // Prefetch relationships to avoid N+1 queries when accessing messages/participants
-            request.relationshipKeyPathsForPrefetching = [
-                "messages",
-                "participants",
-                "participants.person"
-            ]
-
-            let conversations: [Conversation]
-            do {
-                conversations = try context.fetch(request)
-            } catch {
-                Log.error("Failed to fetch conversations by keyHash for rollup update", category: .conversation, error: error)
-                return
-            }
-
-            let selfAddresses = Self.storedSelfAddresses(in: context, myEmail: myEmail)
-            for conversation in conversations {
-                self.updateRollups(for: conversation, myEmail: myEmail, normalizedSelfAddresses: selfAddresses)
-            }
         }
     }
 

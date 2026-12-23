@@ -77,12 +77,6 @@ final class SyncRunCoordinatorEdgeCaseTests: XCTestCase {
         let running = await coordinator.isRunning()
         XCTAssertFalse(running)
     }
-
-    func testCancelForegroundRunReturnsFalseWhenIdle() async {
-        let coordinator = SyncRunCoordinator()
-        let cancelled = await coordinator.cancelForegroundRun()
-        XCTAssertFalse(cancelled)
-    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

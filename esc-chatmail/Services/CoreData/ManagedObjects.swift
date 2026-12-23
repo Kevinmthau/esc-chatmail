@@ -104,10 +104,6 @@ extension Attachment {
         mimeType == "application/pdf"
     }
 
-    var isDownloaded: Bool {
-        state == .downloaded || state == .uploaded
-    }
-
     var isReady: Bool {
         state == .downloaded || state == .uploaded
     }
@@ -136,11 +132,6 @@ extension PendingAction {
     var actionTypeEnum: ActionType? {
         get { ActionType(rawValue: actionType) }
         set { actionType = newValue?.rawValue ?? "" }
-    }
-
-    var statusEnum: Status {
-        get { Status(rawValue: status) ?? .pending }
-        set { status = newValue.rawValue }
     }
 }
 
@@ -201,16 +192,6 @@ extension Message {
         }
         guard !SystemLabel.isReserved(value.id) else { return }
         let items = self.mutableSetValue(forKey: "labels")
-        items.remove(value)
-    }
-    
-    func addToAttachments(_ value: Attachment) {
-        let items = self.mutableSetValue(forKey: "attachments")
-        items.add(value)
-    }
-    
-    func removeFromAttachments(_ value: Attachment) {
-        let items = self.mutableSetValue(forKey: "attachments")
         items.remove(value)
     }
 }

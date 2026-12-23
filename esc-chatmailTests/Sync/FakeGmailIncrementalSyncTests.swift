@@ -117,7 +117,7 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
         let context = coreDataStack.newBackgroundContext()
         let reconciliation = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: client, clock: FakeSyncClock()), serverTime: serverTime)
         let before = mailbox.requests.count
-        let matching = await reconciliation.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        let matching = await reconciliation.reconcileLabelStatesWithDiagnostics(in: context, modificationTransaction: nil)
         let matchingRequests = Array(mailbox.requests.dropFirst(before))
         XCTAssertEqual(matching.outcome, .completed)
         XCTAssertEqual(matchingRequests.filter { $0.route == .listMessages }.count, 3)
@@ -130,7 +130,7 @@ final class FakeGmailIncrementalSyncTests: XCTestCase {
             row.setSystemLabel(.inbox, present: false)
         }
         let beforeDrift = mailbox.requests.count
-        let drift = await reconciliation.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        let drift = await reconciliation.reconcileLabelStatesWithDiagnostics(in: context, modificationTransaction: nil)
         let driftRequests = Array(mailbox.requests.dropFirst(beforeDrift))
         XCTAssertEqual(drift.outcome, .completed)
         XCTAssertEqual(driftRequests.filter { $0.route == .listMessages }.count, 3)

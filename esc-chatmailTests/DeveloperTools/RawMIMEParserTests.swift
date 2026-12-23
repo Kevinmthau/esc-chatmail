@@ -10,8 +10,9 @@ final class RawMIMEParserTests: XCTestCase {
 
     /// A multipart that is itself a file is no body, nor is anything inside it, as sync reads
     /// it (`MIMEBodyExtractor.isAttachmentContentPart`); a blank leaf is skipped too.
-    /// Revert-check: the removed `guard !isMultipart` in `RawMIMEPart.isAttachment`, and the
-    /// non-blank test in `RawMIMEMessage.firstBodyLeaf`.
+    /// Revert-check: putting `guard !contentType.hasPrefix("multipart/")` back in
+    /// `RawMIMEPart.isAttachment`, or removing the non-blank test in
+    /// `RawMIMEMessage.firstBodyLeaf`.
     func testBodyParts_attachedMultipartAndBlankLeaf_areSkipped() {
         let message = RawMIMEMessage(data: Self.crlf("""
             Content-Type: multipart/mixed; boundary="M"

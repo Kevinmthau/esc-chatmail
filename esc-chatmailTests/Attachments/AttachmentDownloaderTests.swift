@@ -194,12 +194,6 @@ final class AttachmentDownloaderTests: XCTestCase {
                 attachmentId: attachment.id
             )
         )
-        XCTAssertNil(
-            downloader.downloadProgress(
-                messageId: message.id,
-                attachmentId: attachment.id
-            )
-        )
     }
 
     @MainActor
@@ -271,12 +265,6 @@ final class AttachmentDownloaderTests: XCTestCase {
         XCTAssertNil(persistedState.previewURL)
         XCTAssertFalse(
             downloader.isDownloading(
-                messageId: message.id,
-                attachmentId: attachment.id
-            )
-        )
-        XCTAssertNil(
-            downloader.downloadProgress(
                 messageId: message.id,
                 attachmentId: attachment.id
             )
@@ -1316,7 +1304,7 @@ final class AttachmentDownloaderTests: XCTestCase {
             transferDeadline: { _ in 0.1 }
         )
 
-        let finished = await withDeadline(seconds: 10) { @MainActor in
+        let finished = await withSoftTimeout(seconds: 10) { @MainActor in
             await downloader.downloadAttachmentIfNeeded(for: attachment)
             return true
         }
@@ -1361,7 +1349,7 @@ final class AttachmentDownloaderTests: XCTestCase {
         }
         await waitUntilAsync { await slots.occupancy() == (1, 1) }
 
-        let drained = await withDeadline(seconds: 10) { @MainActor in
+        let drained = await withSoftTimeout(seconds: 10) { @MainActor in
             await downloader.cancelAndAwaitAllDownloads()
             return true
         }
@@ -1413,7 +1401,7 @@ final class AttachmentDownloaderTests: XCTestCase {
         let joiner = Task { @MainActor in await downloader.downloadAttachmentIfNeeded(for: joinedAttachment) }
         await waitUntilAsync { await promoting.isSet }
         owner.cancel()
-        let joined = await withDeadline(seconds: 5) { @MainActor in
+        let joined = await withSoftTimeout(seconds: 5) { @MainActor in
             await joiner.value
             return true
         }
@@ -1707,12 +1695,6 @@ final class AttachmentDownloaderTests: XCTestCase {
         // sibling's still-active spinner.
         XCTAssertFalse(
             downloader.isDownloading(
-                messageId: firstMessage.id,
-                attachmentId: sharedAttachmentID
-            )
-        )
-        XCTAssertNil(
-            downloader.downloadProgress(
                 messageId: firstMessage.id,
                 attachmentId: sharedAttachmentID
             )

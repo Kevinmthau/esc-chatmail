@@ -37,14 +37,4 @@ public struct ExponentialBackoff: Sendable {
 
         return exponentialDelay + jitterAmount
     }
-
-    /// Resets the attempt counter to zero.
-    public mutating func reset() {
-        attempt = 0
-    }
-
-    /// Returns the current attempt number (0-indexed).
-    public var currentAttempt: Int {
-        attempt
-    }
 }

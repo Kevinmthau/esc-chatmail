@@ -12,12 +12,4 @@ import Foundation
 /// key reads `false`, the switch's `DefaultValue`).
 enum DeveloperModePreferences {
     static let enabledKey = "settingsApp.developerMode"
-
-    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: enabledKey)
-    }
-
-    static func setEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
-        defaults.set(enabled, forKey: enabledKey)
-    }
 }

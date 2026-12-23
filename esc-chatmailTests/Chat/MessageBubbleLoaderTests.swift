@@ -3015,8 +3015,6 @@ private final class MockBubbleContactsResolver: ContactsResolving, @unchecked Se
         self.contactMap = contactMap
     }
 
-    func ensureAuthorization() async throws {}
-
     func lookup(email: String) async -> ContactMatch? {
         let normalizedEmail = EmailNormalizer.normalize(email)
         return contactMap[normalizedEmail] ?? contactMap[email]

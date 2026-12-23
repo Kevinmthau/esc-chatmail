@@ -64,17 +64,4 @@ final class MessageDebugExportDirectoryTests: XCTestCase {
         XCTAssertEqual(MessageDebugExportDirectory.sanitized("../a/b:c.zip"), "-a-b-c.zip")
         XCTAssertEqual(MessageDebugExportDirectory.sanitized("..."), "export")
     }
-
-    // MARK: - Developer Mode
-
-    func testDeveloperMode_absentKey_isOff_andPersistsWhenSet() throws {
-        let suite = "DeveloperModeTests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-
-        XCTAssertFalse(DeveloperModePreferences.isEnabled(in: defaults))
-        DeveloperModePreferences.setEnabled(true, in: defaults)
-        XCTAssertTrue(DeveloperModePreferences.isEnabled(in: defaults))
-        XCTAssertTrue(defaults.bool(forKey: "settingsApp.developerMode"), "The key the Settings app writes")
-    }
 }

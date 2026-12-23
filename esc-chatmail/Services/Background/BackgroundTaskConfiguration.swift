@@ -24,9 +24,8 @@ struct BackgroundTaskConfiguration {
     let reschedulesAfterEachRun: Bool
 
     /// Task types supported by iOS. The Mac's `BackgroundActivityTaskRegistry`
-    /// runs both as `NSBackgroundActivityScheduler` activities.
+    /// runs its tasks as `NSBackgroundActivityScheduler` activities.
     enum TaskType {
-        case appRefresh
         case processing
     }
 
@@ -64,21 +63,6 @@ struct BackgroundTaskConfiguration {
             requiresNetworkConnectivity: requiresNetwork,
             requiresExternalPower: requiresPower,
             reschedulesAfterEachRun: false
-        )
-    }
-
-    /// Creates an app refresh task configuration
-    static func appRefresh(
-        identifier: String,
-        interval: TimeInterval = 15 * 60  // 15 minutes
-    ) -> BackgroundTaskConfiguration {
-        BackgroundTaskConfiguration(
-            identifier: identifier,
-            taskType: .appRefresh,
-            interval: interval,
-            requiresNetworkConnectivity: true,
-            requiresExternalPower: false,
-            reschedulesAfterEachRun: true
         )
     }
 }

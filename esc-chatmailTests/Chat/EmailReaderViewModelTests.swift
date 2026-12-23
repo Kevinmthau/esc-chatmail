@@ -80,7 +80,6 @@ final class EmailReaderViewModelTests: XCTestCase {
             .loading(FullEmailPlaceholder(message: message))
         )
         XCTAssertEqual(session.immediatePlaceholder.subject, "Miss")
-        XCTAssertTrue(session.hasImmediateVisualSurface)
         XCTAssertEqual(opener.preparedPayloadRequests.count, 1)
         XCTAssertEqual(opener.prewarmedMessages.map(\.message.id), ["message-miss"])
     }

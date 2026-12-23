@@ -1587,7 +1587,6 @@ private final class MockComposeSendService: ComposeSendServicing {
         let sendNewCalls: Int
         let sendReplyCalls: Int
         let remoteTransmissionCalls: Int
-        let updateOptimisticCalls: Int
         let markFailedCalls: Int
         let rollbackBeforeTransmissionCalls: Int
         let retainDefinitelyUnsentCalls: Int
@@ -1627,7 +1626,6 @@ private final class MockComposeSendService: ComposeSendServicing {
     private var _sendNewCalls = 0
     private var _sendReplyCalls = 0
     private var _remoteTransmissionCalls = 0
-    private var _updateOptimisticCalls = 0
     private var _markFailedCalls = 0
     private var _rollbackBeforeTransmissionCalls = 0
     private var _retainDefinitelyUnsentCalls = 0
@@ -1649,7 +1647,6 @@ private final class MockComposeSendService: ComposeSendServicing {
                 sendNewCalls: _sendNewCalls,
                 sendReplyCalls: _sendReplyCalls,
                 remoteTransmissionCalls: _remoteTransmissionCalls,
-                updateOptimisticCalls: _updateOptimisticCalls,
                 markFailedCalls: _markFailedCalls,
                 rollbackBeforeTransmissionCalls: _rollbackBeforeTransmissionCalls,
                 retainDefinitelyUnsentCalls: _retainDefinitelyUnsentCalls,
@@ -1810,11 +1807,6 @@ private final class MockComposeSendService: ComposeSendServicing {
     @MainActor
     func fetchMessageSync(byID messageID: String) -> Message? {
         nil
-    }
-
-    @MainActor
-    func updateOptimisticMessage(_ message: Message, with result: GmailSendService.SendResult) {
-        queue.sync { _updateOptimisticCalls += 1 }
     }
 
     @MainActor

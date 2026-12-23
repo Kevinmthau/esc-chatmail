@@ -145,9 +145,6 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
     private(set) var batchModifyCallCount = 0
     private(set) var batchModifyCalls: [(ids: [String], add: [String]?, remove: [String]?)] = []
 
-    private(set) var archiveMessagesCallCount = 0
-    private(set) var archiveMessagesCalledIds: [[String]] = []
-
     private(set) var getProfileCallCount = 0
     private(set) var listLabelsCallCount = 0
     private(set) var listSendAsCallCount = 0
@@ -249,8 +246,6 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
             sendMessageCalls = []
             batchModifyCallCount = 0
             batchModifyCalls = []
-            archiveMessagesCallCount = 0
-            archiveMessagesCalledIds = []
             getProfileCallCount = 0
             listLabelsCallCount = 0
             listSendAsCallCount = 0
@@ -468,14 +463,6 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
                 throw error
             }
         }
-    }
-
-    func archiveMessages(ids: [String]) async throws {
-        withStateLock {
-            archiveMessagesCallCount += 1
-            archiveMessagesCalledIds.append(ids)
-        }
-        try await batchModify(ids: ids, addLabelIds: nil, removeLabelIds: ["INBOX"])
     }
 
     func getProfile() async throws -> GmailProfile {

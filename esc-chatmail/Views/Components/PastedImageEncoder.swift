@@ -27,7 +27,12 @@ enum PastedImageEncoder {
         case reencode(Data)
     }
 
-    /// Classifies from the image header without decoding or encoding pixels.
+    /// Classifies from the image header without decoding or encoding pixels. Nil where `data`
+    /// is no picture ImageIO can read.
+    ///
+    /// The kind is read from the bytes, never from a name: the bytes can come out of rich
+    /// text on the pasteboard, where the name beside them is whatever a page or a sender
+    /// called the file.
     static func preparation(from data: Data) -> Preparation? {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               largestImageIndex(in: source) != nil,
@@ -39,25 +44,6 @@ enum PastedImageEncoder {
             return .ready(Attachable(data: data, fileExtension: ext))
         }
         return .reencode(data)
-    }
-
-    /// `data` as the import takes it: as it came where the import knows its kind, written
-    /// again otherwise. Nil where `data` is no picture ImageIO can read.
-    ///
-    /// The kind is read from the bytes, never from a name: the bytes can come out of rich
-    /// text on the pasteboard, where the name beside them is whatever a page or a sender
-    /// called the file.
-    static func attachable(from data: Data) -> Attachable? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0 else {
-            return nil
-        }
-        if let identifier = CGImageSourceGetType(source) as String?,
-           let fileExtension = UTType(identifier)?.preferredFilenameExtension,
-           DocumentAttachmentImporter.mimeType(forPathExtension: fileExtension).hasPrefix("image/") {
-            return Attachable(data: data, fileExtension: fileExtension)
-        }
-        return reencoded(from: source)
     }
 
     /// `data` written again as PNG or as JPEG (`prefersJPEG`), or nil where it holds no image

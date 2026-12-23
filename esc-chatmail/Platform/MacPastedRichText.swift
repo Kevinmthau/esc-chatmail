@@ -43,31 +43,20 @@ enum MacPastedRichText {
         return Contents(attachedFiles: attachedFiles, hasWords: hasWords)
     }
 
+    /// The pictures attached in the RTFD on `pasteboard`, each as it came or as bytes still to
+    /// be written again in a form the draft's import takes (`PastedImageEncoder.Preparation`).
+    /// A file in it that is no picture is left out.
     static func picturePreparations(on pasteboard: NSPasteboard) -> [PastedImageEncoder.Preparation] {
         contents(on: pasteboard)?.attachedFiles.compactMap(PastedImageEncoder.preparation(from:)) ?? []
-    }
-
-    static func solePicturePreparation(on pasteboard: NSPasteboard) -> PastedImageEncoder.Preparation? {
-        guard let contents = contents(on: pasteboard), !contents.hasWords,
-              contents.attachedFiles.count == 1, let file = contents.attachedFiles.first else { return nil }
-        return PastedImageEncoder.preparation(from: file)
-    }
-
-    /// The pictures attached in the RTFD on `pasteboard`, each in a form the draft's import
-    /// takes (`PastedImageEncoder.attachable`). A file in it that is no picture is left out.
-    static func pictures(on pasteboard: NSPasteboard) -> [PastedImageEncoder.Attachable] {
-        contents(on: pasteboard)?.attachedFiles.compactMap(PastedImageEncoder.attachable(from:)) ?? []
     }
 
     /// The one picture the RTFD on `pasteboard` is, where it is one file and nothing else:
     /// the file behind a picture the pasteboard also has as a bitmap. Nil where the RTFD
     /// holds words or more than one file, which is rich text that was copied, not a picture.
-    static func solePicture(on pasteboard: NSPasteboard) -> PastedImageEncoder.Attachable? {
+    static func solePicturePreparation(on pasteboard: NSPasteboard) -> PastedImageEncoder.Preparation? {
         guard let contents = contents(on: pasteboard), !contents.hasWords,
-              contents.attachedFiles.count == 1, let file = contents.attachedFiles.first else {
-            return nil
-        }
-        return PastedImageEncoder.attachable(from: file)
+              contents.attachedFiles.count == 1, let file = contents.attachedFiles.first else { return nil }
+        return PastedImageEncoder.preparation(from: file)
     }
 }
 #endif

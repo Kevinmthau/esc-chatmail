@@ -277,23 +277,15 @@ final class SyncTimeCalculatorTests: XCTestCase {
     // MARK: - buildSyncQuery Tests
 
     func testBuildSyncQuery_formatsCorrectly() {
-        let now = Date().timeIntervalSince1970
-        let installTime = now - 3600
+        let start = Date().timeIntervalSince1970 - 3600
 
-        let result = SyncTimeCalculator.buildSyncQuery(
-            config: .initialSync,
-            installTimestamp: installTime
-        )
+        let result = SyncTimeCalculator.buildSyncQuery(startTime: start)
 
-        let expectedTimestamp = Int(installTime - SyncConfig.timestampBufferSeconds)
-        XCTAssertEqual(result, "after:\(expectedTimestamp) -label:spam -label:drafts -label:trash")
+        XCTAssertEqual(result, "after:\(Int(start)) -label:spam -label:drafts -label:trash")
     }
 
     func testBuildSyncQuery_containsRequiredExclusions() {
-        let result = SyncTimeCalculator.buildSyncQuery(
-            config: .initialSync,
-            installTimestamp: Date().timeIntervalSince1970
-        )
+        let result = SyncTimeCalculator.buildSyncQuery(startTime: Date().timeIntervalSince1970)
 
         XCTAssertTrue(result.contains("-label:spam"))
         XCTAssertTrue(result.contains("-label:drafts"))

@@ -83,19 +83,6 @@ final class SyncEngineStorageAdmissionTests: XCTestCase {
         XCTAssertEqual(apiClient.listHistoryCallCount, 0)
     }
 
-    /// Revert-check: drop the `storageAdmission()` guard from `SyncEngine.performInitialSync` and
-    /// the run starts, so the storage status is never published.
-    func testInitialSync_belowTheThreshold_isRefusedBeforeAnyRequest() async throws {
-        let engine = makeEngine(availableBytes: 0)
-
-        try await engine.performInitialSync()
-
-        XCTAssertTrue(engine.isBlockedByInsufficientStorage)
-        XCTAssertEqual(engine.syncStatus, SyncEngine.insufficientStorageStatus)
-        XCTAssertEqual(apiClient.getProfileCallCount, 0)
-        XCTAssertEqual(apiClient.listMessagesCallCount, 0)
-    }
-
     /// A refusal while another run holds the boundary must not publish: that run may be the one
     /// filling the disk, and clearing `isSyncing` or raising the banner under it hides a run in
     /// progress. The caller hears what the boundary would have said, so the foreground coordinator

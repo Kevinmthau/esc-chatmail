@@ -8,13 +8,6 @@ protocol MessageActionsCoreDataStacking: AnyObject {
     func saveIfNeeded(context: NSManagedObjectContext, caller: String) -> Bool
 }
 
-extension MessageActionsCoreDataStacking {
-    @discardableResult
-    func saveIfNeeded(context: NSManagedObjectContext) -> Bool {
-        saveIfNeeded(context: context, caller: #function)
-    }
-}
-
 extension CoreDataStack: MessageActionsCoreDataStacking {}
 
 @MainActor

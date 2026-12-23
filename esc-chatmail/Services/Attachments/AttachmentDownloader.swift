@@ -388,11 +388,6 @@ enum SynthesizedInlineAttachmentRecovery {
 final class AttachmentDownloader: ObservableObject {
     static let shared = AttachmentDownloader()
 
-    // Not @Published: nothing renders `downloadProgress(messageId:attachmentId:)`
-    // (views read only `isDownloading`), and publishing the 0.5 / 1.0 progress
-    // writes invalidated every attachment view observing this object for no
-    // rendered change.
-    private var downloadProgressByKey: [AttachmentDownloadKey: Double] = [:]
     @Published private var activeDownloadKeys: Set<AttachmentDownloadKey> = []
     /// The attachments whose last download was refused, or stopped, for want of space
     /// (`AttachmentDownloadSpacePolicy`, `AttachmentWriteResult.outOfSpace`). In memory only: the
@@ -527,20 +522,8 @@ final class AttachmentDownloader: ObservableObject {
 
     // MARK: - Cleanup
 
-    /// Cleans up tracking data for a completed or cancelled download.
-    /// Call this after a download finishes (success or failure) to prevent memory leaks.
-    func cleanupDownload(messageId: String, attachmentId: String) {
-        let key = AttachmentDownloadKey(
-            messageId: messageId,
-            attachmentId: attachmentId
-        )
-        downloadProgressByKey.removeValue(forKey: key)
-        activeDownloadKeys.remove(key)
-    }
-
     /// Cleans up all tracking data. Call on logout to prevent leaking previous user's data.
     func cleanupAll() {
-        downloadProgressByKey.removeAll()
         activeDownloadKeys.removeAll()
         spaceRefusedKeys.removeAll()
         forwardSources = .init()
@@ -587,16 +570,6 @@ final class AttachmentDownloader: ObservableObject {
         if spaceRefusedKeys.contains(key) {
             spaceRefusedKeys.remove(key)
         }
-    }
-
-    func downloadProgress(messageId: String?, attachmentId: String?) -> Double? {
-        guard let messageId, let attachmentId else { return nil }
-        return downloadProgressByKey[
-            AttachmentDownloadKey(
-                messageId: messageId,
-                attachmentId: attachmentId
-            )
-        ]
     }
 
     /// Reopens attachment work only after AuthSession has isolated the new
@@ -862,7 +835,6 @@ final class AttachmentDownloader: ObservableObject {
         let sourceRequest = forwardSources.begin(for: messageId)
         defer { _ = forwardSources.finish(sourceRequest, for: messageId) }
         activeDownloadKeys.insert(downloadKey)
-        downloadProgressByKey[downloadKey] = 0.0
         defer {
             askedDownloadKeys.remove(downloadKey)
             // `Set.remove` of an absent key still publishes; a cancel may
@@ -870,7 +842,6 @@ final class AttachmentDownloader: ObservableObject {
             if activeDownloadKeys.contains(downloadKey) {
                 activeDownloadKeys.remove(downloadKey)
             }
-            downloadProgressByKey.removeValue(forKey: downloadKey)
             let waiters = activeDownloadWaiters
                 .removeValue(forKey: downloadKey)
                 .map { Array($0.values) } ?? []
@@ -1047,8 +1018,6 @@ final class AttachmentDownloader: ObservableObject {
                 return
             }
 
-            downloadProgressByKey[downloadKey] = 0.5
-            
             // Generate file extension and paths
             // Prefer extension from original filename, fall back to MIME type mapping
             let mimeType = attachmentInfo.mimeType
@@ -1292,8 +1261,6 @@ final class AttachmentDownloader: ObservableObject {
                 }
                 return
             }
-
-            downloadProgressByKey[downloadKey] = 1.0
 
         } catch {
             if error is CancellationError || !isActive(generation) {

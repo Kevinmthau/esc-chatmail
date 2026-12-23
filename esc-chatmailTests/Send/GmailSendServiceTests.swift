@@ -1321,22 +1321,6 @@ final class GmailSendServiceTests: XCTestCase {
         }
     }
 
-    func testAttachmentSnapshot_doesNotMutateAttachmentState() {
-        let attachment = viewContext.insertTestObject(Attachment.self)
-        attachment.id = "inline-1"
-        attachment.filename = "inline.png"
-        attachment.mimeType = "image/png"
-        attachment.stateRaw = Attachment.State.downloaded.rawValue
-        attachment.contentId = "cid-inline"
-
-        let info = sendService.attachmentSnapshot(attachment)
-
-        XCTAssertEqual(attachment.state, .downloaded)
-        XCTAssertEqual(info.filename, "inline.png")
-        XCTAssertEqual(info.mimeType, "image/png")
-        XCTAssertEqual(info.contentId, "cid-inline")
-    }
-
     // MARK: - MIME Helpers
 
     private func decodedMIMEFromFirstSendCall() throws -> String {

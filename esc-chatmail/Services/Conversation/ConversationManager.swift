@@ -95,26 +95,11 @@ final class ConversationManager: Sendable {
         )
     }
 
-    /// Delegates to PersonFactory for consistent person creation.
-    /// - Throws: CoreDataError.entityCreationFailed if entity creation fails
-    func findOrCreatePerson(
-        email: String,
-        displayName: String?,
-        in context: NSManagedObjectContext
-    ) throws -> Person {
-        try PersonFactory.findOrCreate(email: email, displayName: displayName, in: context)
-    }
-
     // MARK: - Rollup Updates (delegated to ConversationRollupUpdater)
 
-    /// Updates rollup data for a conversation. Must be called from within the conversation's context queue.
-    func updateConversationRollups(for conversation: Conversation, myEmail: String) {
-        rollupUpdater.updateRollups(for: conversation, myEmail: myEmail)
-    }
-
-    /// `updateConversationRollups(for:myEmail:)` for several conversations of
-    /// `context`, reading the account's own addresses once for all of them.
-    /// Must be called from within `context`'s queue.
+    /// Updates the rollups of several conversations of `context`, reading the
+    /// account's own addresses once for all of them. Must be called from
+    /// within `context`'s queue.
     func updateConversationRollups(
         for conversations: some Sequence<Conversation>,
         in context: NSManagedObjectContext,
@@ -173,15 +158,6 @@ final class ConversationManager: Sendable {
         )
     }
 
-    /// Updates rollups for ALL conversations - expensive O(n*m) operation.
-    @MainActor
-    func updateAllConversationRollups(in context: NSManagedObjectContext) async {
-        await rollupUpdater.updateAllRollups(
-            in: context,
-            myEmail: currentUserEmail()
-        )
-    }
-
     /// Updates rollups only for conversations that were modified.
     @MainActor
     @discardableResult
@@ -205,19 +181,6 @@ final class ConversationManager: Sendable {
         in context: NSManagedObjectContext
     ) {
         rollupUpdater.applyRollupSnapshots(toConversationsWithIDs: conversationIDs, in: context)
-    }
-
-    /// Updates rollups for conversations by keyHash.
-    @MainActor
-    func updateRollupsForConversations(
-        keyHashes: Set<String>,
-        in context: NSManagedObjectContext
-    ) async {
-        await rollupUpdater.updateRollupsForConversations(
-            keyHashes: keyHashes,
-            in: context,
-            myEmail: currentUserEmail()
-        )
     }
 
     /// Repairs active conversations that have a date but no preview text: one

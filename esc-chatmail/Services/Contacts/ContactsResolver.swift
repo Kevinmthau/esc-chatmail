@@ -571,17 +571,6 @@ actor ContactsResolver: ContactsResolving, MemoryWarningHandler {
 
 extension ContactsResolver {
 
-    /// Resolves just the display name for an email, with a safe placeholder fallback.
-    public func resolveDisplayName(for email: String) async -> String {
-        let match = await lookup(email: email)
-        return PersonDisplayNameResolver.participantDisplayName(
-            email: email,
-            contactDisplayName: match?.displayName,
-            headerDisplayName: nil,
-            storedDisplayName: nil
-        ).name
-    }
-
     /// Resolves just the avatar data for an email.
     public func resolveAvatarData(for email: String) async -> Data? {
         return await lookup(email: email)?.imageData

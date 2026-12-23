@@ -258,11 +258,6 @@ actor EmailPreviewSnapshotCache: PeriodicCleanupHandler {
         )
     }
 
-    func remove(for cacheKey: String) {
-        removeIncomplete(for: cacheKey)
-        removeFiles(for: cacheKey)
-    }
-
     func clearAll() {
         removeAllIncomplete()
         FileSystemErrorHandler.removeItem(at: cacheDirectory, category: .general)

@@ -676,18 +676,6 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertFalse(sut.isRetryableError(error))
     }
 
-    // MARK: - isAuthError
-
-    func testIsAuthError_401_returnsTrue() {
-        let error = NSError(domain: "HTTP", code: 401)
-        XCTAssertTrue(sut.isAuthError(error))
-    }
-
-    func testIsAuthError_403_returnsTrue() {
-        let error = NSError(domain: "HTTP", code: 403)
-        XCTAssertTrue(sut.isAuthError(error))
-    }
-
     /// A caller cancelled while a refresh is in flight stops waiting at once, and the refresh,
     /// which other callers share, goes on: the waiter that came before the cancellation and the
     /// one that came after it, while the refresh was still held, both get its token, from one
@@ -898,16 +886,6 @@ final class TokenManagerTests: XCTestCase {
         while !(await condition()), Date() < deadline {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
-    }
-
-    func testIsAuthError_500_returnsFalse() {
-        let error = NSError(domain: "HTTP", code: 500)
-        XCTAssertFalse(sut.isAuthError(error))
-    }
-
-    func testIsAuthError_urlErrorUserAuthRequired_returnsTrue() {
-        let error = URLError(.userAuthenticationRequired)
-        XCTAssertTrue(sut.isAuthError(error))
     }
 }
 

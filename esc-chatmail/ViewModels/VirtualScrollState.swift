@@ -423,22 +423,6 @@ final class VirtualScrollState: ObservableObject {
     init(
         conversationId: String,
         configuration: VirtualScrollConfiguration = .default,
-        initialWindowPosition: InitialWindowPosition = .beginning
-    ) {
-        self.conversationId = conversationId
-        self.configuration = configuration
-        self.initialWindowPosition = initialWindowPosition
-        self.viewContext = CoreDataStack.shared.viewContext
-        self.makeBackgroundContext = { CoreDataStack.shared.newBackgroundContext() }
-        self.rowMemoWarmer = VirtualScrollState.warmRowMemos
-        self.pageLoader = VirtualScrollState.loadMessagePage
-        startObservingViewContextChanges()
-        loadInitialMessages()
-    }
-
-    init(
-        conversationId: String,
-        configuration: VirtualScrollConfiguration = .default,
         initialWindowPosition: InitialWindowPosition = .beginning,
         viewContext: NSManagedObjectContext,
         makeBackgroundContext: @escaping () -> NSManagedObjectContext,

@@ -6,7 +6,6 @@ struct LabelProcessingPhase: SyncPhase {
     typealias Input = [HistoryRecord]
     typealias Output = Void
 
-    let name = "Label Processing"
     let progressRange: ClosedRange<Double> = 0.7...0.8
 
     /// How far the phase's own progress moves between two reports: at most 20 a run, whatever

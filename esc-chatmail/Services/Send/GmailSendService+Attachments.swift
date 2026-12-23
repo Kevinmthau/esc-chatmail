@@ -50,24 +50,6 @@ extension GmailSendService {
         return inlineData
     }
 
-    /// Converts an Attachment entity to AttachmentInfo for sending.
-    /// Updates the attachment state to uploading.
-    func attachmentToInfo(_ attachment: Attachment) -> AttachmentInfo {
-        // Update attachment state to uploading (will be marked as uploaded after successful send)
-        attachment.state = .uploading
-        return attachmentSnapshot(attachment)
-    }
-
-    /// Creates a read-only attachment snapshot for MIME building without mutating local send state.
-    func attachmentSnapshot(_ attachment: Attachment) -> AttachmentInfo {
-        AttachmentInfo(
-            localURL: attachment.readableLocalURLValue,
-            filename: attachment.filenameValue,
-            mimeType: attachment.mimeTypeValue,
-            contentId: attachment.contentId
-        )
-    }
-
     /// Marks attachments as successfully uploaded.
     @MainActor
     func markAttachmentsAsUploading(references: [LocalAttachmentReference]) {

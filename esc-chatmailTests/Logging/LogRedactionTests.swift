@@ -267,7 +267,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Background/BackgroundRunJournal.swift|\"Background task \\(unredacted: task) ended \\(unredacted: outcome.rawValue)\\(unredacted: expired ? \" (expired)\" : \"\") after \\(seconds)s\",",
         "esc-chatmail/Services/Background/BackgroundTaskExpiryReport.swift|Log.warning(LogMessage(unredacted: message), category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Failed to schedule task: \\(unredacted: identifier)\", category: .background, error: error)",
-        "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for appRefresh: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for processing: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"Cannot schedule unknown task: \\(unredacted: identifier)\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"No handler for task: \\(unredacted: identifier)\", category: .background)",
@@ -276,10 +275,7 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Config/Constants.swift|Log.error(\"Missing required configuration: \\(unredacted: key)\", category: .auth)",
         "esc-chatmail/Services/Contacts/ContactsResolver.swift|Log.warning(\"Contacts authorization failed for \\(unredacted: operation): \\(error: error)\", category: .general)",
         "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.error(\"Core Data save error in \\(unredacted: caller): \\(error: error)\", category: .coreData)",
-        "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.error(\"Core Data save error in \\(unredacted: caller): \\(error: error)\", category: .coreData)",
         "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.error(\"Core Data save failed: \\(unredacted: line)\", category: .coreData)",
-        "esc-chatmail/Services/CoreData/CoreDataStack+Background.swift|Log.error(\"Background operation failed in \\(unredacted: caller)\", category: .coreData, error: error)",
-        "esc-chatmail/Services/CoreData/CoreDataStack+Background.swift|Log.error(\"Store not loaded in \\(unredacted: caller)\", category: .coreData, error: error)",
         "esc-chatmail/Services/CoreData/NSManagedObjectContext+Perform.swift|Log.error(\"Core Data save failed in \\(unredacted: caller)\", category: .coreData, error: error)",
         "esc-chatmail/Services/CoreData/NSManagedObjectContext+Perform.swift|Log.error(\"Failed to save: \\(unredacted: operation)\", category: category, error: error)",
         "esc-chatmail/Services/DatabaseMaintenance/DatabaseMaintenanceService+SQLite.swift|Log.error(LogMessage(unredacted: failureMessage), category: .coreData, error: error)",
@@ -325,8 +321,8 @@ final class LogRedactionTests: XCTestCase {
     /// attachment's is its Gmail ID. A raw `\(path)` no longer compiles in a warning; this
     /// keeps the two files off `unredacted:` for a name too.
     ///
-    /// Revert-check: put `FileSystemErrorHandler.createDirectory(atPath:)`'s warning back
-    /// on `\(unredacted: path)` and this fails.
+    /// Revert-check: put `FileSystemErrorHandler.createDirectory(at:)`'s warning back
+    /// on `\(unredacted: url.path)` and this fails.
     func testFileOperationWarnings_nameFilesOnlyByHash() throws {
         let files = [
             "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift",
@@ -345,7 +341,7 @@ final class LogRedactionTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(warnings, 9, "Every warning of the two files was read")
+        XCTAssertEqual(warnings, 5, "Every warning of the two files was read")
     }
 
     /// Revert-check: fails if `logStatements` reads one line at a time again (the value on
@@ -553,11 +549,9 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/CoreData/CoreDataRecoveryHandler.swift|Log.info(\"Created backup before store reset: \\(backupURL.path)\", category: .coreData)",
         "esc-chatmail/Services/CoreData/CoreDataSaveOperations.swift|Log.debug(\"  - Detail: \\(detailedError.localizedDescription)\", category: .coreData)",
         "esc-chatmail/Services/EmailDOM/ParsedEmail.swift|Log.diagnostic( .htmlPreview, level: .debug, \"ParsedEmailProvider event=parse-failure message=\\(key.messageId) sourceSignature=\\(key.sourceSignature) duration=\\(String(format: \"%.3f\", duration))s failures=\\(parseFailureCount)\", category: .ui )",
-        "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to get file size for \\(url.lastPathComponent)\", category: category)",
         "esc-chatmail/Services/ErrorHandling/FileSystemErrorHandler.swift|Log.debug(\"Failed to list contents of \\(url.lastPathComponent)\", category: category)",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): no canonical content\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/CanonicalEmailContentLoader.swift|Log.diagnostic( .htmlPreview, level: .info, \"CanonicalEmailContentLoader message \\(messageId): sourceKind=\\(content.sourceKind.rawValue) sourceLocation=\\(content.sourceLocation.rawValue) hasHTML=\\(content.hasHTMLSource)\", category: .ui )",
-        "esc-chatmail/Services/HTMLContent/HTMLContentHandler.swift|Log.debug(\"Failed to read creation date for \\(fileURL.lastPathComponent)\", category: .general)",
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+SourcePreparation.swift|Log.debug( \"Warmed attachment-style remote image fallback for message \\(messageId)\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+SourcePreparation.swift|Log.debug( \"wrappedHTMLIfMeaningful: original quality fallback for \\(messageId): \\(evaluation.summary)\", category: .ui )",
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader+SourcePreparation.swift|Log.debug(\"wrappedHTMLIfMeaningful: original preferHTML content not meaningful for \\(messageId) (len=\\(safeHTML.count))\", category: .ui)",

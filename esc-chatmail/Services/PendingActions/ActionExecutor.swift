@@ -149,7 +149,6 @@ enum PendingActionError: LocalizedError {
     case invalidActionType
     case missingMessageId
     case missingMessageIds
-    case missingConversationId
 
     var errorDescription: String? {
         switch self {
@@ -159,8 +158,6 @@ enum PendingActionError: LocalizedError {
             return "Message ID is required for this action"
         case .missingMessageIds:
             return "Message IDs are required for this action"
-        case .missingConversationId:
-            return "Conversation ID is required for this action"
         }
     }
 }

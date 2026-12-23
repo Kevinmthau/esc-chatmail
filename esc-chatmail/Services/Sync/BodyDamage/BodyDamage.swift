@@ -20,11 +20,6 @@ enum BodyDamage {
     static let replacementCharacter = "\u{FFFD}"
     static let escape = "\u{1B}"
 
-    static func isDamaged(_ text: String?) -> Bool {
-        guard let text else { return false }
-        return text.contains(replacementCharacter) || text.contains(escape)
-    }
-
     /// Rows whose `bodyText` or `cleanedSnippet` holds a mark. `CONTAINS` with no options is a
     /// plain substring match on SQLite, which a control character and U+FFFD pass through
     /// unchanged (`BodyDamageScanTests` runs it on a SQLite store).

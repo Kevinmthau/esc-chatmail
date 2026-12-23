@@ -89,7 +89,6 @@ final class ChatViewModelHeaderParticipantsTests: XCTestCase {
     }
 
     private struct PhotoContact: ContactsResolving {
-        func ensureAuthorization() async throws {}
         func lookup(email: String) async -> ContactMatch? {
             ContactMatch(displayName: "Ada Lovelace", email: email, imageData: Data([1]), contactIdentifier: "ada")
         }

@@ -12,8 +12,6 @@ actor SuspendingContactsResolving: ContactsResolving {
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
     private var lookupCount = 0
 
-    func ensureAuthorization() async throws {}
-
     func lookup(email: String) async -> ContactMatch? {
         lookupCount += 1
         guard lookupCount == 1 else { return nil }

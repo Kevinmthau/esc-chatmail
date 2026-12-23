@@ -37,9 +37,6 @@ protocol GmailAPIClientProtocol: AnyObject, Sendable {
     /// Batch modifies multiple messages.
     func batchModify(ids: [String], addLabelIds: [String]?, removeLabelIds: [String]?) async throws
 
-    /// Archives messages by removing the INBOX label.
-    func archiveMessages(ids: [String]) async throws
-
     /// Sends one message: `mimeData` is its RFC 822 bytes, not base64.
     func sendMessage(
         mimeData: Data,

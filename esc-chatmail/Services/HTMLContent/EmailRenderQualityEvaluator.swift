@@ -13,7 +13,6 @@ struct EmailRenderQualityEvaluation: Sendable {
 
     let presentation: Presentation
     let fallbackText: String?
-    let shouldOfferRawHTML: Bool
     let summary: String
 }
 
@@ -328,7 +327,6 @@ private extension EmailRenderQualityEvaluation {
         Self(
             presentation: .html,
             fallbackText: nil,
-            shouldOfferRawHTML: false,
             summary: summary
         )
     }
@@ -337,7 +335,6 @@ private extension EmailRenderQualityEvaluation {
         Self(
             presentation: .nativePlainText,
             fallbackText: text,
-            shouldOfferRawHTML: true,
             summary: summary
         )
     }

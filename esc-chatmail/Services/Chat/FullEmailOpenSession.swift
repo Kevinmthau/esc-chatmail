@@ -23,10 +23,6 @@ struct FullEmailPlaceholder: Equatable, Sendable {
         date: nil
     )
 
-    var senderDisplayText: String {
-        senderName ?? senderEmail ?? "Unknown Sender"
-    }
-
     init(message: Message) {
         self.messageId = message.id
         self.subject = Self.normalizedSingleLine(message.subject) ?? "No Subject"
@@ -294,11 +290,6 @@ final class FullEmailOpenSession: ObservableObject, Identifiable {
         senderEmail: nil,
         subject: nil
     )
-
-    var hasImmediateVisualSurface: Bool {
-        !isInvalidatedForAccountTransition
-            && (initialArtifact != nil || !immediatePlaceholder.subject.isEmpty)
-    }
 
     var loadRequest: OriginalEmailLoadRequest {
         guard let message else {

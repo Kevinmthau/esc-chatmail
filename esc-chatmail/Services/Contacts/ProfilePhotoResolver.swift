@@ -378,19 +378,6 @@ struct ProfilePhoto: Equatable {
     let source: Source
     let imageData: Data?
     let url: String?
-
-    /// Returns PlatformImage from either imageData or by loading from URL
-    func loadImage() async -> PlatformImage? {
-        if let data = imageData {
-            return PlatformImage(data: data)
-        }
-
-        if let urlString = url {
-            return await RemoteImageFetcher.shared.image(from: urlString)
-        }
-
-        return nil
-    }
 }
 
 /// Internal (not private) and NSObject-backed so tests can construct the

@@ -25,7 +25,7 @@ enum PlatformImageRenderer {
         guard let image = UIGraphicsGetImageFromCurrentImageContext() else { return nil }
         return image.jpegData(compressionQuality: compressionQuality)
         #else
-        guard let context = bitmapContext(pixelSize: pixelSize, isOpaque: true) else { return nil }
+        guard let context = bitmapContext(pixelSize: pixelSize) else { return nil }
         // A Core Graphics bitmap starts at the bottom left; flip it to match UIKit.
         context.translateBy(x: 0, y: CGFloat(context.height))
         context.scaleBy(x: 1, y: -1)
@@ -36,7 +36,7 @@ enum PlatformImageRenderer {
 
     #if !canImport(UIKit)
     /// An 8-bit sRGB bitmap covering `pixelSize`, rounded up to whole pixels as UIKit's renderers do.
-    private static func bitmapContext(pixelSize: CGSize, isOpaque: Bool) -> CGContext? {
+    private static func bitmapContext(pixelSize: CGSize) -> CGContext? {
         guard pixelSize.width.isFinite, pixelSize.height.isFinite else { return nil }
         let width = Int(pixelSize.width.rounded(.up))
         let height = Int(pixelSize.height.rounded(.up))
@@ -44,7 +44,6 @@ enum PlatformImageRenderer {
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
             return nil
         }
-        let alphaInfo: CGImageAlphaInfo = isOpaque ? .noneSkipLast : .premultipliedLast
         return CGContext(
             data: nil,
             width: width,
@@ -52,7 +51,7 @@ enum PlatformImageRenderer {
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: colorSpace,
-            bitmapInfo: alphaInfo.rawValue
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
         )
     }
 

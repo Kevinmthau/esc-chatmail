@@ -788,7 +788,6 @@ private struct VerdictEquivalenceNoRecoveryService: HTMLContentRecovering {
 }
 
 private struct VerdictEquivalenceNoContactsResolver: ContactsResolving {
-    func ensureAuthorization() async throws {}
 
     func lookup(email: String) async -> ContactMatch? {
         nil

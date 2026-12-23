@@ -29,9 +29,7 @@ final class Dependencies: ObservableObject {
     // MARK: - Foundational Layer (no dependencies on other services)
 
     let coreDataStack: CoreDataStack
-    let keychainService: KeychainServiceProtocol
     let telemetryClient: any TelemetryClient
-    let remoteConfigProvider: any RemoteConfigProvider
 
     // MARK: - Security Layer
 
@@ -53,17 +51,10 @@ final class Dependencies: ObservableObject {
     // MARK: - Actor-based Services
     // Actors stored as let properties for injection, accessed via nonisolated getters
 
-    private let _attachmentCache: AttachmentCacheActor
     private let _pendingActionsManager: PendingActionsManager
     private let _syncFailureTracker: SyncFailureTracker
     private let _profilePhotoResolver: ProfilePhotoResolver
     private let _htmlContentRecoveryService: HTMLContentRecoveryService
-
-    /// Returns the AttachmentCacheActor instance.
-    /// Use `await` when calling methods on this actor.
-    nonisolated var attachmentCache: AttachmentCacheActor {
-        _attachmentCache
-    }
 
     /// Returns the PendingActionsManager actor instance.
     /// Use `await` when calling methods on this actor.
@@ -118,11 +109,6 @@ final class Dependencies: ObservableObject {
     /// Main thread Core Data context for UI operations
     var viewContext: NSManagedObjectContext {
         coreDataStack.viewContext
-    }
-
-    /// Creates a new background context for heavy operations
-    func newBackgroundContext() -> NSManagedObjectContext {
-        coreDataStack.newBackgroundContext()
     }
 
     // MARK: - Service Factories
@@ -206,10 +192,6 @@ final class Dependencies: ObservableObject {
         ConversationFilterService(contactsService: makeContactsService())
     }
 
-    func makeChatContactManager() -> ChatContactManager {
-        ChatContactManager()
-    }
-
     func makeStorageDependencies() -> StorageDependencies {
         StorageDependencies(
             viewContext: viewContext,
@@ -232,12 +214,6 @@ final class Dependencies: ObservableObject {
             },
             makeOutboundMessageCoordinator: { [self] in
                 makeOutboundMessageCoordinator()
-            },
-            makeOutboundReplyContextBuilder: { [self] in
-                makeOutboundReplyContextBuilder()
-            },
-            makeComposeForwardModeContextBuilder: { [self] in
-                makeComposeForwardModeContextBuilder()
             },
             makeOutboundAttachmentContextBuilder: { [self] in
                 makeOutboundAttachmentContextBuilder()
@@ -362,23 +338,12 @@ final class Dependencies: ObservableObject {
         MessageFormatBuilder(authSession: authSession)
     }
 
-    func makeMessageBubbleLoader() -> MessageBubbleLoader {
-        MessageBubbleLoader(
-            contactsResolver: contactsResolver,
-            htmlContentHandler: htmlContentHandler,
-            htmlContentRecoveryService: htmlContentRecoveryService
-        )
-    }
-
     // MARK: - Initialization
 
     /// Production initializer - uses all shared singleton instances.
     /// This is the default used by `.shared` and production code.
     convenience init() {
-        self.init(
-            coreDataStack: CoreDataStack.shared,
-            keychainService: KeychainService.shared
-        )
+        self.init(coreDataStack: CoreDataStack.shared)
     }
 
     /// Testing initializer - accepts custom implementations for all dependencies.
@@ -388,7 +353,6 @@ final class Dependencies: ObservableObject {
     /// let mockCoreData = MockCoreDataStack()
     /// let deps = Dependencies(
     ///     coreDataStack: mockCoreData,
-    ///     keychainService: MockKeychainService(),
     ///     // ... other mocks
     /// )
     /// let composeDependencies = deps.makeComposeDependencies()
@@ -396,15 +360,12 @@ final class Dependencies: ObservableObject {
     /// ```
     init(
         coreDataStack: CoreDataStack = CoreDataStack.shared,
-        keychainService: KeychainServiceProtocol = KeychainService.shared,
         telemetryClient: (any TelemetryClient)? = nil,
-        remoteConfigProvider: (any RemoteConfigProvider)? = nil,
         authSession: AuthSession? = nil,
         tokenManager: TokenManagerProtocol? = nil,
         gmailAPIClient: GmailAPIClient? = nil,
         personCache: PersonCache = PersonCache.shared,
         contactsResolver: (any ContactsResolving)? = nil,
-        attachmentCache: AttachmentCacheActor = AttachmentCacheActor.shared,
         pendingActionsManager: PendingActionsManager = PendingActionsManager.shared,
         syncFailureTracker: SyncFailureTracker = .shared,
         profilePhotoResolver: ProfilePhotoResolver = .shared,
@@ -428,16 +389,13 @@ final class Dependencies: ObservableObject {
         let resolvedAttachmentDownloader = attachmentDownloader ?? AttachmentDownloader.shared
 
         self.coreDataStack = coreDataStack
-        self.keychainService = keychainService
         self.telemetryClient = telemetryClient ?? NoopTelemetryClient.shared
-        self.remoteConfigProvider = remoteConfigProvider ?? StaticRemoteConfigProvider.shared
         self.authSession = resolvedAuthSession
         self.tokenManager = resolvedTokenManager
         self.gmailAPIClient = resolvedGmailAPIClient
         self.personCache = personCache
         self.contactsResolver = resolvedContactsResolver
         self.htmlContentHandler = htmlContentHandler
-        self._attachmentCache = attachmentCache
         self._pendingActionsManager = pendingActionsManager
         self._syncFailureTracker = syncFailureTracker
         self._profilePhotoResolver = profilePhotoResolver

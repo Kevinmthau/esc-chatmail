@@ -96,11 +96,6 @@ extension EmailPreviewSnapshotRendering {
 protocol EmailPreviewSnapshotRenderScheduling: AnyObject {
     func render(
         request: EmailPreviewSnapshotRequest,
-        operation: @escaping @MainActor () async throws -> EmailPreviewSnapshotResult
-    ) async throws -> EmailPreviewSnapshotResult
-
-    func render(
-        request: EmailPreviewSnapshotRequest,
         expectedAccountGeneration: EmailPreviewSnapshotRenderAccountGeneration?,
         operation: @escaping @MainActor () async throws -> EmailPreviewSnapshotResult
     ) async throws -> EmailPreviewSnapshotResult

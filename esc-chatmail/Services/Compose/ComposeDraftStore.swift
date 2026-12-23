@@ -281,13 +281,4 @@ final class ComposeSheetDirectory {
         isTerminating = true
         presented?.saveDraftForTermination()
     }
-
-    #if DEBUG
-    /// Tests only: a fresh process's state.
-    func resetForTesting() {
-        askedMailboxMounts = []
-        isTerminating = false
-        presented = nil
-    }
-    #endif
 }

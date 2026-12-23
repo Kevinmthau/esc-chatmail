@@ -1,9 +1,9 @@
 import XCTest
 @testable import esc_chatmail
 
-/// Characterization tests for `InFlightRequestManager` and its throwing variant.
+/// Characterization tests for `InFlightRequestManager`.
 ///
-/// This actor is the request-deduplication + failure-tracking primitive the
+/// This actor is the request-deduplication primitive the
 /// image / attachment caches rely on, so its contract needs to be pinned before
 /// the image-cache consolidation work touches those callers.
 ///
@@ -84,131 +84,9 @@ final class InFlightRequestManagerTests: XCTestCase {
         let count = await runCount.value
         XCTAssertEqual(count, 2)
     }
-
-    // MARK: - Failure tracking
-
-    func testNilResult_marksKeyAsFailed() async {
-        let manager = InFlightRequestManager<String, Int>()
-
-        _ = await manager.deduplicated(key: "k") { nil }
-
-        let failed = await manager.hasFailed("k")
-        XCTAssertTrue(failed)
-    }
-
-    func testSuccessAfterFailure_clearsFailure() async {
-        let manager = InFlightRequestManager<String, Int>()
-
-        _ = await manager.deduplicated(key: "k") { nil }
-        _ = await manager.deduplicated(key: "k") { 1 }
-
-        let failed = await manager.hasFailed("k")
-        XCTAssertFalse(failed)
-    }
-
-    func testDeduplicatedWithFailureTracking_skipsPreviouslyFailedKey() async {
-        let manager = InFlightRequestManager<String, Int>()
-        let runCount = AsyncCounter()
-
-        _ = await manager.deduplicated(key: "k") { nil } // mark failed
-
-        let result = await manager.deduplicatedWithFailureTracking(key: "k", skipIfFailed: true) {
-            await runCount.increment() // must NOT run
-            return 99
-        }
-
-        XCTAssertNil(result)
-        let count = await runCount.value
-        XCTAssertEqual(count, 0, "operation must be skipped for a previously-failed key")
-    }
-
-    func testDeduplicatedWithFailureTracking_runsWhenSkipDisabled() async {
-        let manager = InFlightRequestManager<String, Int>()
-        let runCount = AsyncCounter()
-
-        _ = await manager.deduplicated(key: "k") { nil } // mark failed
-
-        let result = await manager.deduplicatedWithFailureTracking(key: "k", skipIfFailed: false) {
-            await runCount.increment()
-            return 99
-        }
-
-        XCTAssertEqual(result, 99)
-        let count = await runCount.value
-        XCTAssertEqual(count, 1)
-    }
-
-    func testClearFailedKeys_allowsRetry() async {
-        let manager = InFlightRequestManager<String, Int>()
-        _ = await manager.deduplicated(key: "k") { nil }
-
-        await manager.clearFailedKeys()
-
-        let failed = await manager.hasFailed("k")
-        XCTAssertFalse(failed)
-    }
-
-    func testClearFailure_forSpecificKeyOnly() async {
-        let manager = InFlightRequestManager<String, Int>()
-        _ = await manager.deduplicated(key: "a") { nil }
-        _ = await manager.deduplicated(key: "b") { nil }
-
-        await manager.clearFailure(for: "a")
-
-        let aFailed = await manager.hasFailed("a")
-        let bFailed = await manager.hasFailed("b")
-        XCTAssertFalse(aFailed)
-        XCTAssertTrue(bFailed)
-    }
-
-    func testFailedKeySet_isBoundedByMaxFailedKeys() async {
-        let manager = InFlightRequestManager<String, Int>(maxFailedKeys: 2)
-
-        _ = await manager.deduplicated(key: "a") { nil }
-        _ = await manager.deduplicated(key: "b") { nil }
-        _ = await manager.deduplicated(key: "c") { nil }
-
-        // Inserting a 3rd distinct failure past the cap of 2 must evict one, so
-        // exactly two of the three keys remain tracked as failed.
-        var stillFailed = 0
-        for key in ["a", "b", "c"] where await manager.hasFailed(key) {
-            stillFailed += 1
-        }
-        XCTAssertEqual(stillFailed, 2)
-    }
-
-    // MARK: - Throwing variant
-
-    func testThrowingVariant_success_returnsValueAndClearsInFlight() async throws {
-        let manager = ThrowingInFlightRequestManager<String, Int>()
-
-        let value = try await manager.deduplicated(key: "k") { 5 }
-
-        XCTAssertEqual(value, 5)
-        let count = await manager.inFlightCount()
-        XCTAssertEqual(count, 0)
-    }
-
-    func testThrowingVariant_propagatesError() async {
-        let manager = ThrowingInFlightRequestManager<String, Int>()
-
-        do {
-            _ = try await manager.deduplicated(key: "k") { throw SampleError.boom }
-            XCTFail("expected the operation's error to propagate")
-        } catch {
-            XCTAssertEqual(error as? SampleError, .boom)
-        }
-
-        let count = await manager.inFlightCount()
-        XCTAssertEqual(count, 0)
-    }
 }
 
 // MARK: - Test Helpers
-
-private enum SampleError: Error, Equatable {
-    case boom
-}
 
 /// Minimal async-safe counter for asserting how many times an operation ran.
 private actor AsyncCounter {

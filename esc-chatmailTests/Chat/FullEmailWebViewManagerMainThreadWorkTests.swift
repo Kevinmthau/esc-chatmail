@@ -38,7 +38,7 @@ final class FullEmailWebViewManagerMainThreadWorkTests: XCTestCase {
     /// the main thread between them.
     ///
     /// Revert-check: building `checkout`'s key from `wrappedHTML` again
-    /// (`FullEmailWebViewPreRenderKey.make(…, wrappedHTML: wrappedHTML, …)`), or giving
+    /// (`htmlFingerprint: ReaderContentFingerprint.make(wrappedHTML)`), or giving
     /// `FullEmailOpenPayload.artifact` no `bodyFingerprint`, fails this.
     func testOpenAndCheckoutOfAWarmedEmail_hashAndScanNothingOnTheMainThread() async throws {
         let fixture = FullEmailWebViewPoolFixture()
@@ -91,22 +91,6 @@ final class FullEmailWebViewManagerMainThreadWorkTests: XCTestCase {
         XCTAssertEqual(
             prepared.artifact.inlineAttachmentAvailabilitySignature,
             cold.inlineAttachmentAvailabilitySignature
-        )
-    }
-
-    /// The one fingerprint stands in for the key's own: a key made from the HTML equals one made
-    /// from its fingerprint.
-    func testKeysFromTheFingerprint_equalKeysFromTheHTML() {
-        let html = "<html><body>Same</body></html>"
-        let fingerprint = ReaderContentFingerprint.make(html)
-
-        XCTAssertEqual(
-            FullEmailWebViewPreRenderKey.make(
-                messageId: "m", sourceSignature: "s", wrappedHTML: html, cidAvailabilityFingerprint: "c", width: 390
-            ),
-            FullEmailWebViewPreRenderKey.make(
-                messageId: "m", sourceSignature: "s", htmlFingerprint: fingerprint, cidAvailabilityFingerprint: "c", width: 390
-            )
         )
     }
 

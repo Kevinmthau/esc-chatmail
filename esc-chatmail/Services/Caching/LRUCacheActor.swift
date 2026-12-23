@@ -2,7 +2,7 @@ import Foundation
 
 /// A generic LRU (Least Recently Used) cache implemented as an actor for thread safety.
 /// Supports configurable capacity, optional TTL, and automatic eviction.
-actor LRUCacheActor<Key: Hashable & Sendable, Value: Sendable>: CacheProtocol {
+actor LRUCacheActor<Key: Hashable & Sendable, Value: Sendable> {
 
     // MARK: - Cache Entry
 
@@ -46,7 +46,7 @@ actor LRUCacheActor<Key: Hashable & Sendable, Value: Sendable>: CacheProtocol {
         self.config = config
     }
 
-    // MARK: - CacheProtocol Implementation
+    // MARK: - Core API
 
     func get(_ key: Key) async -> Value? {
         guard var entry = storage[key] else {
@@ -84,11 +84,6 @@ actor LRUCacheActor<Key: Hashable & Sendable, Value: Sendable>: CacheProtocol {
         storage.removeAll()
         storedBytes = 0
         stats.currentItemCount = 0
-    }
-
-    func prefetch(_ keys: [Key]) async {
-        // Default implementation does nothing
-        // Subclasses can override to implement prefetching logic
     }
 
     // MARK: - Extended API
@@ -132,27 +127,6 @@ actor LRUCacheActor<Key: Hashable & Sendable, Value: Sendable>: CacheProtocol {
     /// Returns all keys currently in the cache
     func allKeys() -> [Key] {
         Array(storage.keys)
-    }
-
-    /// Removes expired entries based on TTL
-    func cleanupExpired() {
-        guard let ttl = config.ttlSeconds else { return }
-
-        let now = Date()
-        var keysToRemove: [Key] = []
-
-        for (key, entry) in storage {
-            if now.timeIntervalSince(entry.createdAt) > ttl {
-                keysToRemove.append(key)
-            }
-        }
-
-        for key in keysToRemove {
-            removeEntry(forKey: key)
-            stats.recordEviction()
-        }
-
-        stats.currentItemCount = storage.count
     }
 
     // MARK: - Private Helpers

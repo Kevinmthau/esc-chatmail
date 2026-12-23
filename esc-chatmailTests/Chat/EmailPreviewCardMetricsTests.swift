@@ -108,7 +108,6 @@ final class EmailPreviewCardMetricsTests: XCTestCase {
     /// `.mac` for `.standard` makes the first fail.
     func testBubbleStyles_nameTheirCardsMetrics() {
         XCTAssertEqual(MessageBubbleStyle.standard.previewCardMetrics, .iOS)
-        XCTAssertEqual(MessageBubbleStyle.compact.previewCardMetrics, .iOS)
         XCTAssertEqual(MessageBubbleStyle.mac.previewCardMetrics, .mac)
     }
 

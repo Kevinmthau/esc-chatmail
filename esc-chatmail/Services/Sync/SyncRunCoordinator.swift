@@ -9,15 +9,6 @@ enum SyncRunKind: String, Sendable, Equatable {
     /// A chat composer's draft save written off the main actor, leased so that account
     /// teardown waits for it (`ChatViewModel.saveReplyDraftWithoutCleanupInterleaving`).
     case replyDraft
-
-    var isForeground: Bool {
-        switch self {
-        case .foregroundInitial, .foregroundIncremental:
-            return true
-        case .background, .pendingActions, .maintenance, .replyDraft:
-            return false
-        }
-    }
 }
 
 struct SyncRun: Sendable, Equatable {
@@ -272,16 +263,6 @@ actor SyncRunCoordinator {
         activeRun = nil
         resumeBoundaryDrainWaitersIfDrained()
         resumeIdleWaitersIfAvailable()
-    }
-
-    @discardableResult
-    func cancelForegroundRun() -> Bool {
-        guard let activeRun, activeRun.run.kind.isForeground else {
-            return false
-        }
-
-        activeRun.task?.cancel()
-        return true
     }
 
     func waitUntilIdle() async {

@@ -962,10 +962,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
     }
 
     // Test seams.
-    var trackedMessageIdsForTesting: Set<String> {
-        Set(entries.keys).union(preparedPayloads.messageIds)
-    }
-
     func hasPreparedPayloadForTesting(messageId: String) -> Bool {
         preparedPayloads.entry(for: messageId) != nil
     }
@@ -1006,13 +1002,6 @@ final class FullEmailWebViewManager: FullEmailOpening, FullEmailWebViewAdopting 
 
     func finishWarmOperationForTesting(_ id: UUID) {
         finishWarmOperation(id)
-    }
-
-    /// Awaits every `prewarmOnOpen` task in flight.
-    func waitForPrewarmTasksForTesting() async {
-        for task in Array(prewarmTasks.values) {
-            await task.value
-        }
     }
 }
 

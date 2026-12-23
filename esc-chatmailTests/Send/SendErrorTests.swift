@@ -6,12 +6,6 @@ final class SendErrorTests: XCTestCase {
 
     // MARK: - SendError Description Tests
 
-    func testSendError_invalidMimeData_hasDescription() {
-        let error = GmailSendService.SendError.invalidMimeData
-        XCTAssertNotNil(error.errorDescription)
-        XCTAssertFalse(error.errorDescription!.isEmpty)
-    }
-
     func testSendError_apiError_includesMessage() {
         let message = "Rate limit exceeded"
         let error = GmailSendService.SendError.apiError(message)
@@ -76,7 +70,6 @@ final class SendErrorTests: XCTestCase {
 
     func testSendError_conformsToLocalizedError() {
         let errors: [GmailSendService.SendError] = [
-            .invalidMimeData,
             .apiError("test"),
             .authenticationFailed,
             .optimisticCreationFailed,

@@ -66,7 +66,6 @@ final class ChatComposerState: ObservableObject {
     /// autosave and target changes for that window, not typing, and defers
     /// Archive and Report Spam to its end (`ChatConversationExitActionPolicy`).
     @Published private(set) var isSending = false
-    private var discardsAttachmentsWhenSendFinishes = false
 
     init(
         replyText: String = "",
@@ -171,18 +170,6 @@ final class ChatComposerState: ObservableObject {
 
     func finishSending() {
         isSending = false
-        if discardsAttachmentsWhenSendFinishes {
-            discardsAttachmentsWhenSendFinishes = false
-            discardUnsentAttachments()
-        }
-    }
-
-    func requestUnsentAttachmentDiscard() {
-        guard isSending else {
-            discardUnsentAttachments()
-            return
-        }
-        discardsAttachmentsWhenSendFinishes = true
     }
 
     func discardUnsentAttachments() {
@@ -583,38 +570,10 @@ final class ChatViewModel: ObservableObject {
         return try? viewContext.fetch(request).first
     }
 
-    func toggleMessageRead(_ message: Message) {
-        let messageID = message.objectID
-        taskManager.run("toggleRead-\(messageID)") { [weak self] in
-            guard let self = self else { return }
-            if message.isUnread {
-                await messageActions.markAsRead(message: message)
-            } else {
-                await messageActions.markAsUnread(message: message)
-            }
-        }
-    }
-
-    func archiveMessage(_ message: Message) {
-        let messageID = message.objectID
-        taskManager.run("archiveMessage-\(messageID)") { [weak self] in
-            guard let self = self else { return }
-            await messageActions.archive(message: message)
-        }
-    }
-
     func archiveConversation() {
         taskManager.run("archiveConversation") { [weak self] in
             guard let self = self else { return }
             await messageActions.archiveConversation(conversation: conversation)
-        }
-    }
-
-    func starMessage(_ message: Message) {
-        let messageID = message.objectID
-        taskManager.run("starMessage-\(messageID)") { [weak self] in
-            guard let self = self else { return }
-            await messageActions.star(message: message)
         }
     }
 
@@ -816,10 +775,6 @@ final class ChatViewModel: ObservableObject {
         request.includesPendingChanges = true
         let candidates = (try? viewContext.fetch(request)) ?? []
         return candidates.first { isValidReplyTarget($0) }
-    }
-
-    func discardUnsentReplyAttachments() {
-        composerState.requestUnsentAttachmentDiscard()
     }
 
     /// Keeps the reply target anchored to this conversation as rows change.
@@ -2345,8 +2300,7 @@ final class ChatViewModel: ObservableObject {
                 sendErrorAlert = ChatSendErrorAlert(title: "Draft Still Saving", message: "Wait a moment for the draft to save, then choose Edit and resend again.")
                 return false
             }
-            let (snapshot, attachments) = try draftStore.recover(message, conversation: conversation,
-                                                               currentUserEmail: authSession.userEmail ?? "")
+            let (snapshot, attachments) = try draftStore.recover(message, conversation: conversation)
             replyText = snapshot.text
             // The saved envelope now owns the destination. Do not retain a
             // previously selected message as a hidden follow-up reply target.

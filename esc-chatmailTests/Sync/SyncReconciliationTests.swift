@@ -180,7 +180,6 @@ final class SyncReconciliationTests: XCTestCase {
 
         _ = await sut.reconcileLabelStatesWithDiagnostics(
             in: stack.newBackgroundContext(),
-            labelIds: [],
             modificationTransaction: nil
         )
 
@@ -651,7 +650,7 @@ final class SyncReconciliationTests: XCTestCase {
         }
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
         let context = stack.newBackgroundContext()
-        let first = await sut.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        let first = await sut.reconcileLabelStatesWithDiagnostics(in: context, modificationTransaction: nil)
         XCTAssertEqual(first.outcome, .completed)
         XCTAssertEqual(mockAPI.listMessagesCallCount, 3)
         XCTAssertEqual(mockAPI.getMessageCallCount, 0)
@@ -662,7 +661,7 @@ final class SyncReconciliationTests: XCTestCase {
             let listed = query.hasPrefix("in:inbox ") ? [ids[0]] : []
             return MessagesListResponse(messages: listed.map { MessageListItem(id: $0, threadId: "t-\($0)") }, nextPageToken: nil, resultSizeEstimate: listed.count)
         }
-        let second = await sut.reconcileLabelStatesWithDiagnostics(in: context, labelIds: [], modificationTransaction: nil)
+        let second = await sut.reconcileLabelStatesWithDiagnostics(in: context, modificationTransaction: nil)
         XCTAssertEqual(second.outcome, .completed)
         XCTAssertEqual(mockAPI.getMessageCalledIds, [ids[0]])
         XCTAssertEqual(mockAPI.getMessageCalledFormats, ["minimal"])
@@ -684,7 +683,7 @@ final class SyncReconciliationTests: XCTestCase {
             }
             let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
             let result = try await sut.reconcileLabelStatesThrowing(
-                in: stack.newBackgroundContext(), labelIds: [], modificationTransaction: nil
+                in: stack.newBackgroundContext(), modificationTransaction: nil
             )
             XCTAssertEqual(result.outcome, .incomplete, prefix)
             XCTAssertEqual(api.getMessageCallCount, 0, prefix)
@@ -701,7 +700,7 @@ final class SyncReconciliationTests: XCTestCase {
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
         do {
             _ = try await sut.reconcileLabelStatesThrowing(
-                in: stack.newBackgroundContext(), labelIds: [], modificationTransaction: nil
+                in: stack.newBackgroundContext(), modificationTransaction: nil
             )
             XCTFail("The account failed in another concurrent listing")
         } catch APIError.authenticationError {
@@ -720,7 +719,7 @@ final class SyncReconciliationTests: XCTestCase {
         try seed.save()
         let context = stack.newBackgroundContext()
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
-        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, modificationTransaction: nil)
         XCTAssertEqual(result.outcome, .completed)
         XCTAssertEqual(result.diagnostics.skippedChecks, 2)
         XCTAssertEqual(Set(api.getMessageCalledIds), Set(ids))
@@ -745,7 +744,7 @@ final class SyncReconciliationTests: XCTestCase {
             return GmailMessageBuilder().withId(id).withLabels(["INBOX", "UNREAD"]).build()
         }
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
-        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, modificationTransaction: nil)
         XCTAssertEqual(api.getMessageCalledIds, [id])
         XCTAssertEqual(result.diagnostics.skippedChecks, 1)
         let flags = try await context.perform {
@@ -769,7 +768,7 @@ final class SyncReconciliationTests: XCTestCase {
             latest.setSystemLabel(.inbox, present: true)
         }
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
-        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, modificationTransaction: nil)
         XCTAssertEqual(result.outcome, .completed)
         XCTAssertEqual(api.getMessageCallCount, 0)
     }
@@ -781,7 +780,7 @@ final class SyncReconciliationTests: XCTestCase {
             failingEntityName: "Message", coordinator: stack.persistentContainer.persistentStoreCoordinator
         )
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
-        let result = try await sut.reconcileLabelStatesThrowing(in: failing, labelIds: [], modificationTransaction: nil)
+        let result = try await sut.reconcileLabelStatesThrowing(in: failing, modificationTransaction: nil)
         XCTAssertEqual(result.outcome, .incomplete)
         XCTAssertEqual(api.getMessageCallCount, 0)
     }
@@ -794,7 +793,7 @@ final class SyncReconciliationTests: XCTestCase {
             managedObjectModel: stack.persistentContainer.managedObjectModel
         )
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
-        let result = try await sut.reconcileLabelStatesThrowing(in: detached, labelIds: [], modificationTransaction: nil)
+        let result = try await sut.reconcileLabelStatesThrowing(in: detached, modificationTransaction: nil)
         XCTAssertEqual(result.outcome, .incomplete)
         XCTAssertEqual(api.getMessageCallCount, 0)
     }
@@ -814,7 +813,7 @@ final class SyncReconciliationTests: XCTestCase {
         let context = sqlite.newBackgroundContext()
         await context.perform { context.retainsRegisteredObjects = true }
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: api))
-        let result = try await sut.reconcileLabelStatesThrowing(in: context, labelIds: [], modificationTransaction: nil)
+        let result = try await sut.reconcileLabelStatesThrowing(in: context, modificationTransaction: nil)
         let registered = await context.perform { context.registeredObjects.filter { $0 is Message }.count }
         XCTAssertEqual(result.outcome, .completed)
         XCTAssertEqual(api.getMessageCallCount, 0)
@@ -834,7 +833,7 @@ final class SyncReconciliationTests: XCTestCase {
         try seedContext.save()
         let sut = SyncReconciliation(messageFetcher: MessageFetcher(apiClient: mockAPI))
         do {
-            _ = try await sut.reconcileLabelStatesThrowing(in: stack.newBackgroundContext(), labelIds: [], modificationTransaction: nil)
+            _ = try await sut.reconcileLabelStatesThrowing(in: stack.newBackgroundContext(), modificationTransaction: nil)
             XCTFail("Account failure must abort the run")
         } catch APIError.authenticationError {
             XCTAssertLessThanOrEqual(mockAPI.getMessageCallCount, 10)
@@ -882,7 +881,6 @@ final class SyncReconciliationTests: XCTestCase {
 
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: reconcileContext,
-            labelIds: ["INBOX"],
             modificationTransaction: nil
         )
 
@@ -935,7 +933,6 @@ final class SyncReconciliationTests: XCTestCase {
 
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: reconcileContext,
-            labelIds: ["INBOX"],
             modificationTransaction: nil
         )
 
@@ -1026,7 +1023,6 @@ final class SyncReconciliationTests: XCTestCase {
         let reconcileContext = stack.newBackgroundContext()
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: reconcileContext,
-            labelIds: ["INBOX"],
             modificationTransaction: nil
         )
         let state = try await reconcileContext.perform {
@@ -1069,7 +1065,6 @@ final class SyncReconciliationTests: XCTestCase {
         let reconcileContext = stack.newBackgroundContext()
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: reconcileContext,
-            labelIds: [],
             modificationTransaction: nil
         )
 
@@ -1095,7 +1090,6 @@ final class SyncReconciliationTests: XCTestCase {
 
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: stack.newBackgroundContext(),
-            labelIds: ["INBOX"],
             modificationTransaction: nil
         )
 
@@ -1110,7 +1104,6 @@ final class SyncReconciliationTests: XCTestCase {
 
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: stack.newBackgroundContext(),
-            labelIds: ["INBOX"],
             modificationTransaction: nil
         )
 
@@ -1136,7 +1129,6 @@ final class SyncReconciliationTests: XCTestCase {
 
         let result = await sut.reconcileLabelStatesWithDiagnostics(
             in: stack.newBackgroundContext(),
-            labelIds: ["INBOX"],
             modificationTransaction: nil
         )
 
