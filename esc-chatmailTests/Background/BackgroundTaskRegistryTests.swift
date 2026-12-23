@@ -228,7 +228,6 @@ final class BackgroundTaskRegistryTests: XCTestCase {
         registry.retire("task.retired")
         registry.schedule("task.retired")
         await registry.scheduleIfNotPending(["task.retired"])
-        registry.scheduleAll()
 
         XCTAssertEqual(spy.registeredIdentifiers, ["task.retired"])
         XCTAssertEqual(spy.cancelledIdentifiers, ["task.retired"])

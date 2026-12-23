@@ -15,12 +15,6 @@ final class SyncUIState: ObservableObject {
         if let progress = progress { self.syncProgress = progress }
         if let status = status { self.syncStatus = status }
     }
-
-    func reset() {
-        isSyncing = false
-        syncProgress = 0.0
-        syncStatus = ""
-    }
 }
 
 // MARK: - Sync Timing
@@ -201,34 +195,6 @@ final class CoreDataPerformanceLogger: Sendable {
         if isEnabled {
             os_signpost(.end, log: signpostLog, name: name, signpostID: signpostID)
         }
-    }
-
-    /// Log a fetch operation with details
-    func logFetch(entity: String, count: Int, duration: TimeInterval, predicate: String? = nil) {
-        guard isEnabled else { return }
-
-        let predicateInfo = predicate ?? "none"
-        os_log(.info, log: log,
-               "📊 FETCH %{public}@: %d objects in %.3fs (predicate: %{public}@)",
-               entity, count, duration, predicateInfo)
-    }
-
-    /// Log a save operation
-    func logSave(insertions: Int, updates: Int, deletions: Int, duration: TimeInterval) {
-        guard isEnabled else { return }
-
-        os_log(.info, log: log,
-               "📊 SAVE: +%d ~%d -%d in %.3fs",
-               insertions, updates, deletions, duration)
-    }
-
-    /// Log a batch operation
-    func logBatchOperation(type: String, entity: String, count: Int, duration: TimeInterval) {
-        guard isEnabled else { return }
-
-        os_log(.info, log: log,
-               "📊 BATCH %{public}@ %{public}@: %d objects in %.3fs",
-               type, entity, count, duration)
     }
 
     /// Log sync metrics summary

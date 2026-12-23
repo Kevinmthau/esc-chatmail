@@ -17,13 +17,6 @@ final class BodyDamageScanTests: XCTestCase {
         super.tearDown()
     }
 
-    func testIsDamaged_readsTheReplacementCharacterAndEscape() {
-        XCTAssertTrue(BodyDamage.isDamaged("caf\u{FFFD}"))
-        XCTAssertTrue(BodyDamage.isDamaged("\u{1B}$B$3$s\u{1B}(B"))
-        XCTAssertFalse(BodyDamage.isDamaged("café"))
-        XCTAssertFalse(BodyDamage.isDamaged(nil))
-    }
-
     /// The walk finds every received row with a mark in its body text or its cleaned
     /// snippet, newest first, and none of the clean ones or the user's own sends, whatever
     /// the batch size.

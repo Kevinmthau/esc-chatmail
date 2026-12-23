@@ -788,6 +788,14 @@ final class SyncReconciliation: Sendable {
     /// Maximum concurrent Gmail API requests during reconciliation
     private static let maxConcurrentGmailRequests = 10
 
+    func reconcileLabelStatesWithDiagnostics(
+        in context: NSManagedObjectContext,
+        modificationTransaction: ModificationTracker.Transaction?
+    ) async -> LabelReconciliationResult {
+        (try? await reconcileLabelStatesThrowing(in: context, modificationTransaction: modificationTransaction))
+            ?? LabelReconciliationResult(diagnostics: SyncReconciliationDiagnostics(), outcome: .incomplete)
+    }
+
     /// Reconciles label states for recent messages to catch missed label changes
     ///
     /// This is especially important for detecting archive actions that might have been missed.
@@ -798,33 +806,9 @@ final class SyncReconciliation: Sendable {
     /// - Parallel Gmail API calls with bounded concurrency
     /// - In-memory mismatch processing
     ///
-    /// - Parameters:
-    ///   - context: Core Data context
-    ///   - labelIds: Pre-fetched label IDs (labels are fetched inside context.perform for thread safety)
-    func reconcileLabelStates(
-        in context: NSManagedObjectContext,
-        labelIds: Set<String>,
-        modificationTransaction: ModificationTracker.Transaction?
-    ) async {
-        _ = await reconcileLabelStatesWithDiagnostics(
-            in: context,
-            labelIds: labelIds,
-            modificationTransaction: modificationTransaction
-        )
-    }
-
-    func reconcileLabelStatesWithDiagnostics(
-        in context: NSManagedObjectContext,
-        labelIds: Set<String>,
-        modificationTransaction: ModificationTracker.Transaction?
-    ) async -> LabelReconciliationResult {
-        (try? await reconcileLabelStatesThrowing(in: context, labelIds: labelIds, modificationTransaction: modificationTransaction))
-            ?? LabelReconciliationResult(diagnostics: SyncReconciliationDiagnostics(), outcome: .incomplete)
-    }
-
+    /// - Parameter context: Core Data context
     func reconcileLabelStatesThrowing(
         in context: NSManagedObjectContext,
-        labelIds: Set<String>,
         modificationTransaction: ModificationTracker.Transaction?
     ) async throws -> LabelReconciliationResult {
         var diagnostics = SyncReconciliationDiagnostics()

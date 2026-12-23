@@ -139,8 +139,9 @@ final class SyncEngineRunLeaseTests: XCTestCase {
         XCTAssertTrue(started)
         XCTAssertEqual(lease.endCount, 0, "Held while the run is in flight")
 
-        let cancelled = await coordinator.cancelForegroundRun()
-        XCTAssertTrue(cancelled)
+        // An account teardown's cancel, which returns once the run has ended.
+        await coordinator.beginQuiescence()
+        await coordinator.endQuiescence()
         let leaseEnded = await waitUntil { lease.endCount == 1 }
 
         XCTAssertTrue(leaseEnded, "The chain ends the lease")

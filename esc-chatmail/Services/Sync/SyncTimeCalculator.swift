@@ -236,21 +236,6 @@ struct SyncTimeCalculator {
         return startTime
     }
 
-    /// Builds a Gmail API query string with the calculated start time
-    ///
-    /// Query format: `after:{timestamp} -label:spam -label:drafts -label:trash`
-    ///
-    /// - Parameters:
-    ///   - config: Configuration for time calculation
-    ///   - installTimestamp: Optional explicit install timestamp
-    /// - Returns: Gmail search query string
-    static func buildSyncQuery(
-        config: Config,
-        installTimestamp: TimeInterval? = nil
-    ) -> String {
-        buildSyncQuery(startTime: calculateStartTime(config: config, installTimestamp: installTimestamp))
-    }
-
     /// Builds the Gmail API query string for an already-resolved start time.
     static func buildSyncQuery(startTime: TimeInterval) -> String {
         "after:\(Int(startTime)) -label:spam -label:drafts -label:trash"

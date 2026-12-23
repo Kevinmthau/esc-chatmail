@@ -59,32 +59,16 @@ protocol PendingActionsManagerProtocol: Actor {
     /// Returns the count of pending or failed actions that haven't exceeded retry limit.
     func pendingActionCount() async -> Int
 
-    /// Checks if there's a pending action for a specific message and type.
-    /// - Parameters:
-    ///   - messageId: The Gmail message ID
-    ///   - type: The action type to check for
-    /// - Returns: true if a matching pending action exists
-    func hasPendingAction(forMessageId messageId: String, type: PendingAction.ActionType) async -> Bool
-
     /// Stops network monitoring and cleans up resources.
     func stopMonitoring()
 
     // MARK: - Abandoned Action Management
 
-    /// Returns the count of permanently failed (abandoned) actions.
-    func abandonedActionCount() async -> Int
-
     /// Returns all permanently failed (abandoned) actions.
     func fetchAbandonedActions() async -> [AbandonedActionInfo]
 
-    /// Retries an abandoned action by resetting its status and retry count.
-    func retryAbandonedAction(objectID: NSManagedObjectID) async
-
     /// Retries all abandoned actions by resetting their status and retry count.
     func retryAllAbandonedActions() async
-
-    /// Dismisses (deletes) an abandoned action permanently.
-    func dismissAbandonedAction(objectID: NSManagedObjectID) async
 
     /// Dismisses (deletes) all abandoned actions permanently.
     func dismissAllAbandonedActions() async

@@ -36,7 +36,6 @@ struct ReconciliationPhase: SyncPhase {
     typealias Input = ReconciliationInput
     typealias Output = ReconciliationPhaseResult
 
-    let name = "Reconciliation"
     let progressRange: ClosedRange<Double> = 0.8...0.85
 
     private let reconciliation: SyncReconciliation
@@ -177,7 +176,6 @@ struct ReconciliationPhase: SyncPhase {
             await context.reportProgress(0.8, status: "Reconciling labels...", phase: self)
             let labelResult = try await reconciliation.reconcileLabelStatesThrowing(
                 in: context.coreDataContext,
-                labelIds: context.labelIds,
                 modificationTransaction: context.modificationTransaction
             )
             diagnostics.merge(labelResult.diagnostics)

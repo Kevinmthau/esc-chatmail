@@ -71,7 +71,6 @@ final class SyncEngine: ObservableObject, Sendable {
 
     // Convenience accessors for backward compatibility
     var isSyncing: Bool { uiState.isSyncing }
-    var syncProgress: Double { uiState.syncProgress }
     var syncStatus: String { uiState.syncStatus }
 
     /// True while sync is held back because the disk is full: set when a run is refused or
@@ -119,8 +118,6 @@ final class SyncEngine: ObservableObject, Sendable {
 
     private let initialSyncOrchestrator: InitialSyncOrchestrator
     private let incrementalSyncOrchestrator: IncrementalSyncOrchestrator
-    private let messageFetcher: MessageFetcher
-    private let coreDataStack: CoreDataStack
     /// Asked before every run; only a path known to be unsatisfied skips it
     /// (`NetworkMonitorService`).
     private let networkMonitor: any SyncNetworkPathMonitoring
@@ -191,8 +188,6 @@ final class SyncEngine: ObservableObject, Sendable {
             messageFetcher: messageFetcher
         )
 
-        self.messageFetcher = messageFetcher
-        self.coreDataStack = coreDataStack
         self.networkMonitor = networkMonitor
         self.syncRunCoordinator = syncRunCoordinator
         self.clock = clock
@@ -254,37 +249,6 @@ final class SyncEngine: ObservableObject, Sendable {
     }
 
     // MARK: - Public API
-
-    /// Cancels any currently running sync operation
-    func cancelSync() async {
-        log.info("Cancelling sync")
-        if await syncRunCoordinator.cancelForegroundRun() {
-            uiState.update(isSyncing: false, status: "Sync cancelled")
-        }
-    }
-
-    /// Performs initial full sync
-    func performInitialSync() async throws {
-        guard await storageAdmission() == .admitted else { return }
-        // Create the foreground task only after acquiring the shared sync-run boundary.
-        let syncRunTask = await syncRunCoordinator.beginRunWithTask(kind: .foregroundInitial) {
-            Task { [weak self] in
-                guard let self else {
-                    // This can happen if app is backgrounded/terminated during sync setup
-                    Log.warning("SyncEngine deallocated during initial sync setup - sync will not complete", category: .sync)
-                    throw CancellationError()
-                }
-                try await self.performInitialSyncInternal()
-            }
-        }
-
-        guard let syncRunTask else {
-            log.debug("Sync already in progress, skipping initial sync")
-            return
-        }
-
-        await runSyncTask(syncRunTask, syncType: "Initial", resultRecorder: nil)
-    }
 
     /// Starts a foreground-entry incremental run, if the boundary is free, and
     /// returns once it is admitted.
@@ -436,7 +400,7 @@ final class SyncEngine: ObservableObject, Sendable {
     @discardableResult
     ///
     /// - Parameter resultRecorder: the incremental run's result, which says whether its cursor
-    ///   was held; nil for the initial sync, whose return is an advance.
+    ///   was held.
     private func runSyncTask(
         _ syncRunTask: SyncRunTask,
         syncType: String,

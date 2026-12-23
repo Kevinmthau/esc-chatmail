@@ -267,7 +267,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Background/BackgroundRunJournal.swift|\"Background task \\(unredacted: task) ended \\(unredacted: outcome.rawValue)\\(unredacted: expired ? \" (expired)\" : \"\") after \\(seconds)s\",",
         "esc-chatmail/Services/Background/BackgroundTaskExpiryReport.swift|Log.warning(LogMessage(unredacted: message), category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Failed to schedule task: \\(unredacted: identifier)\", category: .background, error: error)",
-        "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for appRefresh: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.error(\"Unexpected task type for processing: \\(unredacted: String(describing: type(of: task)))\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"Cannot schedule unknown task: \\(unredacted: identifier)\", category: .background)",
         "esc-chatmail/Services/Background/BackgroundTaskRegistry.swift|Log.warning(\"No handler for task: \\(unredacted: identifier)\", category: .background)",

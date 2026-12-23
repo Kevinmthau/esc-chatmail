@@ -5,7 +5,6 @@ struct HistoryCollectionPhase: SyncPhase {
     typealias Input = HistoryCollectionRequest
     typealias Output = HistoryCollectionResult
 
-    let name = "History Collection"
     let progressRange: ClosedRange<Double> = 0.0...0.1
 
     private let messageFetcher: MessageFetcher

@@ -297,10 +297,6 @@ actor ModificationTracker {
         transactions.removeAll()
     }
 
-    var modifiedCount: Int {
-        transactions.values.reduce(0) { $0 + $1.modifications.trackedCount }
-    }
-
     func modificationCount(in transaction: Transaction) -> Int {
         transactions[transaction.id]?.modifications.trackedCount ?? 0
     }

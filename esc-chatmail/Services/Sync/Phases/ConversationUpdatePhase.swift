@@ -6,7 +6,6 @@ struct ConversationUpdatePhase: SyncPhase {
     typealias Input = Set<NSManagedObjectID>
     typealias Output = Void
 
-    let name = "Conversation Update"
     let progressRange: ClosedRange<Double> = 0.95...1.0
 
     private let updateRollups: @MainActor @Sendable (Set<NSManagedObjectID>, NSManagedObjectContext) async -> Void

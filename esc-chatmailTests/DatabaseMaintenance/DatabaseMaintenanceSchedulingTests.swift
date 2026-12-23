@@ -53,7 +53,6 @@ final class DatabaseMaintenanceSchedulingTests: XCTestCase {
 
         await service.scheduleMaintenanceTasks()
         registry.schedule(DatabaseMaintenanceService.retiredVacuumTaskIdentifier)
-        registry.scheduleAll()
 
         XCTAssertFalse(
             spy.submittedRequests.map(\.identifier).contains(DatabaseMaintenanceService.retiredVacuumTaskIdentifier)

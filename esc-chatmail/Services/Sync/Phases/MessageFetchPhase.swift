@@ -6,7 +6,6 @@ struct MessageFetchPhase: SyncPhase {
     typealias Input = [String] // messageIds
     typealias Output = BatchProcessingResult
 
-    let name = "Message Fetch"
     let progressRange: ClosedRange<Double> = 0.3...0.7
 
     private let messageFetcher: MessageFetcher

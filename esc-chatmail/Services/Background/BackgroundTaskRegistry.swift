@@ -95,16 +95,6 @@ final class BackgroundTaskRegistry {
         taskHandlers[config.identifier] = handler
 
         switch config.taskType {
-        case .appRefresh:
-            registerLaunchHandler(config.identifier) { [weak self] task in
-                guard let appRefreshTask = task as? BGAppRefreshTask else {
-                    Log.error("Unexpected task type for appRefresh: \(unredacted: String(describing: type(of: task)))", category: .background)
-                    task.setTaskCompleted(success: false)
-                    return
-                }
-                self?.handleTask(appRefreshTask, identifier: config.identifier)
-            }
-
         case .processing:
             registerLaunchHandler(config.identifier) { [weak self] task in
                 guard let processingTask = task as? BGProcessingTask else {
@@ -146,11 +136,6 @@ final class BackgroundTaskRegistry {
         let request: BGTaskRequest
 
         switch config.taskType {
-        case .appRefresh:
-            let appRefreshRequest = BGAppRefreshTaskRequest(identifier: identifier)
-            appRefreshRequest.earliestBeginDate = Date(timeIntervalSinceNow: config.interval)
-            request = appRefreshRequest
-
         case .processing:
             let processingRequest = BGProcessingTaskRequest(identifier: identifier)
             processingRequest.earliestBeginDate = Date(timeIntervalSinceNow: config.interval)
@@ -194,13 +179,6 @@ final class BackgroundTaskRegistry {
             } else {
                 schedule(identifier)
             }
-        }
-    }
-
-    /// Schedules all registered tasks
-    func scheduleAll() {
-        for identifier in taskConfigurations.keys {
-            schedule(identifier)
         }
     }
 
@@ -321,11 +299,6 @@ final class BackgroundTaskRegistry {
     func cancel(_ identifier: String) {
         cancelPendingTaskRequest(identifier)
         Log.debug("Cancelled background task: \(identifier)", category: .background)
-    }
-
-    /// Returns all registered task identifiers
-    var registeredIdentifiers: [String] {
-        Array(taskConfigurations.keys)
     }
 }
 
