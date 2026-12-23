@@ -94,7 +94,7 @@ Full-message rendering should prioritize fidelity to the original email. Chat pr
 
 ## Security And Privacy
 
-- OAuth tokens, user credentials, installation IDs, and other sensitive runtime values use Keychain-backed services such as `KeychainService` and `TokenManager`.
+- The signed-in account's address and installation IDs use `KeychainService`. The Google session is in GoogleSignIn's own Keychain item, and the access token is kept in memory only, by `TokenManager`.
 - Google OAuth app configuration is build-time app configuration. It is not an end-user credential or an OAuth token.
 - Do not commit user credentials, OAuth tokens, private keys, server-side secrets, or personal account data.
 - Do not log tokens or sensitive account data while debugging.

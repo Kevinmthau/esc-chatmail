@@ -25,14 +25,20 @@ final class PollUntilTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05)
     }
 
-    func testPollUntil_conditionHoldingLater_answersTrueWithoutWaitingOutTheTimeout() async {
-        let start = Date()
-        let counter = PollCounter()
+    /// The wait returns at the first poll whose answer is true, not at its deadline.
+    ///
+    /// Revert-check: `pollUntil` going on polling after a true answer (dropping the
+    /// `return true` in its loop) fails this: the condition is asked a fourth time.
+    func testPollUntil_conditionHoldingLater_stopsAtTheFirstTrueAnswer() async {
+        var polls = 0
 
-        let held = await pollUntil(timeout: 30) { counter.next() >= 3 }
+        let held = await pollUntil(timeout: 30) {
+            polls += 1
+            return polls >= 3
+        }
 
         XCTAssertTrue(held)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        XCTAssertEqual(polls, 3)
     }
 
     /// A `@MainActor` test reads main-actor state in its condition, as it did through its
@@ -57,17 +63,5 @@ final class PollUntilTests: XCTestCase {
 
     private nonisolated static func isOnMainThread() -> Bool {
         Thread.isMainThread
-    }
-}
-
-private final class PollCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    func next() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        count += 1
-        return count
     }
 }

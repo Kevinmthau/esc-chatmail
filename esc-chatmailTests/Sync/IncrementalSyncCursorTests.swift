@@ -168,7 +168,7 @@ final class IncrementalSyncCursorTests: XCTestCase {
     }
 
     /// The test above cannot see a read of the standard defaults, or a `removeObject` of a key
-    /// they do not hold, so the four files on the incremental path are also pinned from their
+    /// they do not hold, so the five files on the incremental path are also pinned from their
     /// source: none may name `UserDefaults.standard` in code. A default argument spelled
     /// `.standard` is how production gets it and is not matched.
     ///

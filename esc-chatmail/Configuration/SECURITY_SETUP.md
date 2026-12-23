@@ -51,6 +51,7 @@ Features:
 ### Token Manager
 The `TokenManager` handles OAuth token lifecycle:
 - Automatic token refresh before expiration
+- Retries a failed refresh up to three times with exponential backoff
 - Thread-safe token access
 - Integration with Google Sign-In
 
@@ -86,10 +87,12 @@ answers a 401.
 let profile = try await GmailAPIClient.shared.getProfile()
 ```
 
-A 401 is answered with `refreshToken(rejecting:)`, which refuses to hand back the
-token Gmail has just rejected, never with plain `refreshToken()`. Do not write a
-retry wrapper around a token: `messages.send` in particular is not idempotent and
-keeps at most one refresh-and-resend, inside the client.
+A 401 is answered with `refreshToken(rejecting:)`, never with plain
+`refreshToken()`: it asks Google again where GoogleSignIn hands back the token
+Gmail has just rejected. It can still return that token, and the client then sends
+nothing more with it. Do not write a retry wrapper around a token: `messages.send`
+in particular is not idempotent and keeps at most one refresh-and-resend, inside
+the client.
 
 ## Security Best Practices
 
