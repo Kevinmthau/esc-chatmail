@@ -204,7 +204,12 @@ final class RichContentVerdictIngestLoaderEquivalenceTests: XCTestCase {
     @MainActor
     func testFallbackTextRow_nonRichHTMLWithNewsletterPlainText_storesRichMatchingLoader() async throws {
         XCTAssertFalse(
-            RichContentClassifier.hasGenuineRichContentAfterCleanup(Self.personalHTML),
+            RichContentClassifier.hasGenuineRichContentAfterCleanup(
+                Self.personalHTML,
+                // The sender `makeMessage` gives a received message, which ingest and the
+                // loader both classify with.
+                sender: SignatureSender(displayName: "Alice Sender", address: "alice@example.com")
+            ),
             "Precondition: the classifier alone must call this HTML not rich"
         )
         let id = uniqueMessageID("fallback-text")

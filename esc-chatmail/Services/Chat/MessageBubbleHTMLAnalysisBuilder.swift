@@ -1,6 +1,11 @@
 import Foundation
 
 enum MessageBubbleHTMLAnalysisBuilder {
+    /// - Parameter sender: who sent the message, for the cleanup chain that decides which
+    ///   inline images went with a signature (`cleanedHTMLForAttachmentFiltering`). It
+    ///   stands where a defaulted name and address pair stood that nothing read, and has
+    ///   no default: the loader passes the request's
+    ///   (`MessageBubbleContentRequest.signatureSender`).
     static func build(
         canonicalHTML: String?,
         parsedEmail: ParsedEmail? = nil,
@@ -10,8 +15,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
         isLikelyCalendarInvite: Bool,
         bodyText: String?,
         cleanedSnippet: String?,
-        senderName: String? = nil,
-        senderEmail: String? = nil,
+        sender: SignatureSender,
         subject: String?,
         attachmentSnapshots: [MessageBubbleAttachmentSnapshot]
     ) -> MessageBubbleHTMLAnalysis {
@@ -24,8 +28,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
             isLikelyCalendarInvite: isLikelyCalendarInvite,
             bodyText: bodyText,
             cleanedSnippet: cleanedSnippet,
-            senderName: senderName,
-            senderEmail: senderEmail,
+            sender: sender,
             subject: subject,
             attachmentSnapshots: attachmentSnapshots
         )
@@ -40,8 +43,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
         isLikelyCalendarInvite: Bool,
         bodyText: String?,
         cleanedSnippet: String?,
-        senderName: String? = nil,
-        senderEmail: String? = nil,
+        sender: SignatureSender,
         subject: String?,
         attachmentSnapshots: [MessageBubbleAttachmentSnapshot],
         handler: HTMLContentHandler
@@ -62,8 +64,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
             isLikelyCalendarInvite: isLikelyCalendarInvite,
             bodyText: bodyText,
             cleanedSnippet: cleanedSnippet,
-            senderName: senderName,
-            senderEmail: senderEmail,
+            sender: sender,
             subject: subject,
             attachmentSnapshots: attachmentSnapshots
         )
@@ -100,14 +101,15 @@ enum MessageBubbleHTMLAnalysisBuilder {
         parsedEmail: ParsedEmail?,
         attachments: [MessageBubbleAttachmentSnapshot],
         usesExpandedHeuristics: Bool,
-        signatureBoundaries: SignatureBoundaryOffsets?
+        signatureBoundaries: SignatureBoundaryOffsets?,
+        sender: SignatureSender
     ) -> Set<String> {
         guard let html else { return [] }
 
         let originalReferenced = extractReferencedContentIDs(from: html, parsedEmail: parsedEmail)
         guard !originalReferenced.isEmpty else { return [] }
 
-        let cleaned = cleanedHTMLForAttachmentFiltering(from: html)
+        let cleaned = cleanedHTMLForAttachmentFiltering(from: html, sender: sender)
         let cleanedReferenced = extractReferencedContentIDs(from: cleaned)
         let removedByHTMLCleanup = originalReferenced.subtracting(cleanedReferenced)
 
@@ -228,8 +230,8 @@ enum MessageBubbleHTMLAnalysisBuilder {
         return document.inlineContentIDsReferencedOnlyInside(subtreesMatching: selectors)
     }
 
-    private static func cleanedHTMLForAttachmentFiltering(from html: String) -> String {
-        HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedAndSignatures, .quotedOnly]).html
+    private static func cleanedHTMLForAttachmentFiltering(from html: String, sender: SignatureSender) -> String {
+        HTMLCleanupFallback.cleanedHTML(from: html, modes: [.quotedAndSignatures, .quotedOnly], sender: sender).html
     }
 
     private static func extractReferencedContentIDs(
@@ -1108,8 +1110,6 @@ enum MessageBubbleHTMLAnalysisBuilder {
         isLikelyCalendarInvite: Bool,
         bodyText: String?,
         cleanedSnippet: String?,
-        senderName: String?,
-        senderEmail: String?,
         subject: String?
     ) -> Bool {
         guard !isForwardedEmail, isLikelyCalendarInvite else {
@@ -1140,8 +1140,7 @@ enum MessageBubbleHTMLAnalysisBuilder {
         isLikelyCalendarInvite: Bool,
         bodyText: String?,
         cleanedSnippet: String?,
-        senderName: String?,
-        senderEmail: String?,
+        sender: SignatureSender,
         subject: String?,
         attachmentSnapshots: [MessageBubbleAttachmentSnapshot]
     ) -> MessageBubbleHTMLAnalysis {
@@ -1168,7 +1167,8 @@ enum MessageBubbleHTMLAnalysisBuilder {
                 parsedEmail: parsedEmail,
                 attachments: attachmentSnapshots,
                 usesExpandedHeuristics: !isFromMe,
-                signatureBoundaries: signatureBoundaries
+                signatureBoundaries: signatureBoundaries,
+                sender: sender
             ),
             supportsCalendarInvitePreviewCard: supportsCalendarInvitePreviewCard(
                 canonicalHTML: canonicalHTML,
@@ -1176,8 +1176,6 @@ enum MessageBubbleHTMLAnalysisBuilder {
                 isLikelyCalendarInvite: isLikelyCalendarInvite,
                 bodyText: bodyText,
                 cleanedSnippet: cleanedSnippet,
-                senderName: senderName,
-                senderEmail: senderEmail,
                 subject: subject
             ),
             bodyInlineContentIDs: bodyInlineContentIDs(boundaries: signatureBoundaries)

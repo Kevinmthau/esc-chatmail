@@ -3,7 +3,8 @@ import Foundation
 
 // Cache-key derivation and source mapping — pure, instance-state-free helpers
 // that turn a load request into stable NSCache keys. cacheVariantKey captures
-// the display variant (plus evaluator inputs for the automatic original view);
+// the display variant (plus evaluator inputs for the automatic original view,
+// and the sender a preview's cleanup takes);
 // cacheKey folds in the resolved source and its content signature; the SHA256
 // fingerprint / signature helpers and the source-enum mappings back them.
 extension HTMLContentLoader {
@@ -15,6 +16,7 @@ extension HTMLContentLoader {
         subject: String?,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode,
+        sender: SignatureSender,
         displayPurpose: HTMLDisplayPurpose,
         originalHTMLPreference: OriginalEmailHTMLPreference
     ) -> NSString {
@@ -29,7 +31,10 @@ extension HTMLContentLoader {
             // Prepared reader images inherit this Referer even when the body stays the same.
             evaluatorInputsKey = cacheFingerprint(for: EmailSenderBaseURLResolver.baseURL(from: senderEmail)?.absoluteString)
         } else {
-            evaluatorInputsKey = "static"
+            // A preview is cleaned with the sender, which a refetch can change while the
+            // HTML stays as it was: the entry is the old sender's then, so the key says
+            // whose it is. The original reader's keys above hold none: it cleans nothing.
+            evaluatorInputsKey = "sender:\(sender.cacheKeyComponent)"
         }
 
         let appearanceKey = displayPurpose == .original ? "forcedLight" : "\(isDarkMode)"

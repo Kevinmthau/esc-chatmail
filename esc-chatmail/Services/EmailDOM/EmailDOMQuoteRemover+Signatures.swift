@@ -424,7 +424,7 @@ extension EmailDOMQuoteRemover {
     /// script with no letter case or no spaces between words. A field in a language that
     /// writes titles in lowercase ("Responsable des ressources humaines") reads as typed, and
     /// its signature stays.
-    private static func readsAsTypedText(_ text: String) -> Bool {
+    static func readsAsTypedText(_ text: String) -> Bool {
         let words = text.split(whereSeparator: \.isWhitespace)
         if words.count > maximumSignatureFieldWords { return true }
         func isTypedWord(_ word: Substring) -> Bool {
@@ -536,9 +536,11 @@ extension EmailDOMQuoteRemover {
 
     // MARK: - Signature text markers
 
+    /// A text node that is only "--".
+    private static let signatureDelimiterMarker = try? NSRegularExpression(pattern: "^\\s*--\\s*$")
+
     private static let signatureTextMarkers: [NSRegularExpression] = {
         let raw = [
-            "^\\s*--\\s*$",                  // line containing only --
             "Sent from my (?:iPhone|iPad|Android|Galaxy|Pixel|Samsung)",
             "Sent from (?:Outlook|Mail for Windows|Spark|ProtonMail|BlueMail|Gmail|Yahoo Mail)",
             "Get Outlook for",
@@ -567,8 +569,16 @@ extension EmailDOMQuoteRemover {
     static func truncateAtSignatureMarkers(in document: Document) throws {
         guard let body = document.body() else { return }
         let textNodes = collectTextNodes(rootElement: body)
-        for textNode in textNodes {
-            let text = textNode.text()
+        let texts = textNodes.map { $0.text() }
+        // Quoted history and a trailing disclaimer the other passes know are gone by now. History
+        // under a header in a language they do not read is not, and lies below the signature.
+        let delimiters = SignatureDelimiterPolicy(rows: texts)
+        for (index, textNode) in textNodes.enumerated() {
+            let text = texts[index]
+            if matchesPattern(signatureDelimiterMarker, in: text), delimiters.cuts(at: index) {
+                try truncateAtTextNode(textNode, matchStartUTF16: 0, in: text)
+                return
+            }
             for pattern in signatureTextMarkers {
                 let range = NSRange(location: 0, length: text.utf16.count)
                 if let match = pattern.firstMatch(in: text, options: [], range: range) {
@@ -667,7 +677,37 @@ extension EmailDOMQuoteRemover {
         )
     }()
 
+    /// An address on one row that opens with a building's name and not a street number ("One
+    /// Example Plaza, New York, NY 10001", a bank's signature, reported 2026-12-23): no street word
+    /// for `signatureAddressPattern`, and a comma too many for `signatureCityStateZipPattern`, so
+    /// the scan stopped there and the whole signature stayed. The building is one to six words, a
+    /// floor or suite may follow it, and then the city, a listed state in capitals and the ZIP.
+    /// Every word opens with a capital or a digit but for a few small ones, so "Please mail it to
+    /// One Example Plaza, New York, NY 10001" is no row.
+    ///
+    /// HONEST SCOPE: a person before a city ("Bob Jones, Springfield, IL 62704") has the same
+    /// shape and is read as an address, as a street row the author typed is.
+    private static let signatureNamedAddressPattern: NSRegularExpression? = {
+        let word = #"[\p{Lu}\d][\p{L}\p{M}\d.'’-]*"#
+        let unit = #"(?:(?:Suite|Ste\.?|Floor|Fl\.?|Unit|Room|Rm\.?)\s+[\p{L}\d-]+|\d+(?:st|nd|rd|th)\s+(?:Floor|Fl\.?))"#
+        return try? NSRegularExpression(
+            pattern: "^" + word + #"(?:\s+(?:(?:of|the|at|and|&)\s+)?"# + word + "){0,5},\\s*(?:" + unit + ",\\s*)?" +
+                signatureCityWords + ",?\\s+(?:" + signatureStateCodes + #")\s+\d{5}(?:-\d{4})?$"#
+        )
+    }()
+
     private static let signatureStandaloneContactLabelPattern = SignaturePatterns.standaloneContactLabel
+
+    /// The postal codes of the US states and territories.
+    private static let signatureStateCodes =
+        "AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|" +
+        "NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|WA|WV|WI|WY"
+
+    /// A city: one to three words, each opening with a capital.
+    private static let signatureCityWords: String = {
+        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
+        return word + #"(?:\s+"# + word + "){0,2}"
+    }()
 
     /// A row naming a city and a US state or territory by its postal code, with no ZIP
     /// ("Sonoma, CA": an Apple Mail signature of a name in capitals, the city, an email address
@@ -681,12 +721,8 @@ extension EmailDOMQuoteRemover {
     /// a question ("Where are you based?"), so the row is read only between a signature's rows
     /// (`isCityStateRowUnderSignatureRow`), never as a contact row of its own: the quote and
     /// header passes and the plain-text pass never see it.
-    private static let signatureCityStatePattern: NSRegularExpression? = {
-        let states = "AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|" +
-            "NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|WA|WV|WI|WY"
-        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
-        return try? NSRegularExpression(pattern: "^" + word + #"(?:\s+"# + word + "){0,2},\\s*(?:" + states + ")$")
-    }()
+    private static let signatureCityStatePattern =
+        try? NSRegularExpression(pattern: "^" + signatureCityWords + ",\\s*(?:" + signatureStateCodes + ")$")
 
     /// A city-and-state row (`signatureCityStatePattern`) between a name or title directly
     /// above it (`isSignatureSupportLine`) and a contact row directly below it, with no blank
@@ -865,10 +901,64 @@ extension EmailDOMQuoteRemover {
         }
     }
 
-    static func truncateTrailingContactSignature(in document: Document) throws {
+    /// Removes the contact signature that ends the message, decided by the shape of its rows and,
+    /// where the sender is known, by who sent it.
+    ///
+    /// Shape alone stops at the first row it cannot place, so a title no list holds ("Research
+    /// Fellow"), a label in a cell of its own ("Office" | number) or a name that reads as a
+    /// street ("Diane Lane") left the whole signature showing, and each such row had cost a rule
+    /// of its own. The From header says whose signature it is. Three things are read off it, all
+    /// inside the one scan below, and every guard of that scan still applies:
+    ///
+    /// - a row that is the sender's own name is a strong row (`SignatureSender.isOwnNameRow`);
+    /// - rows the scan cannot place are the signature's where the sender's own name row stands
+    ///   above them (`takesBracketRow`);
+    /// - the sender's own address is a strong signal beside a name or title row, and only there:
+    ///   contact rows with neither are an answer as often as a signature ("here's how to reach
+    ///   me").
+    ///
+    /// The evidence only ever adds a removal. It carries the scan past the row where shape alone
+    /// stops, so the wider range can reach rows a guard refuses (a second person's card, a
+    /// lead-in), and refused whole it left rows showing that shape alone removes. So a scan with
+    /// a sender that removed nothing is followed by one without: what goes with a sender always
+    /// includes what goes with `.unknown`. A refused scan has changed nothing
+    /// (`removeSignatureLines` refuses before it removes), so the lines still stand.
+    ///
+    /// Going up from the sender's own name, the scan would take any row shaped like a name, and an
+    /// answer of a word or two is one: "Approved" over "Jane Smith" went with her signature. With
+    /// no sign-off the signature starts at the sender's name, unless shape alone starts it higher
+    /// (a firm's name over the person's), which is what the first scan is asked, changing nothing.
+    static func truncateTrailingContactSignature(in document: Document, sender: SignatureSender) throws {
         guard let body = document.body() else { return }
         let lines = signatureLines(in: body)
         guard let lastNonEmpty = lines.indices.last(where: { !lines[$0].text.isEmpty }) else { return }
+        func scan(sender: SignatureSender, topOfShape: Int? = nil, changing: Bool) throws -> Int? {
+            try removeTrailingContactSignature(
+                lines, lastNonEmpty: lastNonEmpty, body: body, sender: sender, topOfShape: topOfShape, changing: changing
+            )
+        }
+        if !sender.isUnknown {
+            let topOfShape = try scan(sender: .unknown, changing: false)
+            if try scan(sender: sender, topOfShape: topOfShape, changing: true) != nil { return }
+            if topOfShape == nil { return }
+        }
+        _ = try scan(sender: .unknown, changing: true)
+    }
+
+    /// The most rows a scan takes on the sender's own name above them (`takesBracketRow`): a
+    /// title, a department, a firm and one label more.
+    static let maximumSenderBracketRows = 4
+
+    /// One scan of `truncateTrailingContactSignature`: the first line of the signature it removed,
+    /// or nil where it removed none.
+    ///
+    /// - Parameters:
+    ///   - topOfShape: where the signature starts by shape alone, for a scan with a sender.
+    ///   - changing: false to be told the answer and leave the document as it is.
+    private static func removeTrailingContactSignature(
+        _ lines: [SignatureLine], lastNonEmpty: Int, body: Element, sender: SignatureSender,
+        topOfShape: Int?, changing: Bool
+    ) throws -> Int? {
         var lastContact = lastNonEmpty
         var tailCount = 0
         var containerTail: SignOffContainerTail?
@@ -876,7 +966,7 @@ extension EmailDOMQuoteRemover {
             guard !isContactSignatureLine(lines[lastContact].text),
                   tailCount < 3, isSignatureTailLine(lines[lastContact].text),
                   let previous = previousNonEmptyLineIndex(before: lastContact, lowerBound: 0, in: lines) else {
-                guard let found = try signOffContainerTail(in: lines, lastNonEmpty: lastNonEmpty, body: body) else { return }
+                guard let found = try signOffContainerTail(in: lines, lastNonEmpty: lastNonEmpty, body: body) else { return nil }
                 containerTail = found
                 lastContact = found.lastContact
                 tailCount = 1
@@ -913,11 +1003,19 @@ extension EmailDOMQuoteRemover {
             if case .some(.some) = licenseSignOff { return true }
             return false
         }
+        // What the scan has read off the sender. Part of `ScanState`: a flag kept beside it
+        // outlived a rewind, and the sender's address in a row the rewind gave back then made
+        // the rows below it a strong signature.
+        var senderEvidence = SenderScanEvidence()
+        // Whether a banner line taken so far holds a number. In `ScanState` for the same reason: a
+        // bold "RSVP by January 5" above the sender's name, given back, kept the signature below.
+        var bannerLinesHoldFigure = false
         typealias ScanState = (scanIndex: Int, signatureStart: Int, contacts: Int, nonEmailContacts: Int,
-                               bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int)
+                               bareHostContacts: Int, support: Int, strongSupport: Int, filler: Int,
+                               sender: SenderScanEvidence, bannerFigure: Bool)
         func scanState() -> ScanState {
             (scanIndex, signatureStart, contactLineCount, nonEmailContactLineCount, bareHostContactLineCount,
-             signatureSupportLineCount, strongSupportLineCount, fillerCount)
+             signatureSupportLineCount, strongSupportLineCount, fillerCount, senderEvidence, bannerLinesHoldFigure)
         }
         func rewind(to before: ScanState) {
             scanIndex = before.scanIndex
@@ -928,6 +1026,8 @@ extension EmailDOMQuoteRemover {
             signatureSupportLineCount = before.support
             strongSupportLineCount = before.strongSupport
             fillerCount = before.filler
+            senderEvidence = before.sender
+            bannerLinesHoldFigure = before.bannerFigure
             sawSignOffBeforeSignature = false
             precedingBodyLine = lines[before.scanIndex].text
         }
@@ -939,9 +1039,56 @@ extension EmailDOMQuoteRemover {
         // (`sharesContainerWithout`), or the scan rewinds to the first one (`beforeBannerLines`).
         var bannerElements: [Element] = []
         var beforeBannerLines: ScanState?
+        var lastBannerLine: Int?
+        var bannerLinesAreNames = true
         func takesBannerLine(_ index: Int) -> Bool {
             bannerElements.count < maximumSignatureBannerLines && contactLineCount >= 2 &&
                 isSignatureBannerLine(lines[index], contactElement: lines[lastContact].element)
+        }
+        // The sender's own name row, asked before the contact test, which reads "Diane Lane" as a
+        // street's and then stops at a row with no number. A row the narrow contact test takes
+        // ("Jane Smith | jane@example.com") stays the contact row it is, counted as one: taken
+        // here instead, it left one contact row and the signature stayed.
+        func isOwnNameRow(_ index: Int) -> Bool {
+            sender.isOwnNameRow(lines[index].text) &&
+                !isUnderNameHeading(index, lowerBound: 0) { lines[$0].text }
+        }
+        // A row no rule places, between the contact rows and the sender's own name row above it.
+        func takesBracketRow(_ index: Int) -> Bool {
+            contactLineCount > 0 && senderEvidence.bracketRows < maximumSenderBracketRows &&
+                isSenderBracketField(lines[index].text, links: lines[index].links, sender: sender) &&
+                reachesOwnNameRow(
+                    above: index, lowerBound: scanStart,
+                    unplacedRowsLeft: maximumSenderBracketRows - senderEvidence.bracketRows - 1, sender: sender,
+                    text: { lines[$0].text },
+                    isPlaced: { above in
+                        isTrailingSignatureContactLine(lines[above]) || isSignatureSupportLine(lines[above].text) ||
+                            isCityStateRowUnderSignatureRow(above, in: lines) ||
+                            (isSignatureLicenseLine(lines[above].text, namingJurisdiction: true) && takesLicenseRows())
+                    },
+                    isField: { isSenderBracketField(lines[$0].text, links: lines[$0].links, sender: sender) }
+                )
+        }
+        // Moves the top of the signature and touches no count: the rows around it, the contact
+        // rows between two labels among them, are each still judged and counted as they come.
+        func takeBracketRow() {
+            senderEvidence.bracketRows += 1
+            senderEvidence.awaitsOwnName = true
+            signatureStart = scanIndex
+            scanIndex -= 1
+        }
+
+        // The scan as it stood once the sender's own name row was taken, the first one going up.
+        // A second one counts only directly above it: what stands between two of them is what the
+        // author typed ("Jane Smith" over "Vegetarian", an order or a badge), signed below.
+        var atOwnName: (row: Int, state: ScanState)?
+        var typedBetweenOwnNames = false
+        func tookOwnName() {
+            // Once and for all, or a page of names over one typed row is read again at each.
+            if !typedBetweenOwnNames, let lower = atOwnName?.row {
+                typedBetweenOwnNames = lines[(signatureStart + 1)..<lower].contains { !$0.text.isEmpty }
+            }
+            if !typedBetweenOwnNames { atOwnName = (signatureStart, scanState()) }
         }
 
         while scanIndex >= scanStart {
@@ -960,7 +1107,8 @@ extension EmailDOMQuoteRemover {
                     isSignatureSupportLine(previousText) ||
                     isLikelySignOffLine(previousText) || isSignatureProductList(previousText) ||
                     (isSignatureLicenseLine(previousText, namingJurisdiction: true) && takesLicenseRows()) ||
-                    takesBannerLine(previousNonEmptyIndex) else {
+                    takesBannerLine(previousNonEmptyIndex) || isOwnNameRow(previousNonEmptyIndex) ||
+                    takesBracketRow(previousNonEmptyIndex) else {
                     precedingBodyLine = previousText
                     break
                 }
@@ -983,12 +1131,30 @@ extension EmailDOMQuoteRemover {
                 continue
             }
 
+            let isOwnName = isOwnNameRow(scanIndex)
+            if isOwnName {
+                senderEvidence.takeOwnName(at: scanIndex)
+                strongSupportLineCount += 1
+                if !isTrailingSignatureContactLine(lines[scanIndex]) {
+                    signatureSupportLineCount += 1
+                    signatureStart = scanIndex
+                    scanIndex -= 1
+                    tookOwnName()
+                    continue
+                }
+            }
+
             let linkedContact = linkedContactEvidence(in: lines[scanIndex])
             if isContactSignatureLine(text) || linkedContact != nil {
                 guard isTrailingSignatureContactLine(lines[scanIndex]) else {
+                    if takesBracketRow(scanIndex) {
+                        takeBracketRow()
+                        continue
+                    }
                     precedingBodyLine = text
                     break
                 }
+                if holdsOwnAddress(lines[scanIndex], sender: sender) { senderEvidence.holdsOwnAddress = true }
                 contactLineCount += 1
                 if hasNonEmailContactSignal(text) || linkedContact == true {
                     nonEmailContactLineCount += 1
@@ -998,6 +1164,7 @@ extension EmailDOMQuoteRemover {
                 }
                 signatureStart = scanIndex
                 scanIndex -= 1
+                if isOwnName { tookOwnName() }
                 continue
             }
 
@@ -1026,8 +1193,15 @@ extension EmailDOMQuoteRemover {
                 if takesBannerLine(scanIndex) {
                     if beforeBannerLines == nil { beforeBannerLines = scanState() }
                     bannerElements.append(lines[scanIndex].element)
+                    bannerLinesAreNames = bannerLinesAreNames && readsAsOrganizationName(text)
+                    bannerLinesHoldFigure = bannerLinesHoldFigure || text.rangeOfCharacter(from: .decimalDigits) != nil
+                    lastBannerLine = scanIndex
                     signatureStart = scanIndex
                     scanIndex -= 1
+                    continue
+                }
+                if takesBracketRow(scanIndex) {
+                    takeBracketRow()
                     continue
                 }
                 precedingBodyLine = text
@@ -1045,6 +1219,19 @@ extension EmailDOMQuoteRemover {
            !(sawSignOffBeforeSignature && scanIndex == signOff) {
             rewind(to: before)
         }
+        // With no sign-off the signature starts at the sender's own name, unless shape alone
+        // starts it higher. Rows above the name were taken for their shape, and a banner line
+        // among them is none of this signature's.
+        if !sawSignOffBeforeSignature, let atOwnName, let topOwnName = senderEvidence.topOwnNameRow, topOwnName <= atOwnName.row,
+           signatureStart < atOwnName.row, atOwnName.row < topOfShape ?? Int.max {
+            rewind(to: atOwnName.state)
+            precedingBodyLine = previousNonEmptyLineIndex(before: atOwnName.row, lowerBound: 0, in: lines).map { lines[$0].text }
+            if let first = beforeBannerLines?.scanIndex, first > atOwnName.row {
+                lastBannerLine = first
+            } else {
+                beforeBannerLines = nil
+            }
+        }
         // Dropping the banner lines ends the scan at the first of them, short of any sign-off, as
         // it ended before banner lines were taken; false where none are left to drop.
         func dropBannerLines() -> Bool {
@@ -1054,8 +1241,24 @@ extension EmailDOMQuoteRemover {
             return true
         }
         // Banner lines below where the scan now ends (a license rewind may already have gone
-        // back past them) stand only under a sign-off outside their container.
-        if beforeBannerLines != nil,
+        // back past them) stand only under a sign-off outside their container, or under the
+        // sender's own name row, which says whose block it is wherever its container starts. A
+        // firm's name between the two is the commonest banner line of a signature with no
+        // sign-off, and dropping it gave back the name row above it with it. A row with a figure is
+        // no firm's name: "Amount Due $450.00" in bold under a business's name is its message.
+        func standsUnderOwnName() -> Bool {
+            guard !bannerLinesHoldFigure, let lastBannerLine, let ownName = senderEvidence.topOwnNameRow else { return false }
+            return ownName < lastBannerLine
+        }
+        // Or between the author's sign-off and their own address, where every one of them is
+        // written as an organization's name: "Regards." over "Jane", the bank's row, its address
+        // and jane@example.com in one block (reported 2026-12-23). No row there is the sender's
+        // full name, so nothing else says whose bank it is. A banner line taken for its emphasis
+        // alone may be a note typed in bold after the closing, and still asks for its container.
+        func standsOverOwnAddress() -> Bool {
+            sawSignOffBeforeSignature && senderEvidence.holdsOwnAddress && bannerLinesAreNames
+        }
+        if beforeBannerLines != nil, !standsUnderOwnName(), !standsOverOwnAddress(),
            !(sawSignOffBeforeSignature &&
              sharesContainerWithout(lines[scanIndex].element, bannerElements + [lines[lastContact].element])) {
             _ = dropBannerLines()
@@ -1068,19 +1271,25 @@ extension EmailDOMQuoteRemover {
             // must not read as two contact rows.
             guard contactLineCount >= 2, contactLineCount > bareHostContactLineCount,
                   !isSignatureProductList(lines[signatureStart].text) else { return false }
+            // A bracket row is the signature's on the sender's own name above it, so the scan must
+            // have got there.
+            guard !senderEvidence.awaitsOwnName else { return false }
+            // The sender's address is evidence beside a name or title row, not alone.
+            let hasStrongSignatureSignal = sawSignOffBeforeSignature || strongSupportLineCount > 0 ||
+                (senderEvidence.holdsOwnAddress && signatureSupportLineCount > 0)
             // The container's tail is the signature's only when its rows run unbroken from the
             // sign-off that opens the container down to its last contact row.
             if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return false }
 
             if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
                 (text: $0.text, isContact: isTrailingSignatureContactLine($0))
-            }) {
+            }, sender: sender) {
                 return false
             }
 
             if try shouldPreserveContactTable(
                 Array(lines[signatureStart...lastNonEmpty]),
-                hasStrongSignal: sawSignOffBeforeSignature || strongSupportLineCount > 0
+                hasStrongSignal: hasStrongSignatureSignal, sender: sender
             ) {
                 return false
             }
@@ -1090,7 +1299,6 @@ extension EmailDOMQuoteRemover {
             if let precedingBodyLine, SignatureSignOffPolicy.isAuthoredLeadInLine(precedingBodyLine) {
                 return false
             }
-            let hasStrongSignatureSignal = sawSignOffBeforeSignature || strongSupportLineCount > 0
             let hasWeakSinglePersonSignature = signatureSupportLineCount == 1 && nonEmailContactLineCount > 0
             guard hasStrongSignatureSignal || hasWeakSinglePersonSignature else {
                 return false
@@ -1121,8 +1329,11 @@ extension EmailDOMQuoteRemover {
             }
             var preservedHTML = ""
             if sawSignOffBeforeSignature {
+                // The sender's own name alone on its row is the name whatever the contact test
+                // reads in it ("Diane Lane").
                 if SignatureSignOffPolicy.shouldPreserveNameLine(lines[signatureStart].text),
-                   !isContactSignatureLine(lines[signatureStart].text), linkedContactEvidence(in: lines[signatureStart]) == nil {
+                   !isContactSignatureLine(lines[signatureStart].text) || sender.isOwnNameAlone(lines[signatureStart].text),
+                   linkedContactEvidence(in: lines[signatureStart]) == nil {
                     preservedHTML = "<div>\(escapedHTML(lines[scanIndex].text))<br>\(escapedHTML(lines[signatureStart].text))</div>"
                     // Only hoist onto the closing when the name is actually re-emitted.
                     // An unpaired closing ("Thank you so much!" above "Name | Title") must
@@ -1135,12 +1346,12 @@ extension EmailDOMQuoteRemover {
             // signature-owned icons, pixels and small linked logos (`isSignatureOwnedMedia`)
             // own their images.
             return try removeSignatureLines(
-                lines, from: signatureStart, through: lastNonEmpty, preserving: preservedHTML,
+                lines, from: signatureStart, through: lastNonEmpty, changing: changing, preserving: preservedHTML,
                 allowingWordmarksAfter: containerTail == nil ? nil : lastContact, linkBound: containerTail?.container,
                 allowingLogoInLastRow: hasStrongSignatureSignal
             )
         }
-        if try removeSignature() { return }
+        if try removeSignature() { return signatureStart }
         // Banner lines widen the range up to the sign-off, so it holds rows the scan never took
         // before they were read: a picture between the signature's rows (a club's crest over its
         // name, which only a wordmark may be), or the sender's own record over the club's
@@ -1149,9 +1360,116 @@ extension EmailDOMQuoteRemover {
         // below its name went, and with the wider range refused the whole signature stayed
         // (code review of PR 764). A refused range has changed nothing (`removeSignatureLines`
         // refuses before it removes), and the rewind puts back the hoist's `signatureStart`.
-        if dropBannerLines() {
-            _ = try removeSignature()
+        if dropBannerLines(), try removeSignature() { return signatureStart }
+        return nil
+    }
+
+    /// What one scan has read off the sender, for the rows it has taken so far.
+    private struct SenderScanEvidence {
+        /// A contact row holds the sender's own address, as text or as a `mailto:` link.
+        var holdsOwnAddress = false
+        /// The highest row taken that is the sender's own name.
+        var topOwnNameRow: Int?
+        /// How many rows were taken on the sender's own name above them (`takesBracketRow`).
+        var bracketRows = 0
+        /// Such a row was taken and the name row above it has not been reached yet.
+        var awaitsOwnName = false
+
+        mutating func takeOwnName(at index: Int) {
+            topOwnNameRow = index
+            awaitsOwnName = false
         }
+    }
+
+    /// Whether the sender's own name row stands above `index`, with nothing between that a
+    /// signature would not hold there: rows the caller's scan places by itself (`isPlaced`), and at
+    /// most `unplacedRowsLeft` rows it does not, each of them a field. A sign-off between is the
+    /// end of the look: a name above it signs something else. Shared by the DOM scan and the
+    /// plain-text contact pass, which place rows differently and mean the same thing by this.
+    static func reachesOwnNameRow(
+        above index: Int, lowerBound: Int, unplacedRowsLeft: Int, sender: SignatureSender,
+        text: (Int) -> String, isPlaced: (Int) -> Bool, isField: (Int) -> Bool
+    ) -> Bool {
+        var unplacedRowsLeft = unplacedRowsLeft
+        for above in stride(from: index - 1, through: lowerBound, by: -1) {
+            let row = text(above)
+            if row.isEmpty { continue }
+            if sender.isOwnNameRow(row) { return !isUnderNameHeading(above, lowerBound: 0, text: text) }
+            if isLikelySignOffLine(row) { return false }
+            if isPlaced(above) { continue }
+            guard unplacedRowsLeft > 0, isField(above) else { return false }
+            unplacedRowsLeft -= 1
+        }
+        return false
+    }
+
+    /// Whether the nearest row above `index` that has text is the heading of a form's name field.
+    /// "Name" over the sender's own name, then "Email" and "Phone" over theirs, is a form the
+    /// author filled in, not a signature.
+    static func isUnderNameHeading(_ index: Int, lowerBound: Int, text: (Int) -> String) -> Bool {
+        for above in stride(from: index - 1, through: lowerBound, by: -1) {
+            let row = text(above).trimmingCharacters(in: visibleTextTrimSet)
+            if row.isEmpty { continue }
+            return ["name", "full name"].contains(
+                row.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ":").union(.whitespaces))
+            )
+        }
+        return false
+    }
+
+    /// Whether a row no rule places may be a field of the signature the sender's own name heads: a
+    /// title, a department, a firm, a contact row's label. Not a sign-off, a postscript, a line
+    /// that introduces what follows it (but for a contact label with its colon, "Office:"), typed
+    /// text (`readsAsTypedText`) or the author's voice (`isInTheAuthorsVoice`). A row that holds an
+    /// address, or a link to a page, is a field only where the address is the sender's own: "Reach
+    /// Bob at bob@example.com" is an instruction.
+    ///
+    /// Never a row with a figure in it. A business's From name heads the details it writes for:
+    /// "Harbor Dental" over "Friday, January 5" and "10:30 AM", then its street and phone, and the
+    /// appointment went with the signature (code review of the change that added this). So did an
+    /// amount due, an order's number, a birth date and an IBAN. A phone or a street row is placed
+    /// by its own rule and never asks.
+    ///
+    /// HONEST SCOPE: details with no figure in them still go, typed or not: "Closed Monday",
+    /// "Vegetarian", "Size Large", between the sender's name and the contact rows, and a note of a
+    /// few words there ("Office closed Friday."). So does a list of names the author typed that
+    /// includes the author's own, directly above two contact rows and under no lead-in ("The team
+    /// for the visit" over "Jane Smith", "Bob Jones" and two addresses): no test of one row tells
+    /// "Bob Jones" there from a firm's name.
+    static func isSenderBracketField(_ text: String, links: [VisibleLineLink], sender: SignatureSender) -> Bool {
+        guard text.rangeOfCharacter(from: .decimalDigits) == nil,
+              !isLikelySignOffLine(text),
+              !SignatureSignOffPolicy.isAuthoredLeadInLine(text) || isContactRowLabel(text),
+              !readsAsTypedText(text), !isInTheAuthorsVoice(text),
+              !LegalDisclaimerPolicy.evidence(for: text).isPostscript,
+              text.range(of: #"^\s*(?:p\.?\s?){2,}s(?:\.|:|\s|$)"#, options: [.regularExpression, .caseInsensitive]) == nil
+        else { return false }
+        guard links.allSatisfy({ link in
+            let target = link.rawTarget.trimmingCharacters(in: .whitespaces)
+            return target.isEmpty || isSiteAddress(target) || sender.holdsOwnAddress(inLinkTarget: target)
+        }) else { return false }
+        return !holdsAddressOrSite(text) || sender.holdsOwnAddress(text)
+    }
+
+    /// A contact row's label in a cell or line of its own, colon and all: "Office:", "Email:".
+    private static func isContactRowLabel(_ text: String) -> Bool {
+        let label = text.trimmingCharacters(in: visibleTextTrimSet)
+        return matchesEntireLine(signaturePhoneKnownLabelPattern, text: label) ||
+            ["email", "e-mail", "web", "website", "address"].contains(
+                label.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ":").union(.whitespaces))
+            )
+    }
+
+    private static func holdsAddressOrSite(_ text: String) -> Bool {
+        containsEmailAddress(text) || matchesPattern(signatureURLPattern, in: text) ||
+            text.split(whereSeparator: \.isWhitespace).contains { word in
+                let host = word.prefix { $0 != "/" }
+                return host.contains(".") && matchesEntireLine(URLPatterns.bareHostLine, text: String(host))
+            }
+    }
+
+    private static func holdsOwnAddress(_ line: SignatureLine, sender: SignatureSender) -> Bool {
+        sender.holdsOwnAddress(line.text) || line.links.contains { sender.holdsOwnAddress(inLinkTarget: $0.rawTarget) }
     }
 
     /// Where a sign-off's own container ends the message: the sign-off that opens it, and the
@@ -1326,7 +1644,7 @@ extension EmailDOMQuoteRemover {
     /// First person singular, or a question (ASCII or full-width question mark). "I" is a
     /// capital and "me" lowercase or capitalized, never all capitals: "ME" is Maine's code;
     /// "my", "mine" and "myself" in any case.
-    private static func isInTheAuthorsVoice(_ text: String) -> Bool {
+    static func isInTheAuthorsVoice(_ text: String) -> Bool {
         text.contains("?") || text.contains("\u{FF1F}") ||
             text.range(of: #"(?<![\p{L}\p{N}_'’ʼ])(?:I|I['’ʼ](?:m|ll|ve|d)|[Mm]e|(?i:my|mine|myself))(?![\p{L}\p{N}_'’ʼ])"#,
                        options: .regularExpression) != nil
@@ -1816,7 +2134,12 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Consecutive name/title/company lines share one record until contact details complete it.
-    private static func hasRepeatedContactRecords(_ lines: [(text: String, isContact: Bool)]) -> Bool {
+    /// The sender's own name is a name here whatever its shape: "Jane Smith, PMP" is a row the
+    /// scan takes on the sender's word, and a stranger to this guard it let a list of two people
+    /// that it heads count as one record and go.
+    static func hasRepeatedContactRecords(
+        _ lines: [(text: String, isContact: Bool)], sender: SignatureSender
+    ) -> Bool {
         var hasPendingName = false
         var completedRecords = 0
         for line in lines {
@@ -1827,7 +2150,7 @@ extension EmailDOMQuoteRemover {
                     hasPendingName = false
                 }
             } else if isStrongSignatureSupportLine(line.text) ||
-                        isSignaturePersonNameLine(line.text) {
+                        isSignaturePersonNameLine(line.text) || sender.isOwnNameRow(line.text) {
                 hasPendingName = true
             }
         }
@@ -1835,7 +2158,9 @@ extension EmailDOMQuoteRemover {
     }
 
     /// Column headings and repeated person records distinguish directories from signatures.
-    private static func shouldPreserveContactTable(_ lines: [SignatureLine], hasStrongSignal: Bool) throws -> Bool {
+    private static func shouldPreserveContactTable(
+        _ lines: [SignatureLine], hasStrongSignal: Bool, sender: SignatureSender
+    ) throws -> Bool {
         var tables: [Element] = []
         var seenTables = Set<ObjectIdentifier>()
         var cells = Set<ObjectIdentifier>()
@@ -1873,7 +2198,7 @@ extension EmailDOMQuoteRemover {
                 if hasRepeatedContactRecords(cellLines.joined().map {
                     (text: $0.text, isContact: isTrailingSignatureContactLine($0.text) ||
                         linkedContactEvidence(links: $0.links, nonLinkText: $0.nonLinkText) != nil)
-                }) { return true }
+                }, sender: sender) { return true }
                 // Explicit contact labels such as "Email" and "Telephone" are not person names.
                 let nameCandidates = zip(texts, cellLines).compactMap { text, lines in
                     lines.contains(where: { linkedContactEvidence(links: $0.links, nonLinkText: $0.nonLinkText) != nil }) ? nil : text
@@ -1907,7 +2232,7 @@ extension EmailDOMQuoteRemover {
     /// (`isSignatureLogo`) on a line of its own: the caller passes it for a strong signature alone,
     /// one under a sign-off or with a title.
     private static func removeSignatureLines(
-        _ lines: [SignatureLine], from start: Int, through end: Int, preserving html: String,
+        _ lines: [SignatureLine], from start: Int, through end: Int, changing: Bool, preserving html: String,
         allowingWordmarksAfter tailStart: Int? = nil, linkBound: Element? = nil, allowingLogoInLastRow: Bool = false
     ) throws -> Bool {
         let first = lines[start]
@@ -1949,6 +2274,7 @@ extension EmailDOMQuoteRemover {
                 allowingLogosOnTheirOwnLine: allowingLogoInLastRow && element === lines[end].element
             ) { return false }
         }
+        guard changing else { return true }
         // SwiftSoup can reuse an ancestor's raw table HTML after a previously dirty child changes
         // (`invalidateSerializedAncestors`).
         var invalidatedAncestors = Set<ObjectIdentifier>()
@@ -2224,8 +2550,13 @@ extension EmailDOMQuoteRemover {
             matchesEntireLine(signatureLinkedEmailAddressPattern, text: address)
     }
 
+    private static func isNamedAddressLine(_ text: String) -> Bool {
+        matchesEntireLine(signatureNamedAddressPattern, text: text)
+    }
+
     private static func isSignaturePostalLine(_ text: String) -> Bool {
-        text.rangeOfCharacter(from: .decimalDigits) != nil &&
+        if isNamedAddressLine(text) { return true }
+        return text.rangeOfCharacter(from: .decimalDigits) != nil &&
             text.range(of: #"^(?:\d|suite\b|ste\b|floor\b|fl\b)"#, options: [.regularExpression, .caseInsensitive]) != nil &&
             signatureAddressPattern?.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
     }
@@ -2554,7 +2885,8 @@ extension EmailDOMQuoteRemover {
         if signatureAddressPattern?.firstMatch(in: text, options: [], range: range) != nil {
             return true
         }
-        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil {
+        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil ||
+            isNamedAddressLine(text) {
             return true
         }
         if signatureStandaloneContactLabelPattern?.firstMatch(in: text, options: [], range: range) != nil {
@@ -2582,7 +2914,8 @@ extension EmailDOMQuoteRemover {
         if signatureAddressPattern?.firstMatch(in: text, options: [], range: range) != nil {
             return true
         }
-        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil {
+        if signatureCityStateZipPattern?.firstMatch(in: text, options: [], range: range) != nil ||
+            isNamedAddressLine(text) {
             return true
         }
         if signatureStandaloneContactLabelPattern?.firstMatch(in: text, options: [], range: range) != nil {

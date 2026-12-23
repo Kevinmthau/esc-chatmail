@@ -22,7 +22,6 @@ class MessageProcessor: @unchecked Sendable {
     /// Unmeasured; the review's number.
     static let embeddedHTMLProbeFetchBudget = 8
 
-    private let emailTextProcessor = EmailTextProcessor.self
     private let emailNormalizer = EmailNormalizer.self
     private let previewClassifier: EmailPreviewClassifier
     private let fetchAttachmentData: @Sendable (_ messageId: String, _ attachmentId: String) async throws -> Data
@@ -117,12 +116,15 @@ class MessageProcessor: @unchecked Sendable {
             attachmentInfo: processedMessage.attachmentInfo
         )
 
-        try Task.checkCancellation()
-        processedMessage.cleanedSnippet = createCleanedSnippet(html: content.html, plainText: content.plainText, snippet: gmailMessage.snippet, isFromMe: processedMessage.headers.isFromMe)
+        // One sender for the list line, the preview and the pre-run below, read from the
+        // header the persister stores the row's name and address from.
+        let sender = processedMessage.headers.signatureSender
 
-        // One cleanup of the stored HTML gives both the chat preview and the
-        // rich-content pre-run (content-pipeline-cpu#2), which used to run the
-        // cleanup chain again in `MessagePersister`. Derived from the trimmed
+        // One cleanup of the stored HTML gives the chat preview, the conversation
+        // list's line and the rich-content pre-run (content-pipeline-cpu#2). The
+        // pre-run used to run the cleanup chain again in `MessagePersister`, and the
+        // list's line had a cleanup of its own, from the untrimmed part, until
+        // 2026-12-23 (`deriveHTMLCleanedSnippet`). Derived from the trimmed
         // string the persister saves and `ChatPreviewRepair` re-derives from,
         // never the untrimmed part, and the pre-run is reused only for the
         // exact string it was computed on. The two derive alike for every
@@ -144,18 +146,45 @@ class MessageProcessor: @unchecked Sendable {
             let derived = Self.deriveHTMLChatPreviewAndVerdict(
                 from: storedHTML,
                 classifiesRichContent: classifiesRichContent,
-                formatsSignOffLineBreaks: formatsSignOffLineBreaks
+                formatsSignOffLineBreaks: formatsSignOffLineBreaks,
+                sender: sender
             )
             storedHTMLDerivation = derived
             return derived
         }
+        // The same for a message with no text in its HTML: one derivation of the plain part, or
+        // of Gmail's snippet, gives both texts.
+        var plainDerivation: ChatBubbleTextProcessingResult?
+        func derivedFromPlainText() -> ChatBubbleTextProcessingResult {
+            if let plainDerivation {
+                return plainDerivation
+            }
+            var derived = Self.derivePlainText(
+                content.plainText, formatsSignOffLineBreaks: formatsSignOffLineBreaks, sender: sender
+            )
+            if derived.mainText == nil {
+                derived = Self.derivePlainText(
+                    gmailMessage.snippet, formatsSignOffLineBreaks: formatsSignOffLineBreaks, sender: sender
+                )
+            }
+            plainDerivation = derived
+            return derived
+        }
+        // Where cleaning strips everything, Gmail's snippet as it came: a row says something.
+        processedMessage.cleanedSnippet = derivedFromStoredHTML().listLine ?? derivedFromPlainText().listLine
+            ?? gmailMessage.snippet.map {
+                RawEmailSourceSanitizer.extractDisplayText(from: $0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+        try Task.checkCancellation()
         processedMessage.chatPreviewText = createChatPreviewText(
             htmlPreview: { derivedFromStoredHTML().mainText },
+            plainPreview: { derivedFromPlainText().mainText },
             plainText: content.plainText,
             snippet: gmailMessage.snippet,
             isOutgoingForward: processedMessage.headers.isFromMe &&
                 ForwardingHeuristics.isForwardedSubject(processedMessage.headers.subject),
-            formatsSignOffLineBreaks: formatsSignOffLineBreaks
+            sender: sender
         )
         if classifiesRichContent, let storedHTML {
             processedMessage.richContentPrerun = RichContentPrerun(
@@ -215,7 +244,6 @@ class MessageProcessor: @unchecked Sendable {
         // Sender patterns - strong indicators
         case senderNoreply = "sender_noreply"
         case senderNewsletter = "sender_newsletter"
-        case senderMarketing = "sender_marketing"
 
         // Sender patterns - weak indicators
         case senderNotifications = "sender_notifications"
@@ -828,97 +856,62 @@ class MessageProcessor: @unchecked Sendable {
         return text
     }
     
-    private func createCleanedSnippet(html: String?, plainText: String?, snippet: String?, isFromMe: Bool) -> String? {
-        if let fromHTML = Self.deriveHTMLCleanedSnippet(from: html) {
-            return fromHTML
-        }
 
-        if let plainText = plainText {
-            let sanitizedPlainText = RawEmailSourceSanitizer.extractDisplayText(from: plainText)
-            let result = EmailTextProcessor.createCleanSnippet(from: sanitizedPlainText, maxLength: Int.max, firstSentenceOnly: false)
-            if !result.isEmpty {
-                return result
-            }
-        }
-
-        if let snippet = snippet {
-            let sanitizedSnippet = RawEmailSourceSanitizer.extractDisplayText(from: snippet)
-            let result = EmailTextProcessor.createCleanSnippet(from: sanitizedSnippet, maxLength: Int.max, firstSentenceOnly: false)
-            if !result.isEmpty {
-                return result
-            }
-            // Ultimate fallback: return raw snippet if all cleaning strips it
-            return sanitizedSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        return nil
-    }
 
     private func createChatPreviewText(
         htmlPreview: () -> String?,
+        plainPreview: () -> String?,
         plainText: String?,
         snippet: String?,
-        isOutgoingForward: Bool = false,
-        formatsSignOffLineBreaks: Bool
+        isOutgoingForward: Bool,
+        sender: SignatureSender
     ) -> String? {
         if isOutgoingForward {
             let outgoingForwardPreview = createOutgoingForwardChatPreviewText(
                 plainText: plainText,
-                snippet: snippet
+                snippet: snippet,
+                sender: sender
             )
             if outgoingForwardPreview.handled {
                 return outgoingForwardPreview.text
             }
         }
 
-        if let htmlPreview = htmlPreview() {
-            return htmlPreview
-        }
+        return htmlPreview() ?? plainPreview()
+    }
 
-        if let plainPreview = processedChatPreviewText(
-            content: plainText,
-            inputKind: .plainText,
+    /// The bubble's derivation of text with no HTML: a plain part, or Gmail's snippet.
+    private static func derivePlainText(
+        _ text: String?,
+        formatsSignOffLineBreaks: Bool = true,
+        sender: SignatureSender
+    ) -> ChatBubbleTextProcessingResult {
+        ChatBubbleTextProcessor.plainTextOnlyFallback(
+            from: text,
             sanitizeRawEmailSource: true,
-            formatsSignOffLineBreaks: formatsSignOffLineBreaks
-        ) {
-            return plainPreview
-        }
-
-        return processedChatPreviewText(
-            content: snippet,
-            inputKind: .plainText,
-            sanitizeRawEmailSource: true,
-            formatsSignOffLineBreaks: formatsSignOffLineBreaks
+            formatSignOffLineBreaks: formatsSignOffLineBreaks,
+            sender: sender
         )
     }
 
-    /// The HTML half of `createCleanedSnippet`: the conversation list's text for a body, with
-    /// its quote and signature removed, else the whole body's text where removal leaves
-    /// nothing; nil where the HTML has no text at all, for ingest to try the plain part and
-    /// Gmail's snippet. Shared by ingest and the versioned repair
-    /// (`ChatPreviewRepair.receivedHTMLRederivation`), which re-derives a stored row's
-    /// snippet with its preview: until 2026-12-18 only ingest derived it, so a row synced
-    /// before a cleanup fix kept the signature the fix removes in its list line.
-    static func deriveHTMLCleanedSnippet(from html: String?) -> String? {
-        guard let html else { return nil }
-        let snippetReadyHTML = prepareHTMLForSnippet(html)
-        // First try to remove quoted content for snippets
-        let cleanedHTML = EmailTextProcessor.removeQuotedFromHTML(snippetReadyHTML) ?? snippetReadyHTML
-        let plainFromHTML = EmailTextProcessor.extractPlainFromHTML(cleanedHTML)
-        let result = EmailTextProcessor.createCleanSnippet(from: plainFromHTML, maxLength: Int.max, firstSentenceOnly: false)
-        if !result.isEmpty {
-            return result
-        }
-
-        // If quote removal stripped everything, try without HTML quote removal
-        let plainFromRawHTML = EmailTextProcessor.extractPlainFromHTML(snippetReadyHTML)
-        let fallbackResult = EmailTextProcessor.createCleanSnippet(from: plainFromRawHTML, maxLength: Int.max, firstSentenceOnly: false)
-        return fallbackResult.isEmpty ? nil : fallbackResult
+    /// The conversation list's line for an HTML body, from the bubble's derivation
+    /// (`ChatBubbleTextProcessingResult.listLine`), or nil where that leaves no text, for ingest
+    /// to try the plain part and Gmail's snippet. Ingest and the versioned repair
+    /// (`ChatPreviewRepair.receivedHTMLRederivation`) read it off the derivation they make for
+    /// the preview; this is that answer alone.
+    ///
+    /// Until 2026-12-23 the list had a cleanup of its own: one removal mode where the bubble has
+    /// three behind a check, hidden elements cut from the string, then the plain-text quote and
+    /// signature removal over what the DOM pass had already cleaned. The two disagreed by
+    /// construction, and each fix to one was owed to the other: the list kept a signature the
+    /// bubble had lost, ran two rows together, and lost authored lines the bubble kept.
+    static func deriveHTMLCleanedSnippet(from html: String?, sender: SignatureSender) -> String? {
+        deriveHTMLChatPreviewAndVerdict(from: html, classifiesRichContent: false, sender: sender).listLine
     }
 
     /// Shared by ingest and the versioned repair; never mutates canonical HTML.
-    static func deriveHTMLChatPreview(from html: String?) -> String? {
-        deriveHTMLChatPreviewAndVerdict(from: html, classifiesRichContent: false).mainText
+    static func deriveHTMLChatPreview(from html: String?, sender: SignatureSender) -> String? {
+        deriveHTMLChatPreviewAndVerdict(from: html, classifiesRichContent: false, sender: sender).mainText
     }
 
     /// `deriveHTMLChatPreview` and, with `classifiesRichContent`, the
@@ -931,107 +924,33 @@ class MessageProcessor: @unchecked Sendable {
     static func deriveHTMLChatPreviewAndVerdict(
         from html: String?,
         classifiesRichContent: Bool,
-        formatsSignOffLineBreaks: Bool = true
+        formatsSignOffLineBreaks: Bool = true,
+        sender: SignatureSender
     ) -> ChatBubbleTextProcessingResult {
         ChatBubbleTextProcessor.htmlCompatibilityFallback(
             from: html,
             classifyRichContent: classifiesRichContent,
-            formatSignOffLineBreaks: formatsSignOffLineBreaks
+            formatSignOffLineBreaks: formatsSignOffLineBreaks,
+            sender: sender
         )
     }
 
     private func createOutgoingForwardChatPreviewText(
         plainText: String?,
-        snippet: String?
+        snippet: String?,
+        sender: SignatureSender
     ) -> (handled: Bool, text: String?) {
         if ForwardingHeuristics.indicatesForwarding(subject: nil, contentCandidates: [plainText]) {
-            return (true, processedChatPreviewText(
-                content: plainText,
-                inputKind: .plainText,
-                sanitizeRawEmailSource: true
-            ))
+            return (true, Self.derivePlainText(plainText, sender: sender).mainText)
         }
 
         if ForwardingHeuristics.indicatesForwarding(subject: nil, contentCandidates: [snippet]) {
-            return (true, processedChatPreviewText(
-                content: snippet,
-                inputKind: .plainText,
-                sanitizeRawEmailSource: true
-            ))
+            return (true, Self.derivePlainText(snippet, sender: sender).mainText)
         }
 
         return (false, nil)
     }
 
-    /// `formatsSignOffLineBreaks` reaches the HTML and plain-text branches;
-    /// the auto-detect branch, which only legacy callers use, keeps the
-    /// default.
-    private func processedChatPreviewText(
-        content: String?,
-        inputKind: ChatBubbleTextInputKind,
-        sanitizeRawEmailSource: Bool,
-        formatsSignOffLineBreaks: Bool = true
-    ) -> String? {
-        let result: ChatBubbleTextProcessingResult
-        switch inputKind {
-        case .html:
-            result = ChatBubbleTextProcessor.htmlCompatibilityFallback(
-                from: content,
-                classifyRichContent: false,
-                formatSignOffLineBreaks: formatsSignOffLineBreaks
-            )
-        case .plainText:
-            result = ChatBubbleTextProcessor.plainTextOnlyFallback(
-                from: content,
-                sanitizeRawEmailSource: sanitizeRawEmailSource,
-                formatSignOffLineBreaks: formatsSignOffLineBreaks
-            )
-        case .autoDetectHTML:
-            result = ChatBubbleTextProcessor.legacyAutoDetectedFallback(
-                from: content,
-                sanitizeRawEmailSource: sanitizeRawEmailSource,
-                classifyRichContent: false
-            )
-        }
-        return result.mainText
-    }
-
-    // prepareHTMLForSnippet's three patterns: `<head\b[^>]*>[\s\S]*?</head>`
-    // (.caseInsensitive), `<!--[\s\S]*?-->` (no options) and the hidden-element
-    // pattern (`HiddenElementRule.snippet`, which documents it and its one
-    // difference), each removed with the result its regex gave but
-    // read once (`HTMLMarkupScan`): the regexes reread the rest of the text at
-    // every start with nothing to close it.
-    private static let snippetHeadElementRule = HTMLBlockRule(
-        start: "<head\\b",
-        close: "</head>",
-        readsToTagEnd: true,
-        options: [.caseInsensitive]
-    )
-
-    private static let snippetHTMLCommentRule = HTMLBlockRule(
-        start: "<!--",
-        close: "-->",
-        readsToTagEnd: false,
-        options: []
-    )
-
-    /// Prepares HTML for snippet extraction by removing metadata and hidden preheaders
-    /// that frequently pollute conversation list previews (e.g., title tags, Outlook comments).
-    private static func prepareHTMLForSnippet(_ html: String) -> String {
-        var cleaned = html
-
-        // Remove HTML head content (title, meta, style, mso settings, etc.)
-        cleaned = Self.snippetHeadElementRule?.removingBlocks(from: cleaned) ?? cleaned
-
-        // Remove HTML comments, including Outlook conditional blocks.
-        cleaned = Self.snippetHTMLCommentRule?.removingBlocks(from: cleaned) ?? cleaned
-
-        // Remove hidden preheader/style-hiding elements.
-        cleaned = HTMLMarkupScan.removingHiddenElements(from: cleaned)
-
-        return cleaned
-    }
 
     private func checkForAttachments(in part: MessagePart) -> Bool {
         if part.body?.attachmentId != nil {
@@ -1140,9 +1059,14 @@ struct ProcessedMessage: Sendable {
     var richContentPrerun: RichContentPrerun?
 }
 
-/// The rich-content classifier's answer for one exact HTML string. It carries
-/// the string so the answer can only be reused for that string
-/// (`MessagePersister.stampRichContentVerdict`).
+/// The rich-content classifier's answer for one exact HTML string, cleaned with
+/// the sender of the `ProcessedMessage` it rides on
+/// (`ProcessedHeaders.signatureSender`). It carries the string so the answer
+/// can only be reused for that string (`MessagePersister.stampRichContentVerdict`);
+/// it carries no sender, because the stamp it is reused in reads the row that
+/// same `ProcessedMessage` has just written. The two differ only on an update
+/// whose header gives no address, where the row keeps the address it had: the
+/// loader then disagrees with the stamped verdict and its refresh corrects it.
 struct RichContentPrerun: Sendable, Equatable {
     let html: String
     let isRich: Bool
@@ -1193,6 +1117,19 @@ struct ProcessedHeaders: Sendable {
     var listUnsubscribePost: String?
     var listId: String?
     var precedence: String?
+
+    /// Who sent the message, as its signature decisions read it: the From header's name and
+    /// address by the two readers the persister stores `Message.senderName` and
+    /// `senderEmail` with, so the row's own value (`Message.signatureSender`) is this one
+    /// once the row is written, and `.unknown` for own mail. Ingest's three reads (the list
+    /// line, the preview and the rich-content pre-run) all come through here.
+    var signatureSender: SignatureSender {
+        SignatureSender.of(
+            senderName: from.flatMap { EmailNormalizer.extractDisplayName(from: $0) },
+            senderEmail: from.flatMap { EmailNormalizer.extractEmail(from: $0) },
+            isFromMe: isFromMe
+        )
+    }
 }
 
 struct EmailAddress: Sendable {

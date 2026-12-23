@@ -4,18 +4,39 @@ import Foundation
 /// Loads a message's stored body for the chat-bubble compatibility path and
 /// computes the source signatures that key its derived-content cache entries.
 enum MessageBubbleContentSource {
-    static let chatBubblePreviewMode = "chat-bubble-preview"
+    private static let chatBubblePreviewMode = "chat-bubble-preview"
+    private static let richContentAnalysisMode = "rich-content-analysis"
+
+    /// Variant of a message's memoized compatibility text, which is derived with `sender`.
+    ///
+    /// The sender is in the key because a refetch can rewrite the row's From name, address
+    /// and own flag while the source signature stays as it was: a row that mounted between
+    /// sync's invalidation and its save refilled the entry under the old sender, and the
+    /// load the new sender then restarted was handed that entry back. The mode strings are
+    /// private so nothing can ask the cache for a variant without saying whose it is.
+    static func chatBubblePreviewVariantKey(for sender: SignatureSender) -> RenderedMessageVariantKey {
+        RenderedMessageVariantKey("\(chatBubblePreviewMode)|sender:\(sender.cacheKeyComponent)")
+    }
+
     /// Variant of the memoized classifier answer for a message's HTML candidate
     /// (`RichContentVerdictResolver.classifierCandidate`): the classifier term only,
-    /// not the whole verdict.
-    static let richContentAnalysisMode = "rich-content-analysis"
+    /// not the whole verdict. The classifier cleans the candidate with `sender`, so the
+    /// key holds it, for the reason `chatBubblePreviewVariantKey` gives.
+    static func richContentAnalysisVariantKey(for sender: SignatureSender) -> RenderedMessageVariantKey {
+        RenderedMessageVariantKey("\(richContentAnalysisMode)|sender:\(sender.cacheKeyComponent)")
+    }
 
     /// Process a single message - can be called from background thread
+    ///
+    /// - Parameter sender: who sent the message: the request's for the bubble loader
+    ///   (`MessageBubbleContentRequest.signatureSender`), the row's for the blank-preview
+    ///   backfill (`Message.signatureSender`).
     static func processMessage(
         messageId: String,
         bodyStorageURI: String? = nil,
         handler: HTMLContentHandler,
-        expectedAccountGeneration: HTMLContentAccountGeneration? = nil
+        expectedAccountGeneration: HTMLContentAccountGeneration? = nil,
+        sender: SignatureSender
     ) -> (plainText: String?, hasRichContent: Bool, quotedParts: [QuotedPart]) {
         let html = loadHTML(
             messageId: messageId,
@@ -26,7 +47,8 @@ enum MessageBubbleContentSource {
         if let html {
             let result = ChatBubbleTextProcessor.htmlCompatibilityFallback(
                 from: html,
-                classifyRichContent: true
+                classifyRichContent: true,
+                sender: sender
             )
             return (result.mainText, result.hasRichContent, result.quotedParts)
         }
@@ -38,18 +60,20 @@ enum MessageBubbleContentSource {
     /// produced any. Shared by the bubble loader's compatibility path and the
     /// blank-preview backfill so a backfilled preview matches what the bubble
     /// already showed.
-    static func bodyTextFallback(from bodyText: String) -> ChatBubbleTextProcessingResult {
+    static func bodyTextFallback(from bodyText: String, sender: SignatureSender) -> ChatBubbleTextProcessingResult {
         let fallbackContent = RawEmailSourceSanitizer.extractHTMLText(from: bodyText) ?? bodyText
         if fallbackContent != bodyText {
             return ChatBubbleTextProcessor.htmlCompatibilityFallback(
                 from: fallbackContent,
-                classifyRichContent: true
+                classifyRichContent: true,
+                sender: sender
             )
         }
         return ChatBubbleTextProcessor.legacyAutoDetectedFallback(
             from: fallbackContent,
             sanitizeRawEmailSource: true,
-            classifyRichContent: true
+            classifyRichContent: true,
+            sender: sender
         )
     }
 

@@ -48,9 +48,14 @@ final class OwnMessageSignOffPreviewTests: XCTestCase {
             processed.chatPreviewText,
             "Can you please email them directly to coordinate?\n\nThank you!"
         )
+        // The repair's derivation, with the sender the repair reads off the row: the
+        // header's, which ingest derived with.
         XCTAssertEqual(
             processed.chatPreviewText,
-            MessageProcessor.deriveHTMLChatPreview(from: try XCTUnwrap(processed.storedHTML))
+            MessageProcessor.deriveHTMLChatPreview(
+                from: try XCTUnwrap(processed.storedHTML),
+                sender: SignatureSender(displayName: "Someone", address: "sender@example.com")
+            )
         )
     }
 

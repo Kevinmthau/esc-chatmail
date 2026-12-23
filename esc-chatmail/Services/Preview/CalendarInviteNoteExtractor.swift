@@ -101,11 +101,14 @@ enum CalendarInviteNoteExtractor {
 
         let noteText = lines[..<boundary].joined(separator: "\n")
         // Already sanitized and entity-decoded above (`normalizedSignalText`): decoding again
-        // would turn a literal "&lt;" the sender typed into "<".
+        // would turn a literal "&lt;" the sender typed into "<". Cleaned with no sender: the
+        // extractor is given the stored text alone, and its memo's key holds none
+        // (`Message.calendarInviteDetails`).
         let note = ChatBubbleTextProcessor.plainTextOnlyFallback(
             from: noteText,
             sanitizeRawEmailSource: false,
-            decodeHTMLEntities: false
+            decodeHTMLEntities: false,
+            sender: .unknown
         ).mainText
         let headEnd = min(lines.count, boundary + eventBlockHeadLineLimit)
         return Split(

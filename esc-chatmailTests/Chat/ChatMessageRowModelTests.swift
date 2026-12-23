@@ -1320,9 +1320,53 @@ final class ChatMessageRowModelTests: XCTestCase {
                 isFromMe: false,
                 bodyStorageURI: bodyStorageURI,
                 bodyText: "  Raw body, untrimmed \n",
-                snippet: "Raw snippet"
+                snippet: "Raw snippet",
+                // The row's own sender, `MessageBuilder`'s default.
+                sender: SignatureSender(displayName: "Test Sender", address: "sender@example.com")
             )
         )
+    }
+
+    /// The request's sender is the row's own header name and address, the fields the
+    /// verdict's writers read off the stored row, and never the effective address: where the
+    /// header named no address that one is the From participant's, and a load that cleaned
+    /// with it would disagree with the verdict the writers stored.
+    ///
+    /// Revert-check: `signatureSender: signatureSender` in
+    /// `ChatMessageRowModel.makeContentRequest` built from `effectiveSenderEmail` (the
+    /// request then carries the participant's address); `ChatMessageRowModel.signatureSender`
+    /// dropping `isFromMe` (the own row then carries its header's sender).
+    func testMakeContentRequest_signatureSender_isTheRowsHeaderSender_andUnknownForAnOwnRow() throws {
+        let person = PersonBuilder()
+            .withEmail("participant@example.com")
+            .withDisplayName("Participant Person")
+            .build(in: viewContext)
+        let received = MessageBuilder()
+            .withId("sender-request-\(UUID().uuidString)")
+            .withSender(email: "", name: "Header Sender")
+            .build(in: viewContext)
+        let participant = viewContext.insertTestObject(MessageParticipant.self)
+        participant.id = UUID()
+        participant.participantKind = .from
+        participant.message = received
+        participant.person = person
+        let own = MessageBuilder()
+            .withId("sender-request-own-\(UUID().uuidString)")
+            .withSender(email: "me@example.com", name: "Morgan Example")
+            .fromMe()
+            .build(in: viewContext)
+        try viewContext.obtainPermanentIDs(for: [received, participant, own])
+        try viewContext.save()
+
+        let request = ChatMessageRowModelMapper.map(received).makeContentRequest()
+        XCTAssertEqual(request.effectiveSenderEmail, "participant@example.com", "Fixture: the effective address is the participant's")
+        XCTAssertEqual(request.signatureSender, SignatureSender(displayName: "Header Sender", address: nil))
+        XCTAssertEqual(request.signatureSender, received.signatureSender)
+        XCTAssertEqual(request.richContentVerdictInputs.sender, request.signatureSender)
+
+        let ownRequest = ChatMessageRowModelMapper.map(own).makeContentRequest()
+        XCTAssertEqual(ownRequest.signatureSender, .unknown)
+        XCTAssertEqual(own.signatureSender, .unknown)
     }
 
     /// A verdict write (sync, the launch backfill, the refresher) must re-render the row but

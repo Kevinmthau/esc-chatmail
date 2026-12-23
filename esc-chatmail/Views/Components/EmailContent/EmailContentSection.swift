@@ -269,6 +269,7 @@ struct EmailContentSection: View {
                 isNewsletter: message.isNewsletter,
                 isForwardedEmail: message.isForwardedEmail,
                 cleanupMode: message.htmlDisplayCleanupMode,
+                sender: message.signatureSender,
                 isDarkMode: key.isDarkMode,
                 isLikelyCalendarInvite: message.isLikelyCalendarInvite
             )

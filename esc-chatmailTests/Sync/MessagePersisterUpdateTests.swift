@@ -667,6 +667,85 @@ final class MessagePersisterUpdateTests: XCTestCase {
         await fulfillment(of: [noSourceChangeExpectation], timeout: 0.2)
     }
 
+    /// A refetch that changes only the row's sender frees what was rendered for the sender
+    /// the row had: nothing asks for it again, since every value derived with a sender is
+    /// kept under that sender's key.
+    ///
+    /// Revert-check: the sender term of `shouldInvalidateRenderedContent` in
+    /// `MessagePersister.performExistingMessageUpdate` (without it the entry stays).
+    func testUpdateExistingMessage_changedSenderWithUnchangedHTML_invalidatesRenderedContent() async throws {
+        let contentHandler = HTMLContentHandler.shared
+        let messageId = "message-sender-changed-\(UUID().uuidString)"
+        let html = "<!DOCTYPE html><html><body><p>SAME_HTML_TOKEN</p></body></html>"
+        await RenderedMessageCache.shared.invalidate(messageId: messageId)
+        defer { contentHandler.deleteHTML(for: messageId) }
+        let storedURL = try XCTUnwrap(contentHandler.saveHTML(html, for: messageId))
+        let sourceSignature = try XCTUnwrap(
+            contentHandler.canonicalHTMLSourceSignature(messageId: messageId, bodyStorageURI: storedURL.absoluteString)
+        )
+
+        let conversation = ConversationBuilder.simple(in: context)
+        let existingMessage = MessageBuilder()
+            .withId(messageId)
+            .withSubject("Stable subject")
+            .withSender(email: "sender@example.com", name: "Sam Sender")
+            .withSnippet("Stable snippet")
+            .withBody("Stable plain text")
+            .inConversation(conversation)
+            .build(in: context)
+        existingMessage.bodyStorageURI = storedURL.absoluteString
+        existingMessage.chatPreviewText = "Preferred chat preview"
+        let threadID = existingMessage.gmThreadId
+        let internalDate = existingMessage.internalDate
+        let isUnread = existingMessage.isUnread
+        let syncContext: NSManagedObjectContext = context
+
+        func update(from: String) async -> Bool {
+            var headers = ProcessedHeaders()
+            headers.subject = "Stable subject"
+            headers.from = from
+            headers.isFromMe = false
+            let processedMessage = ProcessedMessage(
+                id: messageId,
+                gmThreadId: threadID,
+                snippet: "Stable snippet",
+                cleanedSnippet: "Stable snippet",
+                chatPreviewText: "Preferred chat preview",
+                internalDate: internalDate,
+                headers: headers,
+                htmlBody: html,
+                plainTextBody: "Stable plain text",
+                labelIds: [],
+                isUnread: isUnread,
+                isNewsletter: false,
+                hasAttachments: false,
+                attachmentInfo: []
+            )
+            return await MessagePersister(htmlContentHandler: contentHandler)
+                .updateExistingMessage(processedMessage, labelIds: nil, in: syncContext)
+        }
+        func seedRenderedEntry() async {
+            _ = await RenderedMessageCache.shared.wrappedOriginalHTML(
+                messageId: messageId,
+                sourceSignature: sourceSignature,
+                variantKey: "original-test"
+            ) {
+                "wrapped stable html"
+            }
+        }
+
+        await seedRenderedEntry()
+        let didUpdateSameSender = await update(from: "Sam Sender <sender@example.com>")
+        XCTAssertTrue(didUpdateSameSender)
+        let keptArtifacts = await RenderedMessageCache.shared.artifacts(messageId: messageId, sourceSignature: sourceSignature)
+        XCTAssertNotNil(keptArtifacts, "Fixture: an update that changes nothing keeps the entry")
+
+        let didUpdateRenamed = await update(from: "Sam Signer <sender@example.com>")
+        XCTAssertTrue(didUpdateRenamed)
+        let artifactsAfterRename = await RenderedMessageCache.shared.artifacts(messageId: messageId, sourceSignature: sourceSignature)
+        XCTAssertNil(artifactsAfterRename)
+    }
+
     func testSaveMessage_newHTMLMessage_savesHTMLOnce() async throws {
         var headers = ProcessedHeaders()
         headers.subject = "HTML message"

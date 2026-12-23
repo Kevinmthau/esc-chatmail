@@ -143,7 +143,8 @@ enum PlainTextQuoteRemover {
     /// `quoteIndicatorPatternStrings`), so each is tried at every occurrence of
     /// its start literal at the cost of its bounds: about 36 µs each, 4 to 5 s
     /// a megabyte of crafted text for each pattern on a path that is not capped
-    /// (the ingest snippet, `TextSnippetCreator`, reads the whole body). Past
+    /// (the optimistic row's line and a reply's quote, `TextSnippetCreator` and
+    /// `MimeBuilder`, read the whole body). Past
     /// this many occurrences the search stops a little after the last one it
     /// tries (`quotedAttributionSearchTail`), which bounds each pattern at
     /// about 40 ms. The text itself is never cut: the other patterns and
@@ -188,17 +189,25 @@ enum PlainTextQuoteRemover {
 
     /// Removes quoted text from plain text email content
     /// - Parameter text: The plain text content to clean
+    /// - Parameter sender: Who sent the message the text is the body of; `.unknown` for own
+    ///   mail and for text with no message. Required, with no default.
     /// - Returns: Text with quotes and signatures removed, or nil if input was nil
-    static func removeQuotes(from text: String?) -> String? {
+    static func removeQuotes(from text: String?, sender: SignatureSender) -> String? {
         guard let text = text else { return nil }
-        return extractQuotes(from: text).mainContent
+        return extractQuotes(from: text, sender: sender).mainContent
     }
 
     /// Extracts quotes from plain text email content, returning both main content and quoted parts
     /// - Parameter text: The plain text content to process
     /// - Parameter removingSignature: Whether to remove trailing signature blocks from the main content
+    /// - Parameter sender: Who sent the message, for the signature pass. A caller that removes
+    ///   no signature makes no signature decision and passes `.unknown`.
     /// - Returns: QuoteExtractionResult with main content and extracted quotes
-    static func extractQuotes(from text: String, removingSignature: Bool = true) -> QuoteExtractionResult {
+    static func extractQuotes(
+        from text: String,
+        removingSignature: Bool = true,
+        sender: SignatureSender
+    ) -> QuoteExtractionResult {
         var cleanText = text
         var quotedParts: [QuotedPart] = []
         var earliestQuoteIndex = cleanText.count
@@ -259,7 +268,7 @@ enum PlainTextQuoteRemover {
             cleanText = RepeatedSignatureRemover.removeSignature(from: cleanText) {
                 quotedParts.map(\.text).joined(separator: "\n")
             }
-            cleanText = removeSignature(from: cleanText)
+            cleanText = removeSignature(from: cleanText, sender: sender)
         }
 
         let mainContent = cleanText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -268,9 +277,10 @@ enum PlainTextQuoteRemover {
 
     /// Removes email signatures and boilerplate from text
     /// - Parameter text: The text to clean
+    /// - Parameter sender: Who sent the message the text is the body of
     /// - Returns: Text with signature removed
-    static func removeSignature(from text: String) -> String {
-        PlainTextSignatureRemover.removeSignature(from: text)
+    static func removeSignature(from text: String, sender: SignatureSender) -> String {
+        PlainTextSignatureRemover.removeSignature(from: text, sender: sender)
     }
 
     // MARK: - Private Helpers
@@ -326,11 +336,6 @@ enum PlainTextQuoteRemover {
         let remainingQuotedRegion = lines[...lastQuoteMarkerLineIndex]
             .joined(separator: "\n")
         return (content, remainingQuotedRegion)
-    }
-
-    /// Finds the earliest match of any quote indicator pattern
-    private static func findEarliestPatternMatch(in text: String) -> Int {
-        return findEarliestPatternMatchWithAttribution(in: text).0
     }
 
     /// Finds the earliest match of any quote indicator pattern, returning both index and attribution.

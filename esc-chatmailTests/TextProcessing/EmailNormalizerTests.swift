@@ -171,38 +171,6 @@ final class EmailNormalizerTests: XCTestCase {
         XCTAssertNil(result)
     }
 
-    // MARK: - extractAllEmails Tests
-
-    func testExtractAllEmails_singleEmail_returnsArray() {
-        let result = EmailNormalizer.extractAllEmails(from: "john@example.com")
-        XCTAssertEqual(result, ["john@example.com"])
-    }
-
-    func testExtractAllEmails_multipleEmails_returnsAll() {
-        let result = EmailNormalizer.extractAllEmails(from: "john@example.com, jane@example.com")
-        XCTAssertEqual(result, ["john@example.com", "jane@example.com"])
-    }
-
-    func testExtractAllEmails_mixedFormats_extractsAll() {
-        let result = EmailNormalizer.extractAllEmails(from: "John <john@example.com>, jane@example.com")
-        XCTAssertEqual(result, ["john@example.com", "jane@example.com"])
-    }
-
-    func testExtractAllEmails_commentDisplayName_extractsBareEmail() {
-        let result = EmailNormalizer.extractAllEmails(from: "john@example.com (John Smith)")
-        XCTAssertEqual(result, ["john@example.com"])
-    }
-
-    func testExtractAllEmails_emptyString_returnsEmpty() {
-        let result = EmailNormalizer.extractAllEmails(from: "")
-        XCTAssertEqual(result, [])
-    }
-
-    func testExtractAllEmails_noEmails_returnsEmpty() {
-        let result = EmailNormalizer.extractAllEmails(from: "John, Jane")
-        XCTAssertEqual(result, [])
-    }
-
     // MARK: - extractDisplayName Tests
 
     func testExtractDisplayName_nameAngleBrackets_extractsName() {

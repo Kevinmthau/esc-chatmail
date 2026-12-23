@@ -7,7 +7,8 @@ extension MessagePersister {
     /// Stamps `message`'s rich-content verdict from the state this call leaves
     /// stored, in the same context save as the row itself, so a row is never
     /// committed with a verdict that describes other inputs. Call it only once
-    /// `isFromMe`, `bodyText`, `snippet` and `bodyStorageURI` are final.
+    /// `isFromMe`, `bodyText`, `snippet`, `bodyStorageURI` and the sender
+    /// (`senderName`, `senderEmail`) are final.
     ///
     /// The verdict is `RichContentVerdictResolver`'s, the same rule the bubble
     /// loader evaluates, over the same stored inputs. Evaluating anything else
@@ -35,15 +36,16 @@ extension MessagePersister {
         // An evaluation that could not read the stored state stamps unknown,
         // not the previous value: this call changed the inputs, so a verdict
         // kept from before them would be rendered as known.
+        let inputs = message.richContentVerdictInputs
         message.storedRichContentVerdict = RichContentVerdictResolver.verdict(
-            for: message.richContentVerdictInputs,
+            for: inputs,
             storedHTML: savedHTML.map { .justSaved($0) } ?? .readThroughHandler,
             handler: htmlContentHandler,
             classify: { html in
                 if let prerun, prerun.html == html {
                     return prerun.isRich
                 }
-                return RichContentClassifier.hasGenuineRichContentAfterCleanup(html)
+                return RichContentClassifier.hasGenuineRichContentAfterCleanup(html, sender: inputs.sender)
             }
         )
     }

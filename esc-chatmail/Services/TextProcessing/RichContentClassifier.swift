@@ -9,8 +9,12 @@ import Foundation
 enum RichContentClassifier {
     /// Runs the chat-bubble HTML cleanup chain first so quoted history and
     /// signatures do not count toward the classification.
-    static func hasGenuineRichContentAfterCleanup(_ html: String) -> Bool {
-        let cleanup = ChatBubbleTextProcessor.cleanedHTMLForProcessing(html)
+    ///
+    /// - Parameter sender: who sent the message, for the cleanup's signature decisions
+    ///   (`RichContentVerdictInputs.sender` for the verdict's writers and the loader).
+    ///   `hasGenuineRichContent` below takes none: it reads HTML that is already cleaned.
+    static func hasGenuineRichContentAfterCleanup(_ html: String, sender: SignatureSender) -> Bool {
+        let cleanup = ChatBubbleTextProcessor.cleanedHTMLForProcessing(html, sender: sender)
         return hasGenuineRichContent(cleanup.html)
     }
 
@@ -647,11 +651,10 @@ enum RichContentClassifier {
                value.split(whereSeparator: \.isWhitespace).contains(where: { $0.contains("preheader") }) {
                 return true
             }
-            if attribute == "style" {
-                let compact = value.filter { !$0.isWhitespace }
-                if compact.contains("display:none") || compact.contains("visibility:hidden") || compact.contains("mso-hide:all") {
-                    return true
-                }
+            // What the gate at the top lets through covers these three; a longer list needs it too.
+            if attribute == "style",
+               HiddenElementStyle.hides(element: "", style: value, counting: [.noDisplay, .notVisible, .outlookHidden]) {
+                return true
             }
         }
         return false

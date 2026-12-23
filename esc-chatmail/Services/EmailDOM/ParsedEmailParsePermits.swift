@@ -73,14 +73,4 @@ final class ParsedEmailParsePermits: @unchecked Sendable {
         lock.unlock()
         newest.continuation.resume(returning: true)
     }
-
-#if DEBUG
-    var debugWaiterCount: Int {
-        lock.withLock { waiters.count }
-    }
-
-    var debugAvailableCount: Int {
-        lock.withLock { available }
-    }
-#endif
 }

@@ -895,6 +895,54 @@ final class HTMLContentLoaderTests: XCTestCase {
 #endif
     }
 
+    /// A preview is cleaned with the row's sender, and a refetch can change that sender while
+    /// the HTML stays as it was, so a preview's cached result is one sender's. The original
+    /// reader cleans nothing and its keys hold no sender.
+    ///
+    /// Revert-check: `"sender:\(sender.cacheKeyComponent)"` in
+    /// `HTMLContentLoader.cacheVariantKey` (a constant there, two senders' previews share one
+    /// key and one cached result).
+    func testCacheVariantKey_previewIsOneSenders_andTheOriginalReadersHoldsNone() async {
+        let messageId = "html-loader-sender-variant-\(UUID().uuidString)"
+        defer { contentHandler.deleteHTML(for: messageId) }
+        let jane = SignatureSender(displayName: "Jane Smith", address: "jane@example.com")
+        let sameSender = SignatureSender(displayName: "JANE SMITH", address: " Jane@Example.com ")
+        let renamed = SignatureSender(displayName: "Jane Smythe", address: "jane@example.com")
+        func key(_ sender: SignatureSender, _ purpose: HTMLDisplayPurpose) -> NSString {
+            loader.cacheVariantKey(
+                messageId: messageId,
+                plainText: nil,
+                senderEmail: "jane@example.com",
+                subject: "Subject",
+                isDarkMode: false,
+                cleanupMode: .quotedAndSignature,
+                sender: sender,
+                displayPurpose: purpose,
+                originalHTMLPreference: .automatic
+            )
+        }
+        XCTAssertEqual(key(jane, .preview), key(sameSender, .preview))
+        XCTAssertNotEqual(key(jane, .preview), key(renamed, .preview))
+        XCTAssertNotEqual(key(jane, .preview), key(.unknown, .preview))
+        XCTAssertEqual(key(jane, .original), key(renamed, .original))
+
+        _ = contentHandler.saveHTML("<div>Body for the sender's own preview</div>", for: messageId)
+        for sender in [jane, sameSender, renamed] {
+            let result = await loader.loadContent(
+                messageId: messageId,
+                bodyStorageURI: nil,
+                isDarkMode: false,
+                cleanupMode: .quotedAndSignature,
+                sender: sender,
+                displayPurpose: .preview
+            )
+            XCTAssertNotNil(result.html)
+        }
+#if DEBUG
+        XCTAssertEqual(loader.debugCachedVariantCount(for: messageId), 2)
+#endif
+    }
+
     func testPrepareOriginalHTML_stripsDangerousMarkupAndInjectsHardenedCSP() async {
         let messageId = "html-loader-original-noscrub-\(UUID().uuidString)"
         let originalHTML = """

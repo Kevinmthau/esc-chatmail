@@ -21,19 +21,19 @@ final class EmailDocumentTests: XCTestCase {
         // SwiftSoup parses empty into an empty document; this should not crash.
         let doc = EmailDocument.tryParse("")
         XCTAssertNotNil(doc)
-        XCTAssertEqual(doc?.plainText(preserveParagraphs: true), "")
+        XCTAssertEqual(doc?.plainText(), "")
     }
 
     // MARK: - Plain text extraction
 
     func testPlainText_simpleParagraph() {
         let doc = EmailDocument.tryParse("<p>Hello, world.</p>")
-        XCTAssertEqual(doc?.plainText(preserveParagraphs: true), "Hello, world.")
+        XCTAssertEqual(doc?.plainText(), "Hello, world.")
     }
 
     func testPlainText_multipleParagraphs_separatedByParagraphBreak() {
         let html = "<p>First.</p><p>Second.</p>"
-        let text = EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true) ?? ""
+        let text = EmailDocument.tryParse(html)?.plainText() ?? ""
         XCTAssertTrue(text.contains("First."))
         XCTAssertTrue(text.contains("Second."))
         XCTAssertTrue(text.contains("\n\n"), "Paragraph break should be preserved between blocks: \(text)")
@@ -46,7 +46,6 @@ final class EmailDocumentTests: XCTestCase {
         <div>Janet</div>
         """
         let text = EmailDocument.tryParse(html)?.plainText(
-            preserveParagraphs: true,
             divsAsLineBreaks: true
         ) ?? ""
 
@@ -55,7 +54,7 @@ final class EmailDocumentTests: XCTestCase {
 
     func testPlainText_brTag_producesNewline() {
         let html = "<div>Line one<br>Line two</div>"
-        let text = EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true) ?? ""
+        let text = EmailDocument.tryParse(html)?.plainText() ?? ""
         XCTAssertEqual(text, "Line one\nLine two")
     }
 
@@ -63,7 +62,7 @@ final class EmailDocumentTests: XCTestCase {
         let html = """
         <div>Visible<script>alert('hi');</script><style>p { color: red; }</style></div>
         """
-        let text = EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true) ?? ""
+        let text = EmailDocument.tryParse(html)?.plainText() ?? ""
         XCTAssertFalse(text.contains("alert"))
         XCTAssertFalse(text.contains("color"))
         XCTAssertTrue(text.contains("Visible"))
@@ -71,31 +70,31 @@ final class EmailDocumentTests: XCTestCase {
 
     func testPlainText_decodesHTMLEntities() {
         let html = "<p>&amp; &lt;tag&gt; &nbsp;end</p>"
-        let text = EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true) ?? ""
+        let text = EmailDocument.tryParse(html)?.plainText() ?? ""
         XCTAssertTrue(text.contains("&"))
         XCTAssertTrue(text.contains("<tag>"))
     }
 
     func testPlainText_stripsZeroWidthCharacters() {
         let html = "<p>Hello\u{200B}\u{200C}\u{200D}, world\u{FEFF}!</p>"
-        let text = EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true) ?? ""
+        let text = EmailDocument.tryParse(html)?.plainText() ?? ""
         XCTAssertEqual(text, "Hello, world!")
     }
 
     func testPlainText_emojiZWJSequences_keepsJoiners() {
         for joiner in ["\u{200D}", "&#8205;", "&zwj;"] {
             let html = "<p>🤦\(joiner)♀️ 👨\(joiner)👩\(joiner)👧 🏳️\(joiner)🌈</p>"
-            XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true), "🤦‍♀️ 👨‍👩‍👧 🏳️‍🌈")
+            XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(), "🤦‍♀️ 👨‍👩‍👧 🏳️‍🌈")
         }
     }
 
     func testPlainText_persianWordWithZWNJ_keepsJoiner() {
-        XCTAssertEqual(EmailDocument.tryParse("<p>می‌خواهم</p>")?.plainText(preserveParagraphs: true), "می‌خواهم")
+        XCTAssertEqual(EmailDocument.tryParse("<p>می‌خواهم</p>")?.plainText(), "می‌خواهم")
     }
 
     func testPlainText_joinersAcrossInlineMarkup_keepVisibleNeighbours() {
         let html = "<p>🤦<span>&zwj;</span>♀️ 🏳<b>&#xFE0F;&zwj;</b>🌈 <i>می</i>&zwnj;<b>خواهم</b></p>"
-        XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true), "🤦‍♀️ 🏳️‍🌈 می‌خواهم")
+        XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(), "🤦‍♀️ 🏳️‍🌈 می‌خواهم")
     }
 
     func testPlainText_joinersAcrossWhitespaceOrBlockBoundaries_dropPadding() {
@@ -106,19 +105,19 @@ final class EmailDocumentTests: XCTestCase {
             ("<table><tr><td>می</td><td>&zwnj;خواهم</td></tr></table>", "می خواهم")
         ]
         for (html, expected) in cases {
-            XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true), expected)
+            XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(), expected)
         }
     }
 
     func testPlainText_combiningMarkAfterWhitespaceInAnotherNode_preservesMark() {
         let html = "<p>See <span>&#x0301;</span> here</p>"
-        XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true), "See \u{301} here")
+        XCTAssertEqual(EmailDocument.tryParse(html)?.plainText(), "See \u{301} here")
     }
 
     func testPlainText_joinerPadding_dropsJoiners() {
         let padding = String(repeating: "&zwnj;&nbsp;", count: 40)
-        XCTAssertEqual(EmailDocument.tryParse("<div>\(padding)</div><div>Body</div>")?.plainText(preserveParagraphs: true), "Body")
-        XCTAssertEqual(EmailDocument.tryParse("<p><span>&zwnj;</span>Hi</p>")?.plainText(preserveParagraphs: true), "Hi")
+        XCTAssertEqual(EmailDocument.tryParse("<div>\(padding)</div><div>Body</div>")?.plainText(), "Body")
+        XCTAssertEqual(EmailDocument.tryParse("<p><span>&zwnj;</span>Hi</p>")?.plainText(), "Hi")
     }
 
     // MARK: - Inline content IDs
@@ -230,9 +229,7 @@ final class EmailDocumentTests: XCTestCase {
         </body>
         """
 
-        let text = try XCTUnwrap(EmailDocument.tryParse(html)).renderablePlainText(
-            preserveParagraphs: true
-        )
+        let text = try XCTUnwrap(EmailDocument.tryParse(html)).renderablePlainText()
 
         XCTAssertFalse(text.contains("Hidden preview copy."))
         XCTAssertTrue(text.contains("Visible statement ready."))

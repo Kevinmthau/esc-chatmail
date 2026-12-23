@@ -144,7 +144,8 @@ final class HTMLContentLoader {
 
         let variant = cacheVariantKey(
             messageId: context.messageId, plainText: nil, senderEmail: context.senderEmail, subject: nil,
-            isDarkMode: false, cleanupMode: .none, displayPurpose: .original, originalHTMLPreference: .preferHTML
+            isDarkMode: false, cleanupMode: .none, sender: .unknown,
+            displayPurpose: .original, originalHTMLPreference: .preferHTML
         )
         resultCache.invalidate(
             messageId: context.messageId, variantKey: variant as String,
@@ -172,6 +173,10 @@ final class HTMLContentLoader {
     ///   - bodyText: Optional plain text fallback
     ///   - isDarkMode: Whether to apply dark mode styling
     ///   - cleanupMode: How aggressively to remove quoted/signature content before wrapping
+    ///   - sender: Who sent the message, for that cleanup's signature decisions. Required,
+    ///     with no default, here and in every function down to `prepareHTMLForDisplay`:
+    ///     the preview card passes the row's (`EmailPreviewPipelineRequest.sender`), and
+    ///     the reader, whose cleanup mode is `.none`, passes `.unknown`.
     /// - Returns: HTMLLoadResult with wrapped HTML and source indicator
     func loadContent(
         messageId: String,
@@ -181,6 +186,7 @@ final class HTMLContentLoader {
         subject: String? = nil,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode = .none,
+        sender: SignatureSender,
         displayPurpose: HTMLDisplayPurpose = .preview,
         originalHTMLPreference: OriginalEmailHTMLPreference = .automatic,
         expectedAccountGeneration: HTMLContentAccountGeneration? = nil
@@ -203,6 +209,7 @@ final class HTMLContentLoader {
             subject: subject,
             isDarkMode: isDarkMode,
             cleanupMode: cleanupMode,
+            sender: sender,
             displayPurpose: displayPurpose,
             originalHTMLPreference: originalHTMLPreference
         )
@@ -226,6 +233,7 @@ final class HTMLContentLoader {
                     subject: subject,
                     isDarkMode: isDarkMode,
                     cleanupMode: cleanupMode,
+                    sender: sender,
                     displayPurpose: displayPurpose,
                     originalHTMLPreference: originalHTMLPreference,
                     variantKey: variantKey,
@@ -265,6 +273,7 @@ final class HTMLContentLoader {
                     subject: subject,
                     isDarkMode: isDarkMode,
                     cleanupMode: cleanupMode,
+                    sender: sender,
                     displayPurpose: displayPurpose,
                     originalHTMLPreference: originalHTMLPreference,
                     variantKey: variantKey,
@@ -299,6 +308,7 @@ final class HTMLContentLoader {
                     subject: subject,
                     isDarkMode: isDarkMode,
                     cleanupMode: cleanupMode,
+                    sender: sender,
                     displayPurpose: displayPurpose,
                     originalHTMLPreference: originalHTMLPreference,
                     variantKey: variantKey,
@@ -341,6 +351,7 @@ final class HTMLContentLoader {
                subject: subject,
                isDarkMode: isDarkMode,
                cleanupMode: cleanupMode,
+               sender: sender,
                displayPurpose: displayPurpose,
                originalHTMLPreference: originalHTMLPreference,
                variantKey: variantKey,
@@ -402,6 +413,7 @@ final class HTMLContentLoader {
         subject: String? = nil,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode = .none,
+        sender: SignatureSender,
         displayPurpose: HTMLDisplayPurpose = .preview,
         originalHTMLPreference: OriginalEmailHTMLPreference = .automatic,
         timeout: TimeInterval = 5.0,
@@ -420,6 +432,7 @@ final class HTMLContentLoader {
                 subject: subject,
                 isDarkMode: isDarkMode,
                 cleanupMode: cleanupMode,
+                sender: sender,
                 displayPurpose: displayPurpose,
                 originalHTMLPreference: originalHTMLPreference,
                 expectedAccountGeneration: accountGeneration
@@ -431,39 +444,7 @@ final class HTMLContentLoader {
         return result ?? HTMLLoadResult(html: nil, source: .notFound)
     }
 
-    /// Loads canonical HTML content without preview/full-message wrapping.
-    /// Chat newsletter previews use this to derive native cards from the original message content
-    /// instead of scaling the full email DOM inside the thread list.
-    func loadCanonicalHTML(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String? = nil,
-        allowRecovery: Bool = true
-    ) async -> String? {
-        await loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery
-        )?.html
-    }
-
     /// Loads typed canonical content without applying preview/full-message presentation wrappers.
-    func loadCanonicalEmailContent(
-        messageId: String,
-        bodyStorageURI: String?,
-        bodyText: String? = nil,
-        allowRecovery: Bool = true
-    ) async -> CanonicalEmailContent? {
-        await loadCanonicalEmailContent(
-            messageId: messageId,
-            bodyStorageURI: bodyStorageURI,
-            bodyText: bodyText,
-            allowRecovery: allowRecovery,
-            expectedAccountGeneration: nil
-        )
-    }
-
     func loadCanonicalEmailContent(
         messageId: String,
         bodyStorageURI: String?,
@@ -493,6 +474,7 @@ final class HTMLContentLoader {
         subject: String? = nil,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode = .none,
+        sender: SignatureSender,
         expectedAccountGeneration: HTMLContentAccountGeneration? = nil
     ) async -> String? {
         guard let accountGeneration = expectedAccountGeneration ?? contentHandler.captureAccountGeneration(),
@@ -518,6 +500,7 @@ final class HTMLContentLoader {
             subject: subject,
             isDarkMode: isDarkMode,
             cleanupMode: cleanupMode,
+            sender: sender,
             displayPurpose: .preview,
             originalHTMLPreference: .automatic,
             accountGeneration: accountGeneration,
@@ -586,6 +569,7 @@ final class HTMLContentLoader {
             subject: subject,
             isDarkMode: isDarkMode,
             cleanupMode: .none,
+            sender: .unknown,
             displayPurpose: .original,
             originalHTMLPreference: .preferHTML
         )
@@ -599,6 +583,7 @@ final class HTMLContentLoader {
             subject: subject,
             isDarkMode: isDarkMode,
             cleanupMode: .none,
+            sender: .unknown,
             displayPurpose: .original,
             originalHTMLPreference: .preferHTML,
             variantKey: variantKey,
@@ -850,6 +835,7 @@ final class HTMLContentLoader {
         subject: String?,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode,
+        sender: SignatureSender,
         displayPurpose: HTMLDisplayPurpose,
         originalHTMLPreference: OriginalEmailHTMLPreference,
         variantKey: NSString,
@@ -865,6 +851,7 @@ final class HTMLContentLoader {
             subject: subject,
             isDarkMode: isDarkMode,
             cleanupMode: cleanupMode,
+            sender: sender,
             displayPurpose: displayPurpose,
             originalHTMLPreference: originalHTMLPreference,
             variantKey: variantKey,
@@ -882,6 +869,7 @@ final class HTMLContentLoader {
         subject: String?,
         isDarkMode: Bool,
         cleanupMode: HTMLContentCleanupMode,
+        sender: SignatureSender,
         displayPurpose: HTMLDisplayPurpose,
         originalHTMLPreference: OriginalEmailHTMLPreference,
         variantKey: NSString,
@@ -919,6 +907,7 @@ final class HTMLContentLoader {
             subject: subject,
             isDarkMode: isDarkMode,
             cleanupMode: cleanupMode,
+            sender: sender,
             displayPurpose: displayPurpose,
             originalHTMLPreference: originalHTMLPreference,
             accountGeneration: accountGeneration,

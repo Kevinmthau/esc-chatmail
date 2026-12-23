@@ -492,7 +492,7 @@ final class HTMLContentAccountBoundaryTests: XCTestCase {
 
         // The loader's close/reopen above also cycles RenderedMessageCache.shared,
         // so this entry belongs to the reopened account.
-        let bubbleVariant = RenderedMessageVariantKey(MessageBubbleContentSource.chatBubblePreviewMode)
+        let bubbleVariant = MessageBubbleContentSource.chatBubblePreviewVariantKey(for: .unknown)
         let bubbleSourceSignature = "new-source-\(UUID().uuidString)"
         await RenderedMessageCache.shared.storeChatBubbleText(
             RenderedMessageChatBubbleText(plainText: "new account", hasRichContent: true),

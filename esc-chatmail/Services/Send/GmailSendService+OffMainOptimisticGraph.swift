@@ -132,10 +132,11 @@ extension GmailSendService {
         defer { PersonFactory.resetCache(in: context) }
 
         let snippet = String(request.body.prefix(120))
+        // The user's own typed text: no sender.
         let cleanedSnippet = EmailTextProcessor.createCleanSnippet(
             from: request.body,
             maxLength: Int.max,
-            firstSentenceOnly: false
+            sender: .unknown
         )
 
         let conversation: Conversation

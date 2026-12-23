@@ -15,7 +15,7 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
 
     private func plainText(_ html: String?) -> String {
         guard let html else { return "" }
-        return EmailDocument.tryParse(html)?.plainText(preserveParagraphs: true) ?? ""
+        return EmailDocument.tryParse(html)?.plainText() ?? ""
     }
 
     // MARK: - F12 longer signatures and labeled contact links

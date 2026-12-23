@@ -16,7 +16,7 @@ The web app's tests replayed this same JSON until `web/` was deleted on
 ## Sections
 
 - `plainTextQuoteCleanupCases`: raw plain text -> expected bubble text
-- `htmlToBubbleTextCases`: raw HTML -> expected bubble text
+- `htmlToBubbleTextCases`: raw HTML -> expected bubble text; an optional `senderName` and `senderEmail` give the From header a signature decision reads (`SignatureSender`), and a case without them has no sender
 - `rawSourceHTMLRecoveryCases`: raw RFC822 source -> expected extracted HTML/rich-preview behavior
 - `richHTMLDetectionCases`: raw HTML -> expected hasRichHTMLContent (used for preview routing)
 - `displayPolicyCases`: all nine preview-routing inputs, including `isLikelyCalendarInvite`

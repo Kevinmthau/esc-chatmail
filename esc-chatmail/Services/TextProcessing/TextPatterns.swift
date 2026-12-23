@@ -94,13 +94,6 @@ enum SignaturePatterns {
         "thanks & regards", "thanks and best regards", "thanks & best regards", "warm wishes"
     ]
 
-    /// Paragraph-start legal boilerplate, deliberately excluding general body words.
-    static let legalFooterOpeners = [
-        #"^\s*confidentiality notice\s*:"#,
-        #"^\s*this e-?mail (?:and any attachments|is confidential|may contain)\b"#,
-        #"^\s*disclaimer\s*:"#
-    ]
-
     /// Explicit phone-label phrases avoid treating fields such as "Service period" as contact details.
     /// Callers also apply the normal phone-candidate/date and suffix validation.
     static let descriptivePhoneLine: NSRegularExpression? = {

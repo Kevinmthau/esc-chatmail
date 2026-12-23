@@ -3,7 +3,7 @@ import XCTest
 
 final class ForwardedMessageDisplayParserTests: XCTestCase {
     func testParseOutgoingForward_dashedMarker_extractsStructuredSummary() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             Check this out
 
@@ -28,7 +28,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
     }
 
     func testParseOutgoingForward_beginMarker_handlesBlankLineAndFallbackSender() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             Begin forwarded message:
 
@@ -193,7 +193,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
     }
 
     func testParseOutgoingForward_weirdHeaderPrefixStillParsesFromLine() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             FYI
 
@@ -213,7 +213,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
     }
 
     func testParseOutgoingForward_inlineSnippetMarker_extractsStructuredSummary() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             FYI ---------- Forwarded message --------- From: Jane Example <jane@example.com> Date: Mon, Feb 16, 2026 at 5:56 PM Subject: Spring plans To: me@example.com, friend@example.com Looking forward to seeing you there.
             """
@@ -230,7 +230,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
     }
 
     func testParseOutgoingForward_multilineNaturalSentText_isNotParsedAsHeader() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             ---------- Forwarded message ---------
             From: Jane Example <jane@example.com>
@@ -248,7 +248,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
     }
 
     func testParseOutgoingForward_quotedRecipientNames_doNotSplitOnDisplayNameCommas() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             ---------- Forwarded message ---------
             From: Jane Example <jane@example.com>
@@ -334,7 +334,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
     }
 
     func testParseOutgoingForward_inlineNaturalSentText_isNotParsedAsHeader() {
-        let result = ForwardedMessageDisplayParser.parseOutgoingForward(
+        let result = ForwardedMessageDisplayParser.parseForward(
             from: """
             FYI ---------- Forwarded message --------- From: Jane Example <jane@example.com> Date: Mon, Feb 16, 2026 at 5:56 PM Subject: Update To: me@example.com I sent: the deck yesterday.
             """
@@ -348,7 +348,7 @@ final class ForwardedMessageDisplayParserTests: XCTestCase {
 
     func testParseOutgoingForward_withoutForwardMarker_returnsNil() {
         XCTAssertNil(
-            ForwardedMessageDisplayParser.parseOutgoingForward(
+            ForwardedMessageDisplayParser.parseForward(
                 from: "Just a normal outgoing message."
             )
         )

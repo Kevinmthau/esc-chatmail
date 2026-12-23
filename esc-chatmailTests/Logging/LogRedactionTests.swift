@@ -596,7 +596,6 @@ final class LogRedactionTests: XCTestCase {
         "esc-chatmail/Services/Sync/Persistence/MessagePersister+Updates.swift|Log.debug( \"Preserving local outgoing body text for message \\(processedMessage.id) over snippet-only sync body\", category: .sync )",
         "esc-chatmail/Services/Sync/Persistence/MessagePersister+Updates.swift|Log.debug(\"Updated existing message: \\(processedMessage.id)\", category: .sync)",
         "esc-chatmail/Services/Sync/SyncReconciliation.swift|log.debug(\"Label reconciliation: no mismatches (checked \\(recentMessageIds.count - stats.notInLocalDB) local messages)\")",
-        "esc-chatmail/Services/TextProcessing/EmailTextProcessor.swift|Log.debug(\"Failed to create attributed string from HTML: \\(error)\", category: .message)",
         "esc-chatmail/Views/Components/EmailContent/BaseEmailWebView.swift|Log.debug(\"WebView navigation failed: \\(error)\", category: .ui)",
         "esc-chatmail/Views/Components/EmailContent/BaseEmailWebView.swift|Log.debug(\"WebView preview height measurement failed: \\(error)\", category: .ui)",
         "esc-chatmail/Views/Components/EmailContent/BaseEmailWebView.swift|Log.debug(\"WebView provisional navigation failed: \\(error)\", category: .ui)",

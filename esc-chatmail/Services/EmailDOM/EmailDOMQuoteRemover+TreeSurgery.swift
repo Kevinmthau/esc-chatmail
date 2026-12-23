@@ -441,11 +441,12 @@ extension EmailDOMQuoteRemover {
             return true
         }
 
-        let style = ((try? element.attr("style")) ?? "")
-            .lowercased()
-            .filter { !$0.isWhitespace }
-        return style.contains("display:none") ||
-            style.contains("visibility:hidden")
+        guard let style = try? element.attr("style"), !style.isEmpty else { return false }
+        // Read by declaration: as a substring, `backface-visibility:hidden` hid a wrapper's lines
+        // from the signature scan, whose text the bubble showed.
+        return HiddenElementStyle.hides(
+            element: element.tagNameNormal(), style: style, counting: [.noDisplay, .notVisible]
+        )
     }
 
     private static func normalizedVisibleLineText(_ element: Element) -> String {
@@ -580,16 +581,10 @@ extension EmailDOMQuoteRemover {
 
     private static func removeAllSiblingsAfter(_ node: Node) throws {
         guard let parent = node.parent() as? Element else { return }
-        var found = false
-        let children = parent.getChildNodes()
-        for child in children {
-            if found {
-                try child.remove()
-                continue
-            }
-            if child === node {
-                found = true
-            }
+        // The last first: SwiftSoup renumbers every sibling after the one it removes.
+        for child in parent.getChildNodes().reversed() {
+            if child === node { return }
+            try child.remove()
         }
     }
 }

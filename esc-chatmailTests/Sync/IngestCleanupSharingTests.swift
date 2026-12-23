@@ -38,6 +38,11 @@ final class IngestCleanupSharingTests: XCTestCase {
         }
     }
 
+    /// The sender `message(id:html:from:)` gives a received message. A derivation that
+    /// ingest's must equal is made with it, by name: ingest derives with the header's sender,
+    /// and a reference made with none would be another derivation.
+    private static let sender = SignatureSender(displayName: "Sender", address: "sender@example.com")
+
     private static let richHTML = """
         <html><body><section><table role="presentation" width="100%">
         <tr><td><h1>Statement ready</h1></td></tr>
@@ -60,9 +65,12 @@ final class IngestCleanupSharingTests: XCTestCase {
             XCTAssertEqual(stored, html)
             XCTAssertEqual(processed.richContentPrerun, RichContentPrerun(
                 html: stored,
-                isRich: RichContentClassifier.hasGenuineRichContentAfterCleanup(stored)
+                isRich: RichContentClassifier.hasGenuineRichContentAfterCleanup(stored, sender: Self.sender)
             ))
-            XCTAssertEqual(processed.chatPreviewText, MessageProcessor.deriveHTMLChatPreview(from: stored))
+            XCTAssertEqual(
+                processed.chatPreviewText,
+                MessageProcessor.deriveHTMLChatPreview(from: stored, sender: Self.sender)
+            )
         }
     }
 
@@ -77,14 +85,14 @@ final class IngestCleanupSharingTests: XCTestCase {
         let part = "Please reply to Bob <bob@example.com> by Friday.\r\n"
         let stored = part.trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertNotEqual(
-            MessageProcessor.deriveHTMLChatPreview(from: part),
-            MessageProcessor.deriveHTMLChatPreview(from: stored),
+            MessageProcessor.deriveHTMLChatPreview(from: part, sender: Self.sender),
+            MessageProcessor.deriveHTMLChatPreview(from: stored, sender: Self.sender),
             "Fixture: this shape must derive differently untrimmed"
         )
         let result = try await MessageProcessor().processGmailMessage(Self.message(id: "open", html: part), myAliases: [])
         let processed = try XCTUnwrap(result)
         XCTAssertEqual(processed.storedHTML, stored)
-        XCTAssertEqual(processed.chatPreviewText, MessageProcessor.deriveHTMLChatPreview(from: stored))
+        XCTAssertEqual(processed.chatPreviewText, MessageProcessor.deriveHTMLChatPreview(from: stored, sender: Self.sender))
     }
 
     func testProcessGmailMessage_ownMessage_hasNoPrerun() async throws {

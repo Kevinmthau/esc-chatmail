@@ -905,10 +905,10 @@ final class RenderedMessageCacheTests: XCTestCase {
             variantKey: "snapshot:new"
         )
 
-        let latest = await renderedCache.latestSnapshotMetadata(messageId: "message-1")
+        let latest = await renderedCache.snapshotMetadataNewestFirst(messageId: "message-1").first
         XCTAssertEqual(latest?.snapshotCacheKey, "snapshot-new")
 
-        let missing = await renderedCache.latestSnapshotMetadata(messageId: "unknown-message")
+        let missing = await renderedCache.snapshotMetadataNewestFirst(messageId: "unknown-message").first
         XCTAssertNil(missing)
     }
 
@@ -940,7 +940,7 @@ final class RenderedMessageCacheTests: XCTestCase {
         let candidates = await renderedCache.snapshotMetadataNewestFirst(messageId: "message-1")
 
         XCTAssertEqual(candidates.map(\.snapshotCacheKey), ["current-dark", "current-light"])
-        let latest = await renderedCache.latestSnapshotMetadata(messageId: "message-1")
+        let latest = await renderedCache.snapshotMetadataNewestFirst(messageId: "message-1").first
         XCTAssertEqual(latest?.snapshotCacheKey, "current-dark")
         let none = await renderedCache.snapshotMetadataNewestFirst(messageId: "unknown-message")
         XCTAssertTrue(none.isEmpty)

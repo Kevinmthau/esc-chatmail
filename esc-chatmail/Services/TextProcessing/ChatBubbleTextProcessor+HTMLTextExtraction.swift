@@ -21,21 +21,34 @@ extension ChatBubbleTextProcessor {
         options: [.caseInsensitive]
     )
 
+    /// The bubble's text of one cleaned body, and the conversation list's line of the same text.
+    struct HTMLTextExtraction {
+        let text: String
+        /// `text` before sign-off formatting (`TextProcessing.formatSignOffLineBreaks`).
+        let unformatted: String
+        let listLine: String?
+    }
+
     static func extractPlainTextFromHTML(
         from html: String,
         decodeHTMLEntities: Bool = false,
         formatSignOffLineBreaks: Bool = true,
         applyPlainTextQuoteRemoval: Bool = false,
         stripStandaloneQuoteAttributionLines: Bool = false,
-        applyTrailingContactSignatureRemoval: Bool = false
-    ) -> String? {
+        applyTrailingContactSignatureRemoval: Bool = false,
+        sender: SignatureSender
+    ) -> HTMLTextExtraction? {
         // HTML compatibility fallback for records missing chatPreviewText. The
         // extraction itself is DOM-backed; the plain-text quote cleanup below is
         // only used when HTML quote cleanup leaves no meaningful content.
-        let extracted = TextProcessing.extractPlainText(from: html)
+        // What the email keeps from the eye is left out here and nowhere else: the stored
+        // `bodyText` and the preview cards read the whole document.
+        let extracted = TextProcessing.extractPlainText(from: html, skippingHidden: true)
         guard !extracted.isEmpty else { return nil }
 
-        let decoded = cappedExtractedText(decodeHTMLEntities ? HTMLEntityDecoder.decode(extracted) : extracted)
+        let (decoded, remainder) = splitAtExtractedTextLimit(
+            decodeHTMLEntities ? HTMLEntityDecoder.decode(extracted) : extracted
+        )
         let textBeforeUnwrap = applyPlainTextQuoteRemoval
             ? decoded
             : removeConsecutivePlainTextQuoteLines(from: decoded)
@@ -44,24 +57,36 @@ extension ChatBubbleTextProcessor {
             range: NSRange(html.startIndex..., in: html)
         ) != nil
         let contactCleaned = applyTrailingContactSignatureRemoval && !hasProtectedStructure
-            ? PlainTextSignatureRemover.removeTrailingContactSignature(from: textBeforeUnwrap)
+            ? PlainTextSignatureRemover.removeTrailingContactSignature(from: textBeforeUnwrap, sender: sender)
             : textBeforeUnwrap
         let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: contactCleaned)
-        let quoteRemoved: String
-        if applyPlainTextQuoteRemoval {
-            quoteRemoved = PlainTextQuoteRemover.extractQuotes(from: unwrapped).mainContent
-        } else {
-            let headerRemoved = removePlainTextHeaderQuoteBlocks(from: unwrapped)
+        func removingQuotes(from text: String, removingSignature: Bool) -> String {
+            guard !applyPlainTextQuoteRemoval else {
+                return PlainTextQuoteRemover.extractQuotes(
+                    from: text, removingSignature: removingSignature, sender: sender
+                ).mainContent
+            }
+            let headerRemoved = removePlainTextHeaderQuoteBlocks(from: text)
             let attributionRemoved = stripStandaloneQuoteAttributionLines
                 ? removeStandaloneQuoteAttributionLines(from: headerRemoved)
                 : headerRemoved
-            quoteRemoved = removeResidualHTMLTextQuoteMarkers(from: attributionRemoved)
+            return removeResidualHTMLTextQuoteMarkers(from: attributionRemoved)
         }
+        let quoteRemoved = removingQuotes(from: unwrapped, removingSignature: true)
         let formatted = formatSignOffLineBreaks
             ? TextProcessing.formatSignOffLineBreaks(in: quoteRemoved)
             : quoteRemoved
         let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty else { return nil }
+        return HTMLTextExtraction(
+            text: trimmed,
+            unformatted: quoteRemoved.trimmingCharacters(in: .whitespacesAndNewlines),
+            listLine: listLine(
+                of: quoteRemoved, capped: decoded, remainder: remainder,
+                droppedLinesInside: stripStandaloneQuoteAttributionLines,
+                asReceived: removingQuotes(from: contactCleaned, removingSignature: false), sender: sender
+            )
+        )
     }
 
     private static func removeConsecutivePlainTextQuoteLines(from text: String) -> String {
@@ -242,14 +267,18 @@ extension ChatBubbleTextProcessor {
         return htmlTextEmailPattern?.firstMatch(in: text, options: [], range: range) != nil
     }
 
-    static func cleanedHTMLForProcessing(_ html: String) -> HTMLProcessingCleanupResult {
+    /// The cleanup the bubble's text and the rich-content verdict both read, so the two are
+    /// cleaned with the same `sender`: a verdict cleaned without it and a text cleaned with it
+    /// would be a stored verdict the load disagrees with.
+    static func cleanedHTMLForProcessing(_ html: String, sender: SignatureSender) -> HTMLProcessingCleanupResult {
         // quotedContainersOnly is the quote-first-reply rescue: when marker
         // truncation wipes the whole body (attribution + blockquote first,
         // content after), removing just the quoted containers keeps the
         // content that follows them.
         let fallback = HTMLCleanupFallback.cleanedHTML(
             from: html,
-            modes: [.quotedAndSignatures, .quotedOnly, .quotedContainersOnly]
+            modes: [.quotedAndSignatures, .quotedOnly, .quotedContainersOnly],
+            sender: sender
         )
         return HTMLProcessingCleanupResult(
             html: fallback.html,

@@ -748,7 +748,9 @@ final class OriginalEmailSourceLoader: OriginalEmailSourceLoading, @unchecked Se
             senderEmail: senderEmail,
             subject: subject,
             isDarkMode: false,
+            // The reader shows the email whole: no cleanup, so no sender for one.
             cleanupMode: .none,
+            sender: .unknown,
             displayPurpose: .original,
             originalHTMLPreference: .preferHTML,
             timeout: 5.0,

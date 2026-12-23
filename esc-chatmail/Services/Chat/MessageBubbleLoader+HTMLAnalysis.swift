@@ -131,8 +131,7 @@ extension MessageBubbleLoader {
             isLikelyCalendarInvite: request.isLikelyCalendarInvite,
             bodyText: request.bodyText,
             cleanedSnippet: request.cleanedSnippet,
-            senderName: request.senderName,
-            senderEmail: request.effectiveSenderEmail,
+            sender: request.signatureSender,
             subject: request.subject,
             attachmentSnapshots: request.attachmentSnapshots
         )
@@ -183,11 +182,16 @@ extension MessageBubbleLoader {
         for request: MessageBubbleContentRequest,
         htmlSourceSignature: String
     ) -> String {
-        // Sender identity is deliberately absent: the analysis output does not
-        // depend on it (calendar-card eligibility is sender-independent).
+        // The sender is in the key: the analysis runs the cleanup chain to find which
+        // inline images a signature took with it, and that cleanup takes the sender. This
+        // string also keys `MessageBubbleHTMLAnalysisCache`, which no per-message
+        // invalidation reaches (it is cleared only whole), so without the sender an
+        // analysis built for the sender a row had before a refetch was handed back, and
+        // seeded into a fresh row, for as long as that cache kept it.
         return [
             request.messageID,
             request.bodyStorageURI ?? "storage:nil",
+            "sender:\(request.signatureSender.cacheKeyComponent)",
             "html:\(htmlSourceSignature)",
             "body:\(cacheFingerprint(for: request.bodyText))",
             "snippet:\(cacheFingerprint(for: request.cleanedSnippet))",

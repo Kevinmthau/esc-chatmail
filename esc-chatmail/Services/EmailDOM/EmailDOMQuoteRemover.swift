@@ -18,18 +18,27 @@ import SwiftSoup
 ///    sections, then a trailing legal disclaimer (`+LegalDisclaimers`), the
 ///    signature text markers and a trailing contact signature.
 ///
-/// `HTMLQuoteRemover.removeQuotes(from:mode:)` delegates here for the public
+/// `HTMLQuoteRemover.removeQuotes(from:mode:sender:)` delegates here for the public
 /// quote-removal path.
 enum EmailDOMQuoteRemover {
 
     typealias RemovalMode = HTMLQuoteRemover.RemovalMode
 
-    /// Mirror of `HTMLQuoteRemover.removeQuotes(from:mode:)` using the DOM.
+    /// Mirror of `HTMLQuoteRemover.removeQuotes(from:mode:sender:)` using the DOM.
     /// Returns `nil` for `nil` input, mirroring the legacy contract.
     /// On parser failure or any internal error, falls back to the input
     /// unchanged rather than returning nil — callers depend on a String result
     /// being a meaningful representation.
-    static func removeQuotes(from html: String?, mode: RemovalMode = .quotedAndSignatures) -> String? {
+    ///
+    /// - Parameter sender: who sent the message this HTML is the body of
+    ///   (`SignatureSender`), required so no caller leaves it out; `.unknown`
+    ///   for own mail and for HTML with no message. It reaches the trailing
+    ///   contact signature scan alone.
+    static func removeQuotes(
+        from html: String?,
+        mode: RemovalMode = .quotedAndSignatures,
+        sender: SignatureSender
+    ) -> String? {
         guard let html else { return nil }
 
         // Match legacy contract: if the input was a fragment (no document
@@ -71,7 +80,7 @@ enum EmailDOMQuoteRemover {
             if mode == .quotedAndSignatures {
                 try truncateTrailingLegalDisclaimer(in: document)
                 try truncateAtSignatureMarkers(in: document)
-                try truncateTrailingContactSignature(in: document)
+                try truncateTrailingContactSignature(in: document, sender: sender)
             }
             if inputIsFragment, let body = document.body() {
                 return try body.html()

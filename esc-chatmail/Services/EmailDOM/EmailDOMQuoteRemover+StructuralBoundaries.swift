@@ -30,6 +30,13 @@ extension EmailDOMQuoteRemover {
         // weaker header shapes below are still asked only when neither is found. A bordered
         // `div` is a gray header only on its own lines, never on those of the container or
         // of another bordered `div` it holds (`firstOutlookGrayHeaderBlock`).
+        //
+        // Outlook on the web's header, known by its id, takes part since 2026-12-23
+        // (`firstOutlookReplyHeader`). It was found only by its lines, among the weaker shapes,
+        // so where the oldest quoted email had the one gray header the cut was made down there,
+        // and the signature images of the newer quoted emails showed under "Thank you" as
+        // attachments. The weaker shapes are asked after it, of what the cut left: one above it
+        // is where the quote starts, as it was when they alone were asked.
         var referenceContainer: Element?
         for selector in structuralQuoteSelectors {
             if let first = try document.select(selector).first() {
@@ -39,11 +46,23 @@ extension EmailDOMQuoteRemover {
         }
 
         let grayHeaderBlock = try firstOutlookGrayHeaderBlock(in: document, referenceContainer: referenceContainer)
-        if let boundary = try firstInDocumentOrder(referenceContainer, grayHeaderBlock, in: document) {
-            try removeFromHereForward(boundary)
+        let certainBoundary = try firstInDocumentOrder(referenceContainer, grayHeaderBlock, in: document)
+        if let replyHeader = try firstOutlookReplyHeader(in: document),
+           try firstInDocumentOrder(replyHeader, certainBoundary, in: document) === replyHeader {
+            try removeFromHereForward(replyHeader)
+            _ = try truncateAtWeakerHeaderBoundary(in: document)
+            return true
+        }
+        if let certainBoundary {
+            try removeFromHereForward(certainBoundary)
             return true
         }
 
+        return try truncateAtWeakerHeaderBoundary(in: document)
+    }
+
+    /// The header shapes told by their lines alone.
+    private static func truncateAtWeakerHeaderBoundary(in document: Document) throws -> Bool {
         if try truncateAtStrongHeaderBoundary(in: document) {
             return true
         }
@@ -60,6 +79,43 @@ extension EmailDOMQuoteRemover {
             return true
         }
 
+        return false
+    }
+
+    /// Outlook on the web's header over the email a reply quotes (`div id="divRplyFwdMsg"`), the
+    /// first in the document, where the author typed something above it (`hasTypedText`). A client
+    /// that quotes the email again puts a prefix before the id ("x_divRplyFwdMsg"), so the id is
+    /// matched by its end. No label is read, so a header in any language is found.
+    ///
+    /// A forward has the same header. With nothing typed above it, or a signature alone, nothing
+    /// is cut here and the forwarded text stays, as it did.
+    ///
+    /// HONEST SCOPE: a reply that is only a pasted picture has nothing typed above the header, so
+    /// its quote is still cut where the other shapes say.
+    private static func firstOutlookReplyHeader(in document: Document) throws -> Element? {
+        guard let header = try document.select("div[id$=divRplyFwdMsg]").first(),
+              header.hasText(), hasTypedText(above: header, in: document) else { return nil }
+        return header
+    }
+
+    /// Whether visible text stands before `header` in the document, outside any element named a
+    /// signature by its id or class. The walk stops at the header or at the first such text, and
+    /// keeps its own stack: a body may nest `maximumDepth` deep.
+    private static func hasTypedText(above header: Element, in document: Document) -> Bool {
+        guard let body = document.body() else { return false }
+        var pending: [Node] = [body]
+        while let node = pending.popLast() {
+            if node === header { return false }
+            if let textNode = node as? TextNode {
+                if !textNode.getWholeText().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+                continue
+            }
+            if let element = node as? Element, element !== body,
+               (element.id() + " " + ((try? element.className()) ?? "")).range(of: "signature", options: .caseInsensitive) != nil {
+                continue
+            }
+            pending.append(contentsOf: node.getChildNodes().reversed())
+        }
         return false
     }
 

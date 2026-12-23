@@ -20,10 +20,15 @@ enum CacheVersioning {
     /// (`ChatPreviewRepair.receivedHTMLRederivation`). At S2, about 105k rows
     /// and 3 GB of bodies, estimated at 10 to 35 minutes of CPU and not
     /// measured (`docs/scalability-review.md`, version-bump-full-mailbox-rederivation).
-    /// Since 2026-12-18 the pass also derives each row's `cleanedSnippet` from the
-    /// same read, a second run of the quote and signature cleanup, so about twice
-    /// that, also unmeasured: before, only ingest derived the snippet, and a row
-    /// synced before a cleanup fix kept the old text in its list line.
+    /// Since 2026-12-18 the pass also writes each row's `cleanedSnippet`: before, only
+    /// ingest derived it, and a row synced before a cleanup fix kept the old text in
+    /// its list line. It cost a second run of the cleanup until 2026-12-23, and now
+    /// comes from the preview's own derivation.
+    ///
+    /// What a bump does not reach: the user's own mail, a row with only a plain-text
+    /// body, and one whose body file was evicted or is missing. They keep the preview
+    /// and the list line an earlier build stored until a refetch, so nothing may assume
+    /// a stored `cleanedSnippet` equals the row's `chatPreviewText` on one line.
     /// It runs while the app is in use, 25 rows a lease, and stops under Low
     /// Power Mode or heat (`LaunchPassPowerPolicy`), so on an iPhone it spreads
     /// over sessions and days. It has no recency window: a bubble shows a stored
@@ -69,7 +74,7 @@ enum CacheVersioning {
     /// "46802", names changed). A signature
     /// wrapper inside a table's cell now leaves the output too
     /// (`EmailDOMQuoteRemover.invalidateSerializedAncestors`), and the list line keeps what
-    /// a `font-size:0` wrapper holds (`HiddenElementRule.snippet`), where it had cut such a
+    /// a `font-size:0` wrapper holds (its own hidden-element rule, gone since 2026-12-23), where it had cut such a
     /// signature down to two rows run together.
     /// From that change's code review, before it shipped: whatever else the cleanup removes
     /// from below a table written with no `<tbody>` leaves the output as well (quoted
@@ -98,7 +103,19 @@ enum CacheVersioning {
     /// cleanup mode, so its text was derived from the uncleaned body, quotes and signature included.
     /// The check also reads a `style` by its declarations (`HiddenElementStyle`), so a cleanup that
     /// leaves only text hidden after a font name in quotes no longer counts as one that left content.
-    static let chatPreviewDerivationVersion = "2026-12-22-hidden-attribute-v1"
+    /// 2026-12-23: the signature passes read who sent the message (`SignatureSender`). The
+    /// sender's own name row, up to four rows it heads that no rule places, and the sender's own
+    /// address beside a name or title make a contact block a signature; before, a title in no
+    /// list, a label in a cell of its own or a name that reads as a street left the block whole.
+    /// The list line comes from the preview's derivation (`ChatBubbleTextProcessingResult.listLine`),
+    /// and neither holds text the email hides (`EmailDocument.visiblePlainText`). Titles are
+    /// matched as words, a line of dashes over typed text cuts no more than a short tail
+    /// (`SignatureDelimiterPolicy`), and the line model reads a hiding style by its declarations.
+    /// An address that opens with a building's name ("One Example Plaza, New York, NY 10001") is a
+    /// contact row, and a firm's row between a sign-off and the sender's own address goes with the
+    /// contacts: a bank's signature stayed whole on those two rows. The quote is cut at Outlook on
+    /// the web's reply header where that comes first (`EmailDOMQuoteRemover.firstOutlookReplyHeader`).
+    static let chatPreviewDerivationVersion = "2026-12-23-signature-sender-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -165,7 +182,15 @@ enum CacheVersioning {
     /// classified on its cleaned HTML: the meaningful-content check read it as empty and the
     /// cleanup was dropped (`HiddenElementRule.meaningfulContentRules`). The same check reads a
     /// `style` by its declarations (`HiddenElementStyle`).
-    static let richContentVerdictEpoch: Int16 = 21
+    /// 22: a signature its sender's own name or address identifies leaves the cleaned text, and
+    /// so the sender is an input of the verdict (`RichContentVerdictInputs.sender`). A delimiter
+    /// line over typed text cuts no more than a short tail (`SignatureDelimiterPolicy`), and a hiding
+    /// style is read by its declarations in the quote remover's line model and in the
+    /// cover-letter test. An address that opens with a building's name is a contact row, and a
+    /// firm's row between a sign-off and the sender's own address goes. Quoted history is cut at
+    /// Outlook on the web's reply header where that comes first. The preview snapshot's version
+    /// needs no bump: its key holds a digest of the HTML it drew.
+    static let richContentVerdictEpoch: Int16 = 22
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

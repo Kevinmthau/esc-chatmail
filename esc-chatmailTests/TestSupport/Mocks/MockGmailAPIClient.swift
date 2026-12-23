@@ -414,7 +414,7 @@ final class MockGmailAPIClient: GmailAPIClientProtocol, @unchecked Sendable {
         threadId: String?,
         beforeTransmission: @Sendable () async throws -> Void
     ) async throws -> SendMessageResponse {
-        let rawMessage = MimeBuilder.base64UrlEncode(mimeData)
+        let rawMessage = mimeData.base64UrlEncodedString()
         do {
             try Task.checkCancellation()
             try await beforeTransmission()
