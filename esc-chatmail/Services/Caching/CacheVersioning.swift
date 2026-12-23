@@ -113,7 +113,8 @@ enum CacheVersioning {
     /// (`SignatureDelimiterPolicy`), and the line model reads a hiding style by its declarations.
     /// An address that opens with a building's name ("One Example Plaza, New York, NY 10001") is a
     /// contact row, and a firm's row between a sign-off and the sender's own address goes with the
-    /// contacts: a bank's signature stayed whole on those two rows.
+    /// contacts: a bank's signature stayed whole on those two rows. The quote is cut at Outlook on
+    /// the web's reply header where that comes first (`EmailDOMQuoteRemover.firstOutlookReplyHeader`).
     static let chatPreviewDerivationVersion = "2026-12-23-signature-sender-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
@@ -186,8 +187,9 @@ enum CacheVersioning {
     /// line over typed text cuts no more than a short tail (`SignatureDelimiterPolicy`), and a hiding
     /// style is read by its declarations in the quote remover's line model and in the
     /// cover-letter test. An address that opens with a building's name is a contact row, and a
-    /// firm's row between a sign-off and the sender's own address goes. The preview snapshot's version needs no bump: its key holds a digest of
-    /// the HTML it drew.
+    /// firm's row between a sign-off and the sender's own address goes. Quoted history is cut at
+    /// Outlook on the web's reply header where that comes first. The preview snapshot's version
+    /// needs no bump: its key holds a digest of the HTML it drew.
     static let richContentVerdictEpoch: Int16 = 22
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

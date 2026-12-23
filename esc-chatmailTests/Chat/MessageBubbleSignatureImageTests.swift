@@ -2530,6 +2530,85 @@ final class MessageBubbleSignatureImageTests: XCTestCase {
         XCTAssertFalse(analysis.nonDisplayableInlineContentIDs.contains("f_settings_again"))
     }
 
+    // MARK: - Outlook's own reply header above a gray one
+
+    /// The newest quoted email opens with Outlook on the web's header, which is known by its
+    /// element's id, and the next with a copy of it ("x_" before each id). Only the oldest opens
+    /// with Outlook desktop's gray one.
+    private static func outlookThread(above: String, oldest: String? = nil) -> String {
+        func header(_ prefix: String, from: String) -> String {
+            """
+            <hr style="display:inline-block;width:98%"><div id="\(prefix)divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" \
+            style="font-size:11pt"><b>From:</b> \(from)<br><b>Sent:</b> Monday, December 21, 2026 9:05 AM<br>\
+            <b>To:</b> Terry Park<br><b>Subject:</b> Re: Lease</font><div>&nbsp;</div></div>
+            """
+        }
+        func signature(_ prefix: String, _ name: String, contentID: String) -> String {
+            "<div id=\"\(prefix)Signature\"><p>\(name)<br>Managing Director</p><img src=\"cid:\(contentID)\" width=\"300\" height=\"120\"></div>"
+        }
+        let gray = """
+        <div><div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in"><p><b>From:</b> Harriet Low \
+        &lt;harriet@example.org&gt;<br><b>Sent:</b> Friday, December 18, 2026 4:00 PM<br><b>To:</b> Terry Park<br>\
+        <b>Subject:</b> Lease</p></div></div><p>The first draft.</p>
+        """
+        return """
+        <html><body>\(above)\(header("", from: "Carl Costa &lt;carl@example.net&gt;"))<div>Here is the second draft.</div>\
+        \(signature("x_", "Carl Costa", contentID: "carl@01DDA001"))\(header("x_", from: "Nina Hart &lt;nina@example.org&gt;"))\
+        <div>Any news?</div>\(signature("x_x_", "Nina Hart", contentID: "nina@01DDA002"))\(oldest ?? gray)</body></html>
+        """
+    }
+
+    private static func outlookThreadAnalysis(_ html: String) -> MessageBubbleHTMLAnalysis {
+        MessageBubbleHTMLAnalysisBuilder.build(
+            canonicalHTML: html, hasHTMLSourceHint: true, isForwardedEmail: false, isLikelyCalendarInvite: false,
+            bodyText: nil, cleanedSnippet: "Thank you", subject: "Re: Lease",
+            attachmentSnapshots: ["carl@01DDA001", "nina@01DDA002"].map {
+                image(contentID: $0, filename: "image.png", byteSize: 48_213, width: 1000, height: 1000)
+            }
+        )
+    }
+
+    /// "Thank you" over three quoted emails showed the signature images of the two newest as
+    /// attachments (debug export 2026-12-23, names and numbers changed): the cut was made at the
+    /// one gray header, in the oldest.
+    ///
+    /// Revert-check: `firstOutlookReplyHeader` answering nil in
+    /// `EmailDOMQuoteRemover.truncateAtStructuralBoundaries`.
+    func testHTMLAnalysis_quotedSignatureImagesAboveADeepGrayHeader_areHidden() {
+        let analysis = Self.outlookThreadAnalysis(Self.outlookThread(above: "<div>Thank you</div>"))
+        XCTAssertEqual(analysis.nonDisplayableInlineContentIDs, ["carl@01dda001", "nina@01dda002"])
+    }
+
+    /// A forward with nothing typed above the header, or a signature alone, has no reply to keep:
+    /// cut there, it would show the signature or nothing in place of what was forwarded.
+    ///
+    /// Revert-check: `hasTypedText(above:in:)` answering true.
+    func testRemoveQuotes_outlookHeaderWithNothingTypedAbove_isNoCut() {
+        for above in ["", "<div>&nbsp;</div>", "<div id=\"Signature\"><p>Terry Park<br>Broker</p></div>"] {
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(from: Self.outlookThread(above: above), mode: .quotedOnly) ?? ""
+            XCTAssertTrue(cleaned.contains("Here is the second draft."), above)
+            XCTAssertFalse(cleaned.contains("The first draft."), above)
+        }
+    }
+
+    /// A header of a weaker shape above Outlook's own is still where the quote starts, as it was
+    /// before Outlook's id was read.
+    ///
+    /// Revert-check: returning right after the cut at `firstOutlookReplyHeader`.
+    func testRemoveQuotes_strongHeaderAboveOutlooksOwn_isWhereTheQuoteStarts() {
+        let strong = """
+        <div>Agreed.</div><div><strong>From:</strong> Dee Ray &lt;dee@example.org&gt;</div><div><strong>Sent:</strong> Tuesday</div>\
+        <div><strong>To:</strong> Terry Park</div><div><strong>Subject:</strong> Re: Lease</div><div>The newest quoted text.</div>
+        """
+        for oldest in [nil, ""] {
+            let cleaned = EmailDOMQuoteRemover.removeQuotes(
+                from: Self.outlookThread(above: strong, oldest: oldest), mode: .quotedOnly
+            ) ?? ""
+            XCTAssertTrue(cleaned.contains("Agreed."), cleaned)
+            XCTAssertFalse(cleaned.contains("The newest quoted text."), cleaned)
+        }
+    }
+
     /// Review comment on PR 761: a screenshot in a row above an Exclaimer signature's tables,
     /// in the one layout table, went with them, and an inline image the cleanup removes is
     /// hidden from the bubble.
