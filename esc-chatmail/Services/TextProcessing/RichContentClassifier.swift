@@ -651,11 +651,10 @@ enum RichContentClassifier {
                value.split(whereSeparator: \.isWhitespace).contains(where: { $0.contains("preheader") }) {
                 return true
             }
-            if attribute == "style" {
-                let compact = value.filter { !$0.isWhitespace }
-                if compact.contains("display:none") || compact.contains("visibility:hidden") || compact.contains("mso-hide:all") {
-                    return true
-                }
+            // What the gate at the top lets through covers these three; a longer list needs it too.
+            if attribute == "style",
+               HiddenElementStyle.hides(element: "", style: value, counting: [.noDisplay, .notVisible, .outlookHidden]) {
+                return true
             }
         }
         return false

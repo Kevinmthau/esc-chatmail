@@ -441,11 +441,12 @@ extension EmailDOMQuoteRemover {
             return true
         }
 
-        let style = ((try? element.attr("style")) ?? "")
-            .lowercased()
-            .filter { !$0.isWhitespace }
-        return style.contains("display:none") ||
-            style.contains("visibility:hidden")
+        guard let style = try? element.attr("style"), !style.isEmpty else { return false }
+        // Read by declaration: as a substring, `backface-visibility:hidden` hid a wrapper's lines
+        // from the signature scan, whose text the bubble showed.
+        return HiddenElementStyle.hides(
+            element: element.tagNameNormal(), style: style, counting: [.noDisplay, .notVisible]
+        )
     }
 
     private static func normalizedVisibleLineText(_ element: Element) -> String {

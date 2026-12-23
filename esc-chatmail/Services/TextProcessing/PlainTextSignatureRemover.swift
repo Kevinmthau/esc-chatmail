@@ -140,10 +140,14 @@ enum PlainTextSignatureRemover {
 
     private static let phonePattern = SignaturePatterns.phone
 
-    private static let titleKeywords: [String] = [
-        "director", "manager", "vp", "vice president", "president", "founder",
+    /// Titles, matched as whole words (`containsTitleKeyword`). "Vice president" is
+    /// "president". The last five were read before only as a substring of another ("svp" holds
+    /// "vp", "coordinator" holds "coo", "cofounder" holds "founder").
+    private static let titleKeywords: Set<String> = [
+        "director", "manager", "vp", "president", "founder",
         "ceo", "cfo", "cto", "coo", "realtor", "broker", "associate",
-        "sales", "agent", "partner", "principal", "owner"
+        "sales", "agent", "partner", "principal", "owner",
+        "svp", "evp", "avp", "coordinator", "cofounder"
     ]
 
     private static let addressKeywords: [String] = [
@@ -192,12 +196,14 @@ enum PlainTextSignatureRemover {
         }
 
         let scanStart = max(0, lastNonEmpty - trailingScanLineLimit)
+        let delimiters = SignatureDelimiterPolicy(rows: Array(lines[...lastNonEmpty]))
         // Pass 1: Look for definitive signature indicators near the end.
         var earliestHardIndicator: Int?
         for index in stride(from: lastNonEmpty, through: scanStart, by: -1) {
             let line = lines[index].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
 
+            if isDelimiterLine(line), !delimiters.cuts(at: index) { continue }
             let evaluation = evaluateLine(line)
             if evaluation.isHardIndicator && hasSignatureOnlyTail(after: index, lines: lines, lastNonEmpty: lastNonEmpty) {
                 earliestHardIndicator = index
@@ -470,6 +476,7 @@ enum PlainTextSignatureRemover {
     /// Soft-wrapped legal paragraphs may continue onto a lowercase line without a
     /// paragraph break; a later body paragraph must still stop the truncation.
     private static func hasSignatureOnlyTail(after index: Int, lines: [String], lastNonEmpty: Int) -> Bool {
+        // What lies below a delimiter was asked where it was found (`SignatureDelimiterPolicy`).
         if isDelimiterLine(lines[index].trimmingCharacters(in: .whitespacesAndNewlines)) { return true }
         guard index < lastNonEmpty else { return true }
         var previous = lines[index].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -638,7 +645,7 @@ enum PlainTextSignatureRemover {
         var score = 0
         if isSignOffLine(lowercased) { score += 1 }
         if hasContactInfo { score += 3 }
-        if containsKeyword(lowercased, in: titleKeywords) { score += 1 }
+        if containsTitleKeyword(lowercased) { score += 1 }
         if containsAddressKeyword(lowercased) { score += 1 }
         if trimmed.count <= 72 { score += 1 }
         if containsSignatureSeparator(trimmed) { score += 1 }
@@ -709,6 +716,16 @@ enum PlainTextSignatureRemover {
     private static func looksLikeSentence(_ line: String) -> Bool {
         guard line.count > 40 else { return false }
         return line.hasSuffix(".") || line.hasSuffix("!") || line.hasSuffix("?")
+    }
+
+    /// Whether a lowercased line holds a title as a word of its own, or its plural ("directors",
+    /// "Smith & Associates"). As a substring "cto" is in "October", "coo" in "Cool" and "vp" in
+    /// "RSVP", and each made a title of the author's line above a contact block: "See you in
+    /// October" went with the signature, and "Cool with me" over two contact rows left nothing.
+    private static func containsTitleKeyword(_ lowercased: String) -> Bool {
+        lowercased.split(whereSeparator: { !$0.isLetter }).contains { word in
+            titleKeywords.contains(String(word)) || (word.last == "s" && titleKeywords.contains(String(word.dropLast())))
+        }
     }
 
     private static func containsKeyword(_ text: String, in keywords: [String]) -> Bool {
@@ -1055,7 +1072,7 @@ enum PlainTextSignatureRemover {
         if matchesRegex(singleNamePattern, in: trimmed) || matchesRegex(multiWordNamePattern, in: trimmed) {
             return true
         }
-        if containsKeyword(lowercased, in: titleKeywords) ||
+        if containsTitleKeyword(lowercased) ||
             containsKeyword(lowercased, in: organizationKeywords) ||
             containsAddressKeyword(lowercased) {
             return true
@@ -1094,7 +1111,7 @@ enum PlainTextSignatureRemover {
         if containsSignatureSeparator(trimmed) {
             return true
         }
-        if containsKeyword(lowercased, in: titleKeywords) ||
+        if containsTitleKeyword(lowercased) ||
             containsKeyword(lowercased, in: organizationKeywords) ||
             containsAddressKeyword(lowercased) {
             return true
@@ -1111,7 +1128,7 @@ enum PlainTextSignatureRemover {
         if containsSignatureSeparator(trimmed) {
             return true
         }
-        if containsKeyword(lowercased, in: titleKeywords) ||
+        if containsTitleKeyword(lowercased) ||
             containsKeyword(lowercased, in: organizationKeywords) ||
             containsAddressKeyword(lowercased) {
             return true

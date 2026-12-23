@@ -575,9 +575,8 @@ final class EmailDocument {
     }
 
     private static func styleDeclarationHidesContent(_ style: String) -> Bool {
-        let compact = style.lowercased().filter { !$0.isWhitespace }
-        return compact.contains("display:none") ||
-            compact.contains("visibility:hidden")
+        // A `<style>` rule's block is a declaration list too, and has no element here.
+        HiddenElementStyle.hides(element: "", style: style, counting: [.noDisplay, .notVisible])
     }
 
     private func hasNonRenderableAncestorOrSelf(_ element: Element) -> Bool {
@@ -604,11 +603,7 @@ final class EmailDocument {
     }
 
     private static func styleDeclarationRemovesRenderableContent(_ style: String) -> Bool {
-        let compact = style.lowercased().filter { !$0.isWhitespace }
-        return compact.contains("display:none") ||
-            compact.contains("visibility:hidden") ||
-            compact.contains("mso-hide:all") ||
-            compact.range(of: #"opacity:0(?:\.0+)?(?:!important)?(?:;|$)"#, options: .regularExpression) != nil
+        HiddenElementStyle.hides(element: "", style: style, counting: [.noDisplay, .notVisible, .outlookHidden, .noOpacity])
     }
 
     private static func removingCSSComments(from css: String) -> String {

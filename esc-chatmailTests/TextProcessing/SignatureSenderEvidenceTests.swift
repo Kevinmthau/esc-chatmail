@@ -155,7 +155,7 @@ final class SignatureSenderEvidenceTests: XCTestCase {
     func testDOMScan_typedLineBetweenTheNameAndTheContactRows_keepsTheBlock() throws {
         let typed = [
             "please use the side door",
-            "Ask me first",
+            "Call me",
             "Reach Bob at bob@acme.example.com",
             "Deck at portal.example.com/deck",
             "P.S. Bring ID"

@@ -536,9 +536,11 @@ extension EmailDOMQuoteRemover {
 
     // MARK: - Signature text markers
 
+    /// A text node that is only "--".
+    private static let signatureDelimiterMarker = try? NSRegularExpression(pattern: "^\\s*--\\s*$")
+
     private static let signatureTextMarkers: [NSRegularExpression] = {
         let raw = [
-            "^\\s*--\\s*$",                  // line containing only --
             "Sent from my (?:iPhone|iPad|Android|Galaxy|Pixel|Samsung)",
             "Sent from (?:Outlook|Mail for Windows|Spark|ProtonMail|BlueMail|Gmail|Yahoo Mail)",
             "Get Outlook for",
@@ -567,8 +569,16 @@ extension EmailDOMQuoteRemover {
     static func truncateAtSignatureMarkers(in document: Document) throws {
         guard let body = document.body() else { return }
         let textNodes = collectTextNodes(rootElement: body)
-        for textNode in textNodes {
-            let text = textNode.text()
+        let texts = textNodes.map { $0.text() }
+        // Quoted history and a trailing disclaimer are gone by now, so what is measured below a
+        // delimiter is what it would cut.
+        let delimiters = SignatureDelimiterPolicy(rows: texts)
+        for (index, textNode) in textNodes.enumerated() {
+            let text = texts[index]
+            if matchesPattern(signatureDelimiterMarker, in: text), delimiters.cuts(at: index) {
+                try truncateAtTextNode(textNode, matchStartUTF16: 0, in: text)
+                return
+            }
             for pattern in signatureTextMarkers {
                 let range = NSRange(location: 0, length: text.utf16.count)
                 if let match = pattern.firstMatch(in: text, options: [], range: range) {
