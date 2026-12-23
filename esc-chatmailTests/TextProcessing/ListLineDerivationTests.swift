@@ -159,13 +159,14 @@ final class ListLineDerivationTests: XCTestCase {
     /// Revert-check: `listLine` read from the formatted text in `extractPlainTextFromHTML` fails
     /// this.
     func testListLine_isReadBeforeSignOffFormatting() {
-        let html = "<div>See you at noon. Thanks Alex</div>"
+        let html = "<div>That works for me. Thanks</div>"
         let formatted = ChatBubbleTextProcessor.htmlCompatibilityFallback(from: html, classifyRichContent: false, sender: .unknown)
         let own = ChatBubbleTextProcessor.htmlCompatibilityFallback(
             from: html, classifyRichContent: false, formatSignOffLineBreaks: false, sender: .unknown
         )
 
-        XCTAssertEqual(formatted.listLine, "See you at noon. Thanks Alex")
+        XCTAssertEqual(formatted.mainText, "That works for me.\n\nThanks,", "Fixture: the formatter adds a comma")
+        XCTAssertEqual(formatted.listLine, "That works for me. Thanks")
         XCTAssertEqual(formatted.listLine, own.listLine)
     }
 

@@ -110,7 +110,9 @@ final class RefusedParseMemoTests: XCTestCase {
     /// the measuring thread refuses is parsed once for each way it is parsed
     /// (document, body fragment), and the other stages are answered from the
     /// memo (7 parses of 1.1 s each, 10.4 s for the message, before; 2 and
-    /// 4.9 s after).
+    /// 4.9 s after). It asked seven times until 2026-12-23, when the
+    /// conversation list's line stopped having a derivation of its own, and
+    /// asks four times since: two parses and two answers from the memo.
     /// Revert-check: `RefusedParseMemo.shared.record` in
     /// `EmailDOMParseAdmission.admittedParse` (no stage is answered from the
     /// memo).
@@ -133,6 +135,6 @@ final class RefusedParseMemoTests: XCTestCase {
         let hits = RefusedParseMemo.shared.hitCount
         let processed = try await MessageProcessor().processGmailMessage(message, myAliases: [])
         XCTAssertNotNil(processed)
-        XCTAssertGreaterThanOrEqual(RefusedParseMemo.shared.hitCount, hits + 4)
+        XCTAssertGreaterThanOrEqual(RefusedParseMemo.shared.hitCount, hits + 2)
     }
 }

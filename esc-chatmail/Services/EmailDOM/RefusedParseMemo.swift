@@ -6,10 +6,11 @@ import os
 /// attribute names would walk too far up the depth its parse measured,
 /// `attributeWalkRefusal`), kept so that the
 /// same body is not parsed again only to be refused again. Processing one
-/// message asks the gate for its body seven times (text extraction, quote
-/// removal, the sanitizer, the snippet and preview passes), and a 193 KB
-/// body the measuring thread refused took 1.1 s a parse, 10.4 s for the
-/// message, in a Debug build.
+/// message asked the gate for its body seven times when this was written
+/// (text extraction, quote removal, the sanitizer, the snippet and preview
+/// passes), and a 193 KB body the measuring thread refused took 1.1 s a
+/// parse, 10.4 s for the message, in a Debug build. It asks four times since
+/// the snippet and the preview are one derivation.
 ///
 /// It holds no mail. A body is known by its UTF-8 length, a 64-bit hash of
 /// its bytes seeded for this process (`Hasher`, so a sender cannot write a
