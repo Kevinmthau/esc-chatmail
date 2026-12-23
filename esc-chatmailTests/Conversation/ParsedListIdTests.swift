@@ -287,16 +287,18 @@ final class ParsedListIdTests: XCTestCase {
         )
     }
 
-    // Revert-check: the "list-id" label term of `ParsedListId.isMachineToken`
-    // fails Brevo's two, and the opaque-key term the bare token.
+    // Revert-check: the "list-id" label in `ParsedListId.isMachineToken` for
+    // the tokens; adding `isOpaqueIdentifierKey` there fails the course group.
     func testIsMachineToken_providerTokens_andNoListOfWords() {
         for listId in [
-            "d90192af1525703adec3d3919.657565.list-id.mcsv.net", "d90192af1525703adec3d3919.lists.example.com",
+            "d90192af1525703adec3d3919.657565.list-id.mcsv.net",
             "odi2oti3ny04mtyyni0z.list-id.mailin.fr", "mtaymjywmtutmjm1odc3lta=.list-id.email-newsletters.timeout.com",
         ] {
             XCTAssertTrue(ParsedListId.isMachineToken(listId), listId)
         }
-        for listId in ["offers.example.com", "tbpn.mail.beehiiv.com", "friends-of-bob.example.com", "misc.example.groups.io", "", nil] {
+        for listId in [
+            "offers.example.com", "tbpn.mail.beehiiv.com", "cs161-spring2024-section3-staff.googlegroups.com", "", nil,
+        ] {
             XCTAssertFalse(ParsedListId.isMachineToken(listId), listId ?? "nil")
         }
     }

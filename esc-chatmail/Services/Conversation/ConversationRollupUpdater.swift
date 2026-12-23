@@ -1277,11 +1277,12 @@ struct ConversationRollupUpdater: Sendable {
         return sharedName
     }
 
-    /// For a list whose List-Id is a machine token, the real From name most of
-    /// its non-self messages were sent under, or nil when none resolves. Nil
+    /// For a list whose List-Id is a machine token, the real From name of the
+    /// non-self sender with the most messages (addresses that go by one name
+    /// count together), or nil when none resolves. Nil
     /// for any other list, whose List-Id is a title a person can read. Of
     /// names with as many messages the current title is kept, else the first in
-    /// alphabetical order, so the title does not change with each post.
+    /// alphabetical order, so senders who take turns do not change the title.
     private static func mostFrequentSenderDisplayName(
         for conversation: Conversation,
         normalizedSelfAddresses: Set<String>,
