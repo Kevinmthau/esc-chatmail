@@ -56,6 +56,12 @@ final class SignatureSenderEvidenceTests: XCTestCase {
 
         try assertKept(lines, sender: Self.jane, ["See you then.", "Thanks,"])
         try assertKept(lines, sender: .unknown, ["See you then.", "Thanks,"])
+
+        // The body above goes either way: the second scan, with no sender, takes it. Here only the
+        // sender's row reaches the second contact row.
+        let titled = ["See you then.", "Jane Smith | jane@acme.example.com", "Research Fellow, Dept. of Physics", "555-123-4567"]
+        try assertKept(titled, sender: Self.jane, ["See you then."])
+        try assertKept(titled, sender: .unknown, titled)
     }
 
     /// The forms a name takes in a signature, against the header that names it.
