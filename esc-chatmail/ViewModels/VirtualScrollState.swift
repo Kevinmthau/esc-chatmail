@@ -281,6 +281,25 @@ final class VirtualScrollState: ObservableObject {
     var viewContextMergeCancellable: AnyCancellable?
     var storeSaveCancellable: AnyCancellable?
     let storeSaveCount = OSAllocatedUnfairLock(initialState: UInt64(0))
+    /// Gmail message ID to optimistic message ID, for sends whose record another context's
+    /// save of this store deleted while naming the Gmail message the send became
+    /// (`sendEchoIDs(ofRecordsDeletedIn:)`): the record sync matched the echo by, which the
+    /// echo's own save deletes. Written on the saving context's queue at its will-save, so
+    /// before that save's merge can reach `handleViewContextChange`; read on the main actor
+    /// by `learnOutboundSendIdentityAliases`, for a deleted row whose record the merge's
+    /// change does not carry.
+    ///
+    /// This chat's own, not account-scoped shared state and no account-boundary participant:
+    /// it lives and dies with this `VirtualScrollState`, as `storeSaveCount` and the alias
+    /// table below do, and is written only by saves of this state's own store while the chat
+    /// observes (`storeWillSaveCancellable`, which `cleanup()` ends). IDs only (Gmail's
+    /// message ID and the app's own UUID, never logged), at most
+    /// `maxOutboundSendIdentityAliases` pairs (`keepConsumedSendEchoIDs`). Kept across
+    /// `cleanup()`, like the alias table: a pair is true of its send whatever became of the
+    /// save, and nothing acts on one but a change that inserts a row of the user's own with
+    /// that Gmail ID while it finds the window's row with that UUID deleted.
+    let consumedSendEchoIDs = OSAllocatedUnfairLock(initialState: [String: String]())
+    var storeWillSaveCancellable: AnyCancellable?
     var lastValidatedStoreSaveCount: UInt64?
     var viewContextChangeGeneration: UInt64 = 0
     /// Saved deletions Core Data still reports among this context's pending deletions.
@@ -750,6 +769,8 @@ final class VirtualScrollState: ObservableObject {
         lastValidatedStoreSaveCount = nil
         storeSaveCancellable?.cancel()
         storeSaveCancellable = nil
+        storeWillSaveCancellable?.cancel()
+        storeWillSaveCancellable = nil
         viewContextChangesCancellable?.cancel()
         viewContextChangesCancellable = nil
         viewContextMergeCancellable?.cancel()
