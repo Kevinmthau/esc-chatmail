@@ -58,10 +58,12 @@ final class SignatureSenderTests: XCTestCase {
         XCTAssertFalse(sender(named: "Smith, Jane").isOwnNameRow("Smith, Jane"))
     }
 
-    /// Revert-check: `withoutBracketedParts`, the " via " cut and
-    /// `withoutWrappingDoubleQuotes` in `SignatureSender.nameEvidence(from:)` (each form
-    /// then keeps a word no row holds).
-    func testNameEvidence_bracketedPartViaAndWrappingQuotes_areLeftOut() {
+    /// Revert-check: `withoutBracketedParts`, the " via " cut and the pronoun pass
+    /// (`nameLineForNameTest`) in `SignatureSender.nameEvidence(from:)`: each form then
+    /// keeps a word no row holds.
+    /// HONEST SCOPE: the two quoted forms pin no step of their own. Quotes are punctuation
+    /// at a word's edge, which the word rule trims with or without them.
+    func testNameEvidence_bracketedPartViaPronounsAndQuotes_areLeftOut() {
         for displayName in [
             "Jane Smith (Example Corp)", "Jane Smith [Sales]", "Jane (JS) Smith", "Jane Smith via Example Docs",
             "\"Jane Smith\"", "\u{201C}Jane Smith\u{201D}", "Jane Smith (she/her)", "Jane Smith she/her",
@@ -314,7 +316,8 @@ final class SignatureSenderTests: XCTestCase {
         }
         for target in [
             "https://example.com/jane@example.com", "jane@example.com", "mailto:bob@example.com",
-            "mailto:x.jane@example.com", "tel:5551212", "mailto:?subject=jane@example.com", "mailto:", "",
+            "mailto:x.jane@example.com", "tel:5551212", "callto:jane@example.com",
+            "mailto:?subject=jane@example.com", "mailto:", "",
         ] {
             XCTAssertFalse(jane.holdsOwnAddress(inLinkTarget: target), target)
         }

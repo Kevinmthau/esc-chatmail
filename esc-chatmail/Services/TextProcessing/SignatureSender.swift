@@ -105,10 +105,11 @@ struct SignatureSender: Sendable, Hashable {
 
     /// The words of a display name that can name a row, or none where the name is no evidence.
     ///
-    /// Read without bidi controls, a pair of double quotes around it, a parenthesised or
-    /// bracketed part ("Jane Smith (Example Corp)"), anything after " via " ("Jane Smith via
-    /// Example Docs") and a trailing pronoun set. "Smith, Jane" is read as "Jane Smith" where
-    /// one comma has one to three words on each side. There is evidence only where at least
+    /// Read without bidi controls, a parenthesised or bracketed part ("Jane Smith (Example
+    /// Corp)"), anything after " via " ("Jane Smith via Example Docs") and a trailing pronoun
+    /// set; quotes around the name go with the punctuation at its words' ends, and an
+    /// apostrophe inside a word stays. "Smith, Jane" is read as "Jane Smith" where one
+    /// comma has one to three words on each side. There is evidence only where at least
     /// two name words are left, the cleaned name is at most `maximumNameLength` characters,
     /// and the name is not address-shaped: one word ("Jane", "Billing") names too many rows,
     /// and a name that is, or holds, an address is no name.
@@ -126,7 +127,6 @@ struct SignatureSender: Sendable, Hashable {
         guard !name.isEmpty, name.utf16.count <= maximumRowUTF16Count,
               !EmailNormalizer.isEmailAddressShapedDisplayName(name) else { return [] }
 
-        name = withoutWrappingDoubleQuotes(name)
         name = withoutBracketedParts(name)
         if let via = name.range(of: " via ") {
             name = String(name[..<via.lowerBound])
@@ -136,14 +136,6 @@ struct SignatureSender: Sendable, Hashable {
 
         let tokens = nameTokens(in: name)
         return tokens.count >= 2 ? tokens : []
-    }
-
-    private static func withoutWrappingDoubleQuotes(_ name: String) -> String {
-        let scalars = name.unicodeScalars
-        guard scalars.count >= 2, let first = scalars.first, let last = scalars.last,
-              (first == "\"" && last == "\"") || (first == "\u{201C}" && last == "\u{201D}") else { return name }
-        return String(String.UnicodeScalarView(scalars.dropFirst().dropLast()))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// `name` without each part that runs from an opening parenthesis or bracket to the next
