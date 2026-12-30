@@ -340,12 +340,14 @@ struct SignatureSender: Sendable, Hashable {
 
     /// The same first name, or one the start of the other ("Jeff", "Jeffrey"): at least three
     /// letters, and at least two fewer than the whole, because one letter more is as often another
-    /// person of the family ("Paul" and "Paula", "Eric" and "Erica"). A short form that is no
-    /// start of the name ("Bill") matches nothing.
+    /// person of the family ("Paul" and "Paula", "Eric" and "Erica"). Only letters are left off, so
+    /// "Mary" is not "Mary-Jane". A short form that is no start of the name ("Bill") matches
+    /// nothing.
     private static func isFirstName(_ one: String, theSameAs other: String) -> Bool {
         if one == other { return true }
         let (short, long) = one.count < other.count ? (one, other) : (other, one)
-        return short.count >= 3 && long.count >= short.count + 2 && long.hasPrefix(short)
+        return short.count >= 3 && long.count >= short.count + 2 && long.hasPrefix(short) &&
+            long.dropFirst(short.count).allSatisfy(\.isLetter)
     }
 
     // MARK: - Address
