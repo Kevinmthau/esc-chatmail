@@ -1769,6 +1769,23 @@ final class EmailDOMQuoteRemoverTests: XCTestCase {
         }
     }
 
+    // A row of plain text keeps its runs of spaces (`RepeatedSignatureRemover` asks this of one), where
+    // the DOM's rows hold single ones. One run of 60,000 took 20 minutes in a debug build.
+    // Revert-check: the look-behind before each white-space pattern of isSignaturePhoneLineAsWritten
+    // and isSignaturePhoneSegmentSequence.
+    func testIsTrailingSignatureContactLine_rowWithALongRunOfSpaces_isReadInLinearTime() {
+        let run = String(repeating: " ", count: 60_000)
+        for row in ["See\(run)you", "T 212\(run)555 / 0142"] {
+            let start = Date()
+            _ = EmailDOMQuoteRemover.isTrailingSignatureContactLine(row)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 3, String(row.prefix(5)))
+        }
+        for (row, isContact) in [("T: 212-555-0142  /   M: 917-555-0142", true), ("212-555-0142   |  M: 917-555-0142", true),
+                                 ("Tel: 212-555-0142   Fax: 212-555-0143", true), ("See   you", false)] {
+            XCTAssertEqual(EmailDOMQuoteRemover.isTrailingSignatureContactLine(row), isContact, row)
+        }
+    }
+
     // Revert-check: the stretch test in EmailDOMQuoteRemover.removingSignatureLinkLabels (with every
     // label taken off, the RSVP line reads as "To RSVP" and an address, a contact row, and goes with
     // the signature below it).

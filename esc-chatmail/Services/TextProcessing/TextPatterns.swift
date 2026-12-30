@@ -152,6 +152,11 @@ enum SignaturePatterns {
     static let delimiterLine: NSRegularExpression? = {
         try? NSRegularExpression(pattern: "^(--|--\\s|---|___|—|–|-)$|^[-_]{2,}$", options: [.caseInsensitive])
     }()
+
+    /// A line of ten dashes or more, which some firms' signatures draw under the sender's name.
+    static let longDelimiterLine: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "^[-_]{10,}$")
+    }()
 }
 
 /// Localized quoted-reply header prefixes (lowercased), grouped by header

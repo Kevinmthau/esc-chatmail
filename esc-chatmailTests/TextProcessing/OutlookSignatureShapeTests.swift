@@ -2,7 +2,8 @@ import XCTest
 @testable import esc_chatmail
 
 /// Two signatures from Outlook with no sign-off that the bubble kept whole (reported 2026-12-30,
-/// build 863; names and numbers changed), as HTML, as plain text and in the list line.
+/// build 863; names and numbers changed), as HTML, as plain text and in the list line. What the same
+/// evidence must leave in a message is in `OwnNameSignatureLimitsTests`.
 final class OutlookSignatureShapeTests: XCTestCase {
 
     private static let jeffrey = SignatureSender(displayName: "\"Palmer, Jeffrey\"", address: "jeffrey.palmer@example.com")
@@ -28,9 +29,9 @@ final class OutlookSignatureShapeTests: XCTestCase {
 
     // MARK: - The two reports
 
-    /// Revert-check: `isFirstName(_:theSameAs:)` answering plain equality,
-    /// `isBuildingRow(_:overCityRow:)` answering false, or `signatureMailCodeAddressPattern` out of
-    /// `isSignaturePostalLine` each fails this.
+    /// Revert-check: `SignatureSender.asSigned` answering the sender as it is, or
+    /// `signatureBuildingRowPattern` or `signatureMailCodeAddressPattern` out of `isFieldUnderOwnName`,
+    /// each fails this.
     func testBankSignature_shortFirstNameAndTwoAddresses_goes() {
         let disclaimer = "<hr><p>This message, and any attachments, is for the intended recipient(s) only, may contain "
             + "information that is privileged, confidential and/or proprietary. If you are not the intended "
@@ -39,7 +40,9 @@ final class OutlookSignatureShapeTests: XCTestCase {
         assertBubble(html(["Hi Kevin,", "Happy New Year!", ""] + Self.bank), Self.jeffrey, "Happy New Year!")
     }
 
-    /// Revert-check: `signatureTopOverRule` answering nil fails this.
+    /// Revert-check: `signatureChineseAddressPattern` or `signatureNamedPhoneLabelPattern` out of
+    /// `isFieldUnderOwnName`, `SignatureSender.rowAfterItsBar` answering nil, or, for the logo,
+    /// `removeLogo(above:in:body:sender:)` doing nothing, each fails this.
     func testRuleUnderTheOwnName_endsTheMessageAtTheName_withItsLogo() throws {
         let body = html(["Hi Kevin,", "Happy New Year to you too.", "", Self.logo] + Self.taipei)
         assertBubble(body, Self.sandy, "Happy New Year to you too.")
@@ -47,6 +50,10 @@ final class OutlookSignatureShapeTests: XCTestCase {
         XCTAssertFalse(cleaned.contains("<img"), cleaned)
     }
 
+    /// The bank's goes by the sender's own address under the name, the other by the line of dashes.
+    ///
+    /// Revert-check: `PlainTextSignatureRemover.signatureTopAtOwnName` answering nil fails both, its
+    /// `ownNameOverDashes` answering nil the second, and `rowsAreJoined` false there the first.
     func testPlainText_bothSignatures_go() {
         for (sender, last, rows) in [
             (Self.jeffrey, "Happy New Year!", Self.bank), (Self.sandy, "Happy New Year to you too.", Self.taipei)
@@ -58,60 +65,134 @@ final class OutlookSignatureShapeTests: XCTestCase {
         }
     }
 
-    // MARK: - What the new evidence does not take
+    // MARK: - The forms of the name
 
-    /// Revert-check: the two-letter floor in `isFirstName(_:theSameAs:)` fails "Paula", and
-    /// `rowAfterItsOneBar` without its label test fails "Name |".
-    func testOwnNameRow_shortNumberedAndBarredForms() {
-        func isOwn(_ row: String, _ header: String) -> Bool {
-            SignatureSender(displayName: header, address: nil).isOwnNameRow(row)
+    /// The header's number is left out, and a bar parts the name from what the header has in brackets.
+    ///
+    /// Revert-check: `tokens[0] = unnumbered` in `SignatureSender.nameEvidence(from:)` for the first,
+    /// and `rowAfterItsBar` answering nil for the two after it.
+    func testIsOwnNameRow_numberedAndBracketedHeader_namesTheRow() {
+        for (row, header) in [
+            ("Sandy Lin", "Sandy1 Lin"), ("林小明 | Sandy Lin", "Sandy1 Lin(林小明_Example)"),
+            ("EXAMPLE | Sandy Lin", "Sandy Lin [Example]"), ("Sandy Lin | 林小明", "Sandy1 Lin")
+        ] {
+            XCTAssertTrue(SignatureSender(displayName: header, address: nil).isOwnNameRow(row), row)
         }
         for (row, header) in [
-            ("Jeff Palmer, CFA", "Palmer, Jeffrey"), ("Jeffrey Palmer", "Jeff Palmer"), ("Sandy Lin", "Sandy1 Lin"),
-            ("林小明 | Sandy Lin", "Sandy1 Lin(林小明_Example)"), ("Sandy Lin | 林小明", "Sandy1 Lin")
+            ("林小明 | Sandy Lin", "Sandy1 Lin"), ("Guest | Jane Smith", "Jane Smith"), ("Name | Jane Smith", "Jane Smith (Example)"),
+            ("Approved 林小明 | Sandy Lin", "Sandy1 Lin(林小明_Example)"), ("林小明 | Example | Sandy Lin", "Sandy1 Lin(林小明_Example)"),
+            (" | Sandy Lin", "Sandy1 Lin(林小明_Example)"), ("Jeff Palmer", "Palmer, Jeffrey"), ("Smith", "Jane Smith")
         ] {
-            XCTAssertTrue(isOwn(row, header), row)
+            XCTAssertFalse(SignatureSender(displayName: header, address: nil).isOwnNameRow(row), row)
+        }
+    }
+
+    /// Two headers that differ in their brackets alone read a row differently, so no cache may take one
+    /// for the other.
+    ///
+    /// Revert-check: `bracketedWords` left out of `cacheKeyComponent`.
+    func testBracketedWords_areInEqualityAndTheCacheKey() {
+        let plain = SignatureSender(displayName: "Sandy Lin", address: "sandy@example.com")
+        let bracketed = SignatureSender(displayName: "Sandy Lin(林小明_Example)", address: "sandy@example.com")
+        XCTAssertEqual(bracketed.bracketedWords, ["林小明", "example"])
+        XCTAssertNotEqual(plain, bracketed)
+        XCTAssertNotEqual(plain.cacheKeyComponent, bracketed.cacheKeyComponent)
+        XCTAssertEqual(bracketed, SignatureSender(displayName: "Sandy Lin [EXAMPLE] (林小明)", address: "sandy@example.com"))
+        // No name, no brackets: the sender is still no evidence.
+        XCTAssertEqual(SignatureSender(displayName: "Sandy (Example)", address: nil), .unknown)
+    }
+
+    /// A shortened first name, either way round, over the sender's own address.
+    ///
+    /// Revert-check: each guard of `SignatureSender.isShortForm` fails a row of the second list,
+    /// `standsOverOwnAddress` left out of `asSigned` the two after it, and each of the two tests that
+    /// end its look one of the last two.
+    func testAsSigned_shortFirstNameOverTheOwnAddress_isTheSender() {
+        func signs(_ rows: [String], _ header: String) -> Bool {
+            let sender = SignatureSender(displayName: header, address: "own@example.com")
+            let signed = sender.asSigned(in: 0...(rows.count - 1), text: { rows[$0] }, holdsOwnAddress: {
+                rows[$0].contains("@") ? sender.holdsOwnAddress(rows[$0]) : nil
+            })
+            return signed.isOwnNameRow(rows[0])
+        }
+        for (row, header) in [
+            ("Jeff Palmer, CFA", "Palmer, Jeffrey"), ("Jeffrey Palmer", "Jeff Palmer"), ("Jeff A. Palmer | own@example.com", "Jeffrey Palmer")
+        ] {
+            XCTAssertTrue(signs([row, "Director", "212-555-0142", "own@example.com"], header), row)
         }
         for (row, header) in [
             ("Paula Palmer", "Paul Palmer"), ("Bill Palmer", "William Palmer"), ("Jeff Parker", "Jeffrey Palmer"),
-            ("Je Palmer", "Jeffrey Palmer"), ("Name | Jane Smith", "Jane Smith"), ("Attendee: | Jane Smith", "Jane Smith"),
-            ("Call me | Jane Smith", "Jane Smith"), ("Lunch | Dinner | Jane Smith", "Jane Smith"), ("Smith", "Jane Smith")
+            ("Je Palmer", "Jeffrey Palmer"), ("Mary Palmer", "Mary-Jane Palmer")
         ] {
-            XCTAssertFalse(isOwn(row, header), row)
+            XCTAssertFalse(signs([row, "Director", "212-555-0142", "own@example.com"], header), row)
         }
+        // The header's own form still names a row.
+        let sender = SignatureSender(displayName: "Jeffrey Palmer", address: "own@example.com")
+        let rows = ["Jeff Palmer", "own@example.com"]
+        let signed = sender.asSigned(in: 0...1, text: { rows[$0] }, holdsOwnAddress: { $0 == 1 ? true : nil })
+        XCTAssertTrue(signed.isOwnNameRow("Jeffrey Palmer") && signed.isOwnNameRow("Jeff Palmer"))
+        XCTAssertFalse(sender.isOwnNameRow("Jeff Palmer"))
+
+        XCTAssertFalse(signs(["Jeff Palmer", "212-555-0142", "other@example.com", "own@example.com"], "Jeffrey Palmer"))
+        XCTAssertFalse(signs(["Jeff Palmer", "Director", "212-555-0142"], "Jeffrey Palmer"))
+        // Another block, signed below: by the whole name, or under a closing.
+        XCTAssertFalse(signs(["Jeff Palmer", "212-555-0142", "Jeffrey Palmer", "own@example.com"], "Jeffrey Palmer"))
+        XCTAssertFalse(signs(["Jeff Palmer", "212-555-0142", "Thanks,", "own@example.com"], "Jeffrey Palmer"))
     }
 
-    /// A line of dashes also parts what an author or a business writes from the name over it.
+    // MARK: - The rows only the name places
+
+    /// Each kind of row as the two signatures write it, and what is written almost so.
     ///
-    /// Revert-check: in `signatureTopOverRule`, `isRowUnderRule` answering true fails the order and
-    /// the typed note, no `hasRepeatedContactRecords` the two people, and no lead-in test the card.
-    func testRuleUnderTheOwnName_overAnythingButASignature_changesNothing() throws {
-        let contacts = ["jane@example.com", "212-555-0142"]
-        let kept: [[String]] = [
-            ["Thank you.", "Jane Smith", Self.rule, "12 Elm Street", "Order #4821", "Total: $38.50"] + contacts,
-            ["Thank you.", "Jane Smith", Self.rule, "Order #4821 - 12 Elm Street"] + contacts,
-            ["See you soon.", "Jane Smith", Self.rule, "Appointment: Dr. Lee, January 5, 10:30 AM"] + contacts,
-            ["Thank you.", "Jane Smith", Self.rule, "#4821", "$38.50"] + contacts,
-            ["謝謝。", "Jane Smith", Self.rule, "訂單 4821"] + contacts,
-            ["See below.", "Jane Smith", Self.rule, "jane@example.com", "please bring the blue folder", "212-555-0142"],
-            ["Both can sign.", "Jane Smith", Self.rule] + contacts + ["Bob Jones", "bob@example.com", "212-555-0143"],
-            ["My card:", "Jane Smith", Self.rule] + contacts
-        ]
-        for rows in kept {
-            let body = html(rows)
-            XCTAssertEqual(
-                EmailDOMQuoteRemover.removeQuotes(from: body, sender: Self.jane),
-                EmailDOMQuoteRemover.removeQuotes(from: body, sender: .unknown), rows.joined(separator: " / ")
-            )
-            XCTAssertTrue(
-                MessageProcessor.deriveHTMLChatPreview(from: body, sender: Self.jane)?.contains("Jane Smith") == true, rows[0]
-            )
+    /// Revert-check: each pattern of `isFieldUnderOwnName`, made wider, fails a row of the second list.
+    func testIsFieldUnderOwnName_readsEachRowExactly() {
+        func isField(_ row: String, over below: String? = nil) -> Bool {
+            EmailDOMQuoteRemover.isFieldUnderOwnName(row, links: [], over: below)
         }
+        for row in [
+            "NY5-529-04-10, 300 Example Road, Melville, NY 11747", "CA5-705-08-10, 12 Broadway, Los Angeles, CA 90001-1234",
+            "DID: +886.2.5555.5002", "DDI: 020 7946 0958", "Taiwan M: +886.955.555.002", "US T: 212-555-0142",
+            "台北巿北投區範例街76號", "台北市北投區範例路二段5巷3弄76號5樓", "新北市板橋區範例大道12-1號"
+        ] {
+            XCTAssertTrue(isField(row), row)
+        }
+        for row in [
+            "WO26-0412, 12 Elm Street, Sonoma, CA 95476", "NY5-529-04, 300 Example Road, Melville, NY 11747",
+            "Send NY5-529-04-10, 300 Example Road, Melville, NY 11747", "Bob M: +886.955.555.002", "Driver Mobile: 212-555-0143",
+            "DID: 4821", "DID: +886.2.5555.5002, ask for Bob", "1月5號", "訂單4821號", "請送到台北市北投區範例街76號", "範例街76號見",
+            "Appointment: Dr. Lee, January 5, 10 AM"
+        ] {
+            XCTAssertFalse(isField(row), row)
+        }
+
+        let city = "New York, NY 10036"
+        XCTAssertTrue(isField("One Example Park, Floor 47", over: city))
+        XCTAssertTrue(isField("Three Example Center, 5th Floor", over: "Sonoma, CA 95476"))
+        for row in ["Example Hall, Room 204", "Monday at 3pm, Room 204", "100 Example Street, Suite 500", "One Example Park"] {
+            XCTAssertFalse(isField(row, over: city), row)
+        }
+        XCTAssertFalse(isField("One Example Park, Floor 47", over: "See you there"))
+        XCTAssertFalse(isField("One Example Park, Floor 47"))
     }
+
+    /// A phone row that dials its number is the phone row it is; a row that links to a page is the author's.
+    ///
+    /// Revert-check: the two tests of `targets` in `isFieldUnderOwnName`.
+    func testIsFieldUnderOwnName_linkedRow_isAFieldOnlyWhereItDials() {
+        func isField(_ row: String, _ target: String) -> Bool {
+            EmailDOMQuoteRemover.isFieldUnderOwnName(row, links: [EmailDOMQuoteRemover.VisibleLineLink(rawTarget: target, text: row)], over: nil)
+        }
+        XCTAssertTrue(isField("DID: +886.2.5555.5002", "tel:+886255555002"))
+        XCTAssertFalse(isField("DID: +886.2.5555.5002", "https://pay.example.com/inv/4821"))
+        XCTAssertFalse(isField("台北市北投區範例街76號", "https://maps.example.com/q/76"))
+    }
+
+    // MARK: - Around the signature
 
     /// Under a sign-off the name stays, as it does with no line of dashes, and a photo stays.
     ///
-    /// Revert-check: `signatureTopOverRule` answering the name's row under a sign-off fails the first.
+    /// Revert-check: `removeLogo` without its tests of the picture fails the photo above the name.
+    /// HONEST SCOPE: the signed name and the photo below pin what the scan does by itself.
     func testRuleUnderTheOwnName_keepsASignedNameAndAPhoto() throws {
         let signature = ["Jane Smith", Self.rule, "jane@example.com", "212-555-0142"]
         let signed = MessageProcessor.deriveHTMLChatPreview(from: html(["Hi Kevin,", "Done.", "Thanks,"] + signature), sender: Self.jane)
@@ -142,44 +223,14 @@ final class OutlookSignatureShapeTests: XCTestCase {
 
     /// The same in HTML: a firm's row over the name goes as it does with no line of dashes.
     ///
-    /// Revert-check: `truncateTrailingContactSignature` taking the line of dashes without asking
-    /// where the sender's own scan starts the signature.
+    /// HONEST SCOPE: a line of dashes has no route of its own here, so this pins the scan alone; it
+    /// failed while there was one (commit c765fe13).
     func testRuleUnderTheOwnName_withAFirmOverTheName_goesFromTheFirm() {
         let rows = ["Hi Kevin,", "Done.", "Thanks,", "Jane", "Example Partners LLC", "Jane Smith", Self.rule, "Director",
                     "Tel: 212-555-0142", "jane@example.com"]
         let preview = MessageProcessor.deriveHTMLChatPreview(from: html(rows), sender: Self.jane)
         XCTAssertEqual(preview?.contains("Example Partners"), false, preview ?? "nil")
         XCTAssertEqual(preview?.contains("Jane"), true, preview ?? "nil")
-    }
-
-    /// The name is looked for no further up than the scan reads, so the range it hands on is bounded
-    /// however many blank rows a sender puts between the two.
-    ///
-    /// Revert-check: `signatureTopOverRule` looking for the name up to the first row.
-    func testRuleUnderTheOwnName_nameFarAboveTheRule_isNotIt() {
-        func top(blankRows: Int) -> Int? {
-            let rows = ["Jane Smith"] + Array(repeating: "", count: blankRows) + [Self.rule, "jane@example.com", "212-555-0142"]
-            return EmailDOMQuoteRemover.signatureTopOverRule(
-                lastNonEmpty: rows.count - 1, sender: Self.jane, text: { rows[$0] },
-                isContact: { EmailDOMQuoteRemover.isTrailingSignatureContactLine(rows[$0]) }
-            )
-        }
-        XCTAssertEqual(top(blankRows: 2), 0)
-        XCTAssertNil(top(blankRows: 200))
-    }
-
-    /// Revert-check: `isBuildingRow(_:overCityRow:)` without its row below fails the third, and
-    /// `signatureMailCodeAddressPattern` out of `isSignaturePostalLine` the mail code's row.
-    func testAddressRows_readOnlyAsWholeRows() {
-        func isBuilding(_ rows: [String]) -> Bool {
-            EmailDOMQuoteRemover.isBuildingRow(rows[0], overCityRow: rows[1])
-        }
-        XCTAssertTrue(isBuilding(["One Example Park, Floor 47", "New York, NY 10036"]))
-        XCTAssertTrue(isBuilding(["Example Tower, 5th Floor", "Sonoma, CA 95476"]))
-        XCTAssertFalse(isBuilding(["Example Hall, Room 204", "See you there"]))
-        XCTAssertFalse(isBuilding(["meet at Example Park, Floor 47", "New York, NY 10036"]))
-        XCTAssertTrue(EmailDOMQuoteRemover.isTrailingSignatureContactLine("NY5-529-04-10, 300 Example Road, Melville, NY 11747"))
-        XCTAssertFalse(EmailDOMQuoteRemover.isTrailingSignatureContactLine("Send NY5-529-04-10, 300 Example Road, Melville, NY 11747"))
     }
 
     // MARK: - Helpers

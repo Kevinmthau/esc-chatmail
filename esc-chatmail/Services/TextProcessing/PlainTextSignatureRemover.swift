@@ -8,6 +8,9 @@ enum PlainTextSignatureRemover {
     /// Corporate signatures can include long compliance footers that exceed 18 lines.
     private static let trailingScanLineLimit = 80
 
+    /// How far above the last line with text the contact pass reads (`trailingContactSignature`).
+    private static let contactPassLineLimit = 32
+
     private struct LineEvaluation {
         let isHardIndicator: Bool
         let isLikelySignatureLine: Bool
@@ -174,36 +177,43 @@ enum PlainTextSignatureRemover {
 
     // MARK: - Public API
 
-    /// - Parameter sender: who sent the message (`SignatureSender`). The scorer's own passes do
-    ///   not read it. Beside them, a signature with no sign-off that the sender's own name row
-    ///   heads goes from that row down, as it does from HTML (`signatureTopAtOwnName`). The shorter
-    ///   answer is taken, so the sender only adds a removal: a "-- " over the name still goes.
+    /// - Parameter sender: who sent the message (`SignatureSender`). The scorer's passes
+    ///   (`removeSignatureByShape`) read no sender. Beside them, a signature that the sender's own
+    ///   name heads goes from that row down (`signatureTopAtOwnName`). The shorter answer is taken,
+    ///   so the sender only adds a removal: a "-- " over the name still goes.
     static func removeSignature(from text: String, sender: SignatureSender) -> String {
-        let normalized = withoutTrailingLegalDisclaimer(TextProcessing.normalizeLineEndings(text))
-        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-
-        let lines = normalized.components(separatedBy: "\n")
-        guard lines.count > 1 else { return trimmed }
-
-        var lastNonEmpty = lines.count - 1
-        while lastNonEmpty >= 0 && lines[lastNonEmpty].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lastNonEmpty -= 1
-        }
-        guard lastNonEmpty >= 0 else { return "" }
-
-        if preservesPostscriptAfterSignOff(lines: lines, lastNonEmpty: lastNonEmpty) {
-            return trimmed
-        }
-
-        let byShape = removeSignatureByShape(from: lines, lastNonEmpty: lastNonEmpty, trimmed: trimmed)
-        guard let top = signatureTopAtOwnName(in: lines, lastNonEmpty: lastNonEmpty, sender: sender) else { return byShape }
-        let fromOwnName = joinLines(lines, upTo: top)
+        let body = Body(text)
+        let byShape = removeSignatureByShape(from: body)
+        guard let top = signatureTopAtOwnName(in: body, sender: sender) else { return byShape }
+        let fromOwnName = joinLines(body.lines, upTo: top)
         return fromOwnName.utf16.count < byShape.utf16.count ? fromOwnName : byShape
     }
 
-    /// The scorer's passes, which read no sender. `trimmed` is the text of `lines`.
-    private static func removeSignatureByShape(from lines: [String], lastNonEmpty: Int, trimmed: String) -> String {
+    /// A text as the passes over it read it: by line, without the disclaimer that ends it.
+    private struct Body {
+        let lines: [String]
+        /// The last line with text, or nil where no signature is looked for: no text, one line, or a
+        /// postscript under the sign-off that ends the message.
+        let last: Int?
+        /// The text with nothing removed.
+        let trimmed: String
+
+        init(_ text: String) {
+            let normalized = withoutTrailingLegalDisclaimer(TextProcessing.normalizeLineEndings(text))
+            let lines = normalized.components(separatedBy: "\n")
+            self.lines = lines
+            trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+            last = lines.lastIndex { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .flatMap { lines.count > 1 && !preservesPostscriptAfterSignOff(lines: lines, lastNonEmpty: $0) ? $0 : nil }
+        }
+    }
+
+    /// The scorer's passes: markers and the shape of the lines, whoever sent them.
+    private static func removeSignatureByShape(from body: Body) -> String {
+        let lines = body.lines
+        let trimmed = body.trimmed
+        guard let lastNonEmpty = body.last else { return trimmed }
+
         let scanStart = max(0, lastNonEmpty - trailingScanLineLimit)
         let delimiters = SignatureDelimiterPolicy(rows: Array(lines[...lastNonEmpty]))
         // Pass 1: Look for definitive signature indicators near the end.
@@ -371,22 +381,72 @@ enum PlainTextSignatureRemover {
         return trimmed
     }
 
-    /// Where the signature the sender's own name heads starts, by the two rules the HTML path has
-    /// for one: a line of dashes under the name (`EmailDOMQuoteRemover.signatureTopOverRule`), or
-    /// the contact pass, only where it cuts at the name's row. Nil where nothing would be left.
-    private static func signatureTopAtOwnName(in lines: [String], lastNonEmpty: Int, sender: SignatureSender) -> Int? {
-        guard !sender.isUnknown else { return nil }
-        func row(_ index: Int) -> String { lines[index].trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard let firstNonEmpty = lines.indices.first(where: { !row($0).isEmpty }) else { return nil }
-        if let top = EmailDOMQuoteRemover.signatureTopOverRule(
-            lastNonEmpty: lastNonEmpty, sender: sender, text: row,
-            isContact: { EmailDOMQuoteRemover.isTrailingSignatureContactLine(row($0)) }
-        ) {
-            return top > firstNonEmpty ? top : nil
+    /// Where the signature that the sender's own name heads starts in plain text, or nil.
+    ///
+    /// The name says less here than it does in HTML. Unwrapping puts two rows in one, no row says
+    /// where it links, and what the scorer leaves under the author's name is often what they wrote
+    /// for: hotline numbers, page links, a list of people, the address someone asked for (code review
+    /// of PR 773, where the name alone took each of those). So one of two things stands under it:
+    /// - a long line of dashes. The scorer cuts there already, and left the name it heads;
+    /// - contact rows with the sender's own address among them, nobody else's, and no link to a page.
+    ///   No contact detail stands in the name's own row there: "Jane Smith | jane@example.com" opens a
+    ///   list of people, and so does a name whose phone was joined to it.
+    ///
+    /// A name under a sign-off stays, as it does in HTML, and so does what a line above the block
+    /// introduces ("Please send the check to:"). Nil too where nothing would be left.
+    private static func signatureTopAtOwnName(in body: Body, sender: SignatureSender) -> Int? {
+        guard !sender.isUnknown, let last = body.last else { return nil }
+        let lines = body.lines
+        let sender = asSigned(sender, in: lines, through: last)
+        func introduces(_ index: Int?) -> Bool {
+            index.map { SignatureSignOffPolicy.isAuthoredLeadInLine(lines[$0]) } ?? false
         }
-        guard let top = trailingContactSignatureTop(in: lines, sender: sender),
-              top > firstNonEmpty, sender.isOwnNameRow(row(top)) else { return nil }
-        return top
+        func opensSignature(_ name: Int) -> Bool {
+            guard let above = previousNonEmptyLineIndex(before: name, in: lines) else { return false }
+            return !isSignOffLineForSignatureContext(lines[above]) && !introduces(above)
+        }
+
+        if let name = ownNameOverDashes(in: lines, through: last, sender: sender) { return opensSignature(name) ? name : nil }
+        guard let found = trailingContactSignature(in: lines, through: last, sender: sender, rowsAreJoined: true),
+              !found.isUnderSignOff, sender.isOwnNameRow(lines[found.top]), opensSignature(found.top),
+              lines[found.top].rangeOfCharacter(from: CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "@"))) == nil,
+              !introduces(previousNonEmptyLineIndex(before: found.walkTop, in: lines)),
+              holdsOnlyTheSendersDetails(lines[found.top...last].joined(separator: "\n"), sender: sender) else { return nil }
+        return found.top
+    }
+
+    /// The sender's own name row right above a long line of dashes at which the scorer cuts, with two
+    /// contact rows below.
+    private static func ownNameOverDashes(in lines: [String], through last: Int, sender: SignatureSender) -> Int? {
+        let delimiters = SignatureDelimiterPolicy(rows: Array(lines[...last]))
+        for index in stride(from: last - 1, through: max(0, last - trailingScanLineLimit), by: -1)
+        where matchesRegex(SignaturePatterns.longDelimiterLine, in: lines[index].trimmingCharacters(in: .whitespaces)) &&
+            delimiters.cuts(at: index) {
+            guard let name = previousNonEmptyLineIndex(before: index, in: lines), sender.isOwnNameRow(lines[name]),
+                  !EmailDOMQuoteRemover.isUnderNameHeading(name, lowerBound: 0, text: { lines[$0] }) else { continue }
+            return lines[(index + 1)...last].filter { evaluateLine($0).hasContactInfo }.count >= 2 ? name : nil
+        }
+        return nil
+    }
+
+    /// Whether the sender's own address is the only one in `rows`, and each link there is a site's
+    /// address: a page is what the author was sending.
+    private static func holdsOnlyTheSendersDetails(_ rows: String, sender: SignatureSender) -> Bool {
+        func found(_ pattern: NSRegularExpression?) -> [String] {
+            (pattern?.matches(in: rows, range: NSRange(location: 0, length: rows.utf16.count)) ?? [])
+                .map { (rows as NSString).substring(with: $0.range).lowercased() }
+        }
+        let addresses = Set(found(emailPattern))
+        return addresses.count == 1 && addresses.first == sender.address &&
+            found(urlPattern).allSatisfy(EmailDOMQuoteRemover.isSiteAddress)
+    }
+
+    /// The sender as the text is signed (`SignatureSender.asSigned`), as far up as the contact pass reads.
+    private static func asSigned(_ sender: SignatureSender, in lines: [String], through last: Int) -> SignatureSender {
+        sender.asSigned(
+            in: max(0, last - contactPassLineLimit)...last, text: { lines[$0].trimmingCharacters(in: .whitespacesAndNewlines) },
+            holdsOwnAddress: { matchesRegex(emailPattern, in: lines[$0]) ? sender.holdsOwnAddress(lines[$0]) : nil }
+        )
     }
 
     /// Contact-only second pass for text extracted from successfully cleaned HTML.
@@ -405,50 +465,81 @@ enum PlainTextSignatureRemover {
         let normalized = TextProcessing.normalizeLineEndings(text)
         let lines = normalized.components(separatedBy: "\n")
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let top = trailingContactSignatureTop(in: lines, sender: sender) else { return trimmed }
+        guard let last = lines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              let found = trailingContactSignature(
+                  in: lines, through: last, sender: asSigned(sender, in: lines, through: last), rowsAreJoined: false
+              ) else { return trimmed }
         // Never erase the entire extracted message.
-        let result = joinLines(lines, upTo: top)
+        let result = joinLines(lines, upTo: found.top)
         return result.isEmpty ? trimmed : result
     }
 
-    /// The first line `removeTrailingContactSignature` removes, or nil where it removes none.
-    private static func trailingContactSignatureTop(in lines: [String], sender: SignatureSender) -> Int? {
-        func row(_ index: Int) -> String { lines[index].trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// What the contact pass finds at the end of a text.
+    private struct ContactSignature {
+        /// The first line it removes.
+        let top: Int
+        /// The highest line its walk took, short of the sign-off that ended it.
+        let walkTop: Int
+        let isUnderSignOff: Bool
+    }
+
+    /// The contact signature that ends `lines`, or nil where there is none.
+    ///
+    /// - Parameters:
+    ///   - last: the last line with text.
+    ///   - rowsAreJoined: whether the text was unwrapped (`TextProcessing.unwrapEmailLineBreaks`),
+    ///     which can put a phone row and the address below it in one. Only then is a row with the
+    ///     sender's own address read as the DOM scan reads it: in text whose rows are as the DOM had
+    ///     them, that carried the walk past a second person's record to the sign-off above both.
+    private static func trailingContactSignature(
+        in lines: [String], through last: Int, sender: SignatureSender, rowsAreJoined: Bool
+    ) -> ContactSignature? {
+        let scanStart = max(0, last - contactPassLineLimit)
+        // With single spaces, as the DOM's rows are: its tests are asked here, and several read a run
+        // of spaces once for each place in it ("ext" and 60,000 spaces).
+        let rows = lines[scanStart...last].map {
+            RegexSanitizer.replace(in: $0, regex: RegexSanitizer.whitespaceRunRegex, with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func row(_ index: Int) -> String {
+            index < scanStart ? lines[index].trimmingCharacters(in: .whitespacesAndNewlines) : rows[index - scanStart]
+        }
         func isContactRow(_ index: Int) -> Bool {
             EmailDOMQuoteRemover.isContactSignatureLine(row(index)) &&
                 EmailDOMQuoteRemover.isTrailingSignatureContactLine(row(index))
         }
-        guard let last = lines.indices.last(where: { !row($0).isEmpty }),
-              EmailDOMQuoteRemover.isTrailingSignatureContactLine(row(last)) else { return nil }
+        guard EmailDOMQuoteRemover.isTrailingSignatureContactLine(row(last)) else { return nil }
 
-        func isBuildingRow(_ index: Int) -> Bool {
-            // Unwrapped text has a blank line between any two rows.
-            let below = lines.indices.suffix(from: index + 1).first { !row($0).isEmpty }
-            return EmailDOMQuoteRemover.isBuildingRow(row(index), overCityRow: below.map(row))
-        }
-
-        let scanStart = max(0, last - 32)
         var start = last
         var signOffIndex: Int?
         var ownNameIndex: Int?
         var bracketRows = 0
         var awaitsOwnName = false
-        func takesBracketRow(_ index: Int) -> Bool {
-            index < last && bracketRows < EmailDOMQuoteRemover.maximumSenderBracketRows &&
-                EmailDOMQuoteRemover.isSenderBracketField(row(index), links: [], sender: sender) &&
-                EmailDOMQuoteRemover.reachesOwnNameRow(
-                    above: index, lowerBound: scanStart,
-                    unplacedRowsLeft: EmailDOMQuoteRemover.maximumSenderBracketRows - bracketRows - 1, sender: sender,
-                    text: row,
-                    isPlaced: {
-                        EmailDOMQuoteRemover.isTrailingSignatureContactLine(row($0)) ||
-                            EmailDOMQuoteRemover.isSignatureSupportLine(row($0)) || isBuildingRow($0)
-                    },
-                    isField: { EmailDOMQuoteRemover.isSenderBracketField(row($0), links: [], sender: sender) }
-                )
+        func isFieldUnderOwnName(_ index: Int) -> Bool {
+            // Unwrapped text has a blank line between any two rows.
+            let below = lines.indices.suffix(from: index + 1).first { !row($0).isEmpty }
+            return EmailDOMQuoteRemover.isFieldUnderOwnName(row(index), links: [], over: below.map(row))
         }
-        func takeBracketRow() {
-            bracketRows += 1
+        func takesBracketRow(_ index: Int) -> Bool {
+            guard index < last, !sender.isUnknown else { return false }
+            let isUnplaced = !isFieldUnderOwnName(index)
+            if isUnplaced {
+                guard bracketRows < EmailDOMQuoteRemover.maximumSenderBracketRows,
+                      EmailDOMQuoteRemover.isSenderBracketField(row(index), links: [], sender: sender) else { return false }
+            }
+            return EmailDOMQuoteRemover.reachesOwnNameRow(
+                above: index, lowerBound: scanStart,
+                unplacedRowsLeft: EmailDOMQuoteRemover.maximumSenderBracketRows - bracketRows - (isUnplaced ? 1 : 0), sender: sender,
+                text: row,
+                isPlaced: {
+                    EmailDOMQuoteRemover.isTrailingSignatureContactLine(row($0)) ||
+                        EmailDOMQuoteRemover.isSignatureSupportLine(row($0)) || isFieldUnderOwnName($0)
+                },
+                isField: { EmailDOMQuoteRemover.isSenderBracketField(row($0), links: [], sender: sender) }
+            )
+        }
+        func takeBracketRow(_ index: Int) {
+            if !isFieldUnderOwnName(index) { bracketRows += 1 }
             awaitsOwnName = true
         }
         for index in stride(from: last, through: scanStart, by: -1) {
@@ -459,32 +550,32 @@ enum PlainTextSignatureRemover {
                 break
             }
             // An email address or title inside an instruction is still body prose. The strict test
-            // refuses phones with one-letter labels and the address on one row, which is how the
-            // plain-text path joins two rows; with the sender's own address the DOM scan's test does.
-            if isBodyProseLine(line) ||
+            // refuses a row of one-letter phone labels and the address, which two rows joined are; a
+            // typed line joined to a street row or an address reads as that row to every other test.
+            if isBodyProseLine(line) || (rowsAreJoined && EmailDOMQuoteRemover.readsAsTypedText(line)) ||
                 ((matchesRegex(emailPattern, in: line) || matchesRegex(urlPattern, in: line)) && !isStrictContactLine(line) &&
-                 !(sender.holdsOwnAddress(line) && EmailDOMQuoteRemover.isTrailingSignatureContactLine(line))) {
+                 !(rowsAreJoined && sender.holdsOwnAddress(line) && EmailDOMQuoteRemover.isTrailingSignatureContactLine(line))) {
                 break
             }
-            // Before the contact test, which reads "Floor" as a street's and "Diane Lane" too.
-            if isBuildingRow(index) {
-                start = index
-                continue
-            }
+            // Before the contact test, which reads "Diane Lane" as a street's.
             let isOwnName = sender.isOwnNameRow(line) &&
                 !EmailDOMQuoteRemover.isUnderNameHeading(index, lowerBound: 0, text: row)
             if isOwnName {
-                ownNameIndex = index
+                // A second name row counts only with nothing but blank lines between the two, as in the
+                // DOM scan: what stands there the author typed, and signed below.
+                if ownNameIndex.map({ lower in ((index + 1)..<lower).allSatisfy { row($0).isEmpty } }) ?? true {
+                    ownNameIndex = index
+                }
                 awaitsOwnName = false
             }
             if EmailDOMQuoteRemover.isContactSignatureLine(line) {
                 if !EmailDOMQuoteRemover.isTrailingSignatureContactLine(line), !isOwnName {
                     guard takesBracketRow(index) else { break }
-                    takeBracketRow()
+                    takeBracketRow(index)
                 }
             } else if !isOwnName, !EmailDOMQuoteRemover.isSignatureSupportLine(line) {
                 guard takesBracketRow(index) else { break }
-                takeBracketRow()
+                takeBracketRow(index)
             }
             start = index
         }
@@ -501,20 +592,20 @@ enum PlainTextSignatureRemover {
 
         if let signOffIndex {
             guard contactRows(from: start) != nil else { return nil }
-            return preservingSignOff(startingAt: signOffIndex, through: last, lines: lines)
-        } else {
-            let top = ownNameIndex ?? start
-            guard let contacts = contactRows(from: top) else { return nil }
-            let isTheSenders = ownNameIndex != nil ||
-                (contacts.contains { sender.holdsOwnAddress(row($0)) } &&
-                    (top...last).contains { EmailDOMQuoteRemover.isSignatureSupportLine(row($0)) })
-            let above = lines.indices.prefix(top).last { !row($0).isEmpty }
-            guard isTheSenders, !(above.map { SignatureSignOffPolicy.isAuthoredLeadInLine(row($0)) } ?? false),
-                  !EmailDOMQuoteRemover.hasRepeatedContactRecords((top...last).map {
-                      (text: row($0), isContact: isContactRow($0))
-                  }, sender: sender) else { return nil }
-            return top
+            let top = preservingSignOff(startingAt: signOffIndex, through: last, lines: lines)
+            return ContactSignature(top: top, walkTop: start, isUnderSignOff: true)
         }
+        let top = ownNameIndex ?? start
+        guard let contacts = contactRows(from: top) else { return nil }
+        let isTheSenders = ownNameIndex != nil ||
+            (contacts.contains { sender.holdsOwnAddress(row($0)) } &&
+                (top...last).contains { EmailDOMQuoteRemover.isSignatureSupportLine(row($0)) })
+        let above = lines.indices.prefix(top).last { !row($0).isEmpty }
+        guard isTheSenders, !(above.map { SignatureSignOffPolicy.isAuthoredLeadInLine(row($0)) } ?? false),
+              !EmailDOMQuoteRemover.hasRepeatedContactRecords((top...last).map {
+                  (text: row($0), isContact: isContactRow($0) || isFieldUnderOwnName($0))
+              }, sender: sender) else { return nil }
+        return ContactSignature(top: top, walkTop: start, isUnderSignOff: false)
     }
 
     /// `text` without a signature the bubble keeps, for the conversation list's line, or nil where
@@ -531,7 +622,9 @@ enum PlainTextSignatureRemover {
     ///   (`TextProcessing.unwrapEmailLineBreaks`), which puts a phone and an address in one row.
     static func removeSignatureForListLine(from text: String, sender: SignatureSender) -> String? {
         let normalized = TextProcessing.normalizeLineEndings(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        let kept = removeSignature(from: normalized, sender: sender)
+        // By shape alone. What the sender's own name adds, the bubble's text has lost already, and what
+        // it kept on purpose under that name the list keeps too.
+        let kept = removeSignatureByShape(from: Body(normalized))
         guard !kept.isEmpty, kept.utf16.count < normalized.utf16.count, normalized.hasPrefix(kept) else { return nil }
         func rows(_ text: Substring) -> [String] {
             text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }

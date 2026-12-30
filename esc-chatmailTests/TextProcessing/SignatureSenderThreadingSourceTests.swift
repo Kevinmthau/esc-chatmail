@@ -173,8 +173,8 @@ final class SignatureSenderThreadingSourceTests: XCTestCase {
         "esc-chatmail/Services/HTMLContent/HTMLContentLoader.swift": 3,
         // The reader's fallback load, with `cleanupMode: .none`.
         "esc-chatmail/Services/HTMLContent/OriginalEmailSourceLoader.swift": 1,
-        // `compactListText`, asked with a stored string alone; it reaches only the plain-text
-        // scorer, which has no sender rule.
+        // `compactListText`, asked with a stored string alone: there is no header to read, and it
+        // gets what the plain-text scorer removes by shape.
         "esc-chatmail/Services/Models/Message+Extensions.swift": 1,
         // The invite's note, from stored text alone, memoized under a key with no sender.
         "esc-chatmail/Services/Preview/CalendarInviteNoteExtractor.swift": 1,
