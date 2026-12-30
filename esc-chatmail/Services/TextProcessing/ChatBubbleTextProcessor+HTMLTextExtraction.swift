@@ -4,8 +4,12 @@ extension ChatBubbleTextProcessor {
     struct HTMLProcessingCleanupResult {
         let html: String
         let applyPlainTextQuoteRemoval: Bool
-        /// Rescue modes must retain content that signature cleanup removed.
+        /// Rescue modes must retain content that signature cleanup removed, and a firm's template
+        /// taken whole leaves no signature to look for.
         let applyTrailingContactSignatureRemoval: Bool
+        /// Whether a firm's template was taken (`FirmTemplateSignature`). The list's line is then the
+        /// text as it is, and both are held against the passes' own answer (`processHTML`).
+        let tookFirmTemplate: Bool
         /// True only for the containers-only rescue: that mode skips marker
         /// truncation, so a leftover attribution line must be dropped at the
         /// text level. The fuller modes already truncate attributions in the DOM,
@@ -36,6 +40,7 @@ extension ChatBubbleTextProcessor {
         applyPlainTextQuoteRemoval: Bool = false,
         stripStandaloneQuoteAttributionLines: Bool = false,
         applyTrailingContactSignatureRemoval: Bool = false,
+        applyListLineSignatureRemoval: Bool = true,
         sender: SignatureSender
     ) -> HTMLTextExtraction? {
         // HTML compatibility fallback for records missing chatPreviewText. The
@@ -84,7 +89,8 @@ extension ChatBubbleTextProcessor {
             listLine: listLine(
                 of: quoteRemoved, capped: decoded, remainder: remainder,
                 droppedLinesInside: stripStandaloneQuoteAttributionLines,
-                asReceived: removingQuotes(from: contactCleaned, removingSignature: false), sender: sender
+                asReceived: applyListLineSignatureRemoval ? removingQuotes(from: contactCleaned, removingSignature: false) : "",
+                sender: sender
             )
         )
     }
@@ -283,7 +289,8 @@ extension ChatBubbleTextProcessor {
         return HTMLProcessingCleanupResult(
             html: fallback.html,
             applyPlainTextQuoteRemoval: fallback.appliedMode == nil,
-            applyTrailingContactSignatureRemoval: fallback.appliedMode == .quotedAndSignatures,
+            applyTrailingContactSignatureRemoval: fallback.appliedMode == .quotedAndSignatures && !fallback.tookFirmTemplate,
+            tookFirmTemplate: fallback.tookFirmTemplate,
             stripStandaloneQuoteAttributionLines: fallback.appliedMode == .quotedContainersOnly
         )
     }

@@ -25,12 +25,15 @@ enum HTMLQuoteRemover {
     ///   mail and for HTML with no message. Required, with no default: every production
     ///   site meets here, and one that left the sender out would decide by shape alone
     ///   while its siblings decide with the sender.
+    /// - Parameter onFirmTemplate: Called where a firm's template was taken whole
+    ///   (`FirmTemplateSignature`).
     /// - Returns: HTML with quote blocks removed, or nil if input was nil
     static func removeQuotes(
         from html: String?,
         mode: RemovalMode = .quotedAndSignatures,
-        sender: SignatureSender
+        sender: SignatureSender,
+        onFirmTemplate: () -> Void = {}
     ) -> String? {
-        EmailDOMQuoteRemover.removeQuotes(from: html, mode: mode, sender: sender)
+        EmailDOMQuoteRemover.removeQuotes(from: html, mode: mode, sender: sender, onFirmTemplate: onFirmTemplate)
     }
 }

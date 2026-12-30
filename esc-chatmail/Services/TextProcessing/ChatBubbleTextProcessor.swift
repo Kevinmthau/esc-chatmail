@@ -276,6 +276,7 @@ enum ChatBubbleTextProcessor {
             applyPlainTextQuoteRemoval: cleanup.applyPlainTextQuoteRemoval,
             stripStandaloneQuoteAttributionLines: cleanup.stripStandaloneQuoteAttributionLines,
             applyTrailingContactSignatureRemoval: cleanup.applyTrailingContactSignatureRemoval,
+            applyListLineSignatureRemoval: !cleanup.tookFirmTemplate,
             sender: sender
         )
 
@@ -327,6 +328,17 @@ enum ChatBubbleTextProcessor {
             }
         }
 
+        // Without its template a message keeps rows the passes hide by what stands with it: a title typed
+        // under the name, where the thread repeats the signature (`RepeatedSignatureRemover`).
+        if cleanup.tookFirmTemplate {
+            let answer = processHTML(
+                html, decodeHTMLEntities: decodeHTMLEntities, formatSignOffLineBreaks: formatSignOffLineBreaks,
+                classifyRichContent: false, sender: sender.withoutFirmTemplates
+            )
+            mainText = start(mainText, of: answer.mainText)
+            listLine = start(listLine, of: answer.listLine)
+        }
+
         let hasRichContent = classifyRichContent ? RichContentClassifier.hasGenuineRichContent(cleanup.html) : false
         return ChatBubbleTextProcessingResult(
             mainText: mainText,
@@ -334,6 +346,16 @@ enum ChatBubbleTextProcessor {
             quotedParts: [],
             hasRichContent: hasRichContent
         )
+    }
+
+    /// `text` where it is how `answer` starts, and `answer` where it is not. White space is not compared,
+    /// and nor is a comma: sign-off formatting writes one of its own.
+    private static func start(_ text: String?, of answer: String?) -> String? {
+        func visible(_ text: String) -> [Unicode.Scalar] {
+            text.unicodeScalars.filter { !$0.properties.isWhitespace && $0 != "," }
+        }
+        guard let text, let answer, !visible(answer).starts(with: visible(text)) else { return text }
+        return answer
     }
 
     private static func processPlainText(
@@ -357,18 +379,21 @@ enum ChatBubbleTextProcessor {
 
         let unwrapped = TextProcessing.unwrapEmailLineBreaks(from: capped)
         let extractionResult = PlainTextQuoteRemover.extractQuotes(from: unwrapped, sender: sender)
-        let mainContent = formatSignOffLineBreaks
-            ? TextProcessing.formatSignOffLineBreaks(in: extractionResult.mainContent)
-            : extractionResult.mainContent
+        let asReceived = PlainTextQuoteRemover.extractQuotes(from: capped, removingSignature: false, sender: .unknown).mainContent
+        let line = listLine(
+            of: extractionResult.mainContent, capped: capped, remainder: remainder, asReceived: asReceived, sender: sender
+        )
+        // A firm's template is taken off what the passes answered, so nothing above it is read
+        // differently. The end of a capped text is no message's end.
+        let template = remainder.isEmpty ? FirmTemplateSignature.ending(of: asReceived, sender: sender) : nil
+        func withoutTemplate(_ text: String) -> String { template?.removed(from: text) ?? text }
+        let message = withoutTemplate(extractionResult.mainContent)
+        let mainContent = formatSignOffLineBreaks ? TextProcessing.formatSignOffLineBreaks(in: message) : message
         let trimmed = mainContent.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return ChatBubbleTextProcessingResult(
             mainText: trimmed.isEmpty ? nil : trimmed,
-            listLine: listLine(
-                of: extractionResult.mainContent, capped: capped, remainder: remainder,
-                asReceived: PlainTextQuoteRemover.extractQuotes(from: capped, removingSignature: false, sender: .unknown).mainContent,
-                sender: sender
-            ),
+            listLine: line.map(withoutTemplate),
             quotedParts: extractionResult.quotedParts,
             hasRichContent: false
         )

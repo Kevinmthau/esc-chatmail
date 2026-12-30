@@ -115,12 +115,9 @@ enum CacheVersioning {
     /// contact row, and a firm's row between a sign-off and the sender's own address goes with the
     /// contacts: a bank's signature stayed whole on those two rows. The quote is cut at Outlook on
     /// the web's reply header where that comes first (`EmailDOMQuoteRemover.firstOutlookReplyHeader`).
-    /// 2026-12-30: the sender's own name row may leave out the header's number ("Sandy1"), hold a
-    /// short first name over the sender's own address (`SignatureSender.asSigned`) or stand after what
-    /// the header has in brackets and a bar, and four kinds of row with a figure go on that name
-    /// above them (`EmailDOMQuoteRemover.isFieldUnderOwnName`): two signatures with no sign-off stayed
-    /// whole. Plain text cuts at the sender's own name too (`signatureTopAtOwnName`).
-    static let chatPreviewDerivationVersion = "2026-12-30-own-name-forms-v1"
+    /// 2026-12-30: two firms' Outlook templates are taken whole, a bank's and one with the sender's
+    /// name in two scripts, which stayed whole with no sign-off above them (`FirmTemplateSignature`).
+    static let chatPreviewDerivationVersion = "2026-12-30-firm-template-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -195,8 +192,8 @@ enum CacheVersioning {
     /// firm's row between a sign-off and the sender's own address goes. Quoted history is cut at
     /// Outlook on the web's reply header where that comes first. The preview snapshot's version
     /// needs no bump: its key holds a digest of the HTML it drew.
-    /// 23: a signature under a short or barred form of its sender's name, and one with a mail code, an
-    /// address in Chinese or one on two rows under that name, leaves the cleaned text.
+    /// 23: two firms' templates leave the cleaned HTML, where the whole signature had counted toward
+    /// the verdict (`FirmTemplateSignature`).
     static let richContentVerdictEpoch: Int16 = 23
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview

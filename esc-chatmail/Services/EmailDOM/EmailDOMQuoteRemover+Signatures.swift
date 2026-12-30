@@ -489,7 +489,7 @@ extension EmailDOMQuoteRemover {
         return "<div>\(preserved.map(escapedHTML).joined(separator: "<br>"))</div>"
     }
 
-    static func isLikelySignOffLine(_ line: String) -> Bool {
+    private static func isLikelySignOffLine(_ line: String) -> Bool {
         let normalized = line
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -689,17 +689,12 @@ extension EmailDOMQuoteRemover {
     /// shape and is read as an address, as a street row the author typed is.
     private static let signatureNamedAddressPattern: NSRegularExpression? = {
         let word = #"[\p{Lu}\d][\p{L}\p{M}\d.'’-]*"#
+        let unit = #"(?:(?:Suite|Ste\.?|Floor|Fl\.?|Unit|Room|Rm\.?)\s+[\p{L}\d-]+|\d+(?:st|nd|rd|th)\s+(?:Floor|Fl\.?))"#
         return try? NSRegularExpression(
-            pattern: "^" + word + #"(?:\s+(?:(?:of|the|at|and|&)\s+)?"# + word + "){0,5},\\s*(?:" + signatureUnit + ",\\s*)?" +
-                signatureCityStateZip + "$"
+            pattern: "^" + word + #"(?:\s+(?:(?:of|the|at|and|&)\s+)?"# + word + "){0,5},\\s*(?:" + unit + ",\\s*)?" +
+                signatureCityWords + ",?\\s+(?:" + signatureStateCodes + #")\s+\d{5}(?:-\d{4})?$"#
         )
     }()
-
-    private static let signatureUnit =
-        #"(?:(?:Suite|Ste\.?|Floor|Fl\.?|Unit|Room|Rm\.?)\s+[\p{L}\d-]+|\d+(?:st|nd|rd|th)\s+(?:Floor|Fl\.?))"#
-
-    private static let signatureCityStateZip =
-        signatureCityWords + ",?\\s+(?:" + signatureStateCodes + #")\s+\d{5}(?:-\d{4})?"#
 
     private static let signatureStandaloneContactLabelPattern = SignaturePatterns.standaloneContactLabel
 
@@ -915,8 +910,7 @@ extension EmailDOMQuoteRemover {
     /// of its own. The From header says whose signature it is. Three things are read off it, all
     /// inside the one scan below, and every guard of that scan still applies:
     ///
-    /// - a row that is the sender's own name is a strong row (`SignatureSender.isOwnNameRow`), also
-    ///   by a shortened first name, where the sender's own address stands under it (`asSigned`);
+    /// - a row that is the sender's own name is a strong row (`SignatureSender.isOwnNameRow`);
     /// - rows the scan cannot place are the signature's where the sender's own name row stands
     ///   above them (`takesBracketRow`);
     /// - the sender's own address is a strong signal beside a name or title row, and only there:
@@ -934,14 +928,15 @@ extension EmailDOMQuoteRemover {
     /// answer of a word or two is one: "Approved" over "Jane Smith" went with her signature. With
     /// no sign-off the signature starts at the sender's name, unless shape alone starts it higher
     /// (a firm's name over the person's), which is what the first scan is asked, changing nothing.
-    static func truncateTrailingContactSignature(in document: Document, sender: SignatureSender) throws {
-        guard let body = document.body() else { return }
+    ///
+    /// A firm's template is asked for first, whole (`removeFirmTemplate`). True where one was taken: what
+    /// is left then has no signature for a later pass to look for.
+    @discardableResult
+    static func truncateTrailingContactSignature(in document: Document, sender: SignatureSender) throws -> Bool {
+        guard let body = document.body() else { return false }
         let lines = signatureLines(in: body)
-        guard let lastNonEmpty = lines.indices.last(where: { !lines[$0].text.isEmpty }) else { return }
-        let sender = sender.asSigned(
-            in: max(0, lastNonEmpty - trailingSignatureLookback)...lastNonEmpty, text: { lines[$0].text },
-            holdsOwnAddress: { holdsAddress(lines[$0]) ? holdsOwnAddress(lines[$0], sender: sender) : nil }
-        )
+        guard let lastNonEmpty = lines.indices.last(where: { !lines[$0].text.isEmpty }) else { return false }
+        if try removeFirmTemplate(in: lines, lastNonEmpty: lastNonEmpty, body: body, sender: sender) { return true }
         func scan(sender: SignatureSender, topOfShape: Int? = nil, changing: Bool) throws -> Int? {
             try removeTrailingContactSignature(
                 lines, lastNonEmpty: lastNonEmpty, body: body, sender: sender, topOfShape: topOfShape, changing: changing
@@ -949,13 +944,67 @@ extension EmailDOMQuoteRemover {
         }
         if !sender.isUnknown {
             let topOfShape = try scan(sender: .unknown, changing: false)
-            if let top = try scan(sender: sender, topOfShape: topOfShape, changing: true) {
-                try removeLogo(above: top, in: lines, body: body, sender: sender)
-                return
-            }
-            if topOfShape == nil { return }
+            if try scan(sender: sender, topOfShape: topOfShape, changing: true) != nil { return false }
+            if topOfShape == nil { return false }
         }
         _ = try scan(sender: .unknown, changing: true)
+        return false
+    }
+
+    /// Removes a firm's template that ends the message (`FirmTemplateSignature`), with its logo; false
+    /// where there is none, and then nothing has changed and the scan below decides as ever. A row in a
+    /// table or a list is no template's: a table of contacts whose last row is the sender's own would
+    /// lose it.
+    private static func removeFirmTemplate(
+        in lines: [SignatureLine], lastNonEmpty: Int, body: Element, sender: SignatureSender
+    ) throws -> Bool {
+        guard let found = FirmTemplateSignature.match(endingAt: lastNonEmpty, sender: sender, row: {
+            FirmTemplateSignature.Row(text: lines[$0].text, linkTargets: lines[$0].links.map(\.rawTarget))
+        }, above: { visibleLines(above: lines[$0...lastNonEmpty], in: body) }), !lines[found.nameRow...lastNonEmpty].contains(where: {
+            signatureAncestor(of: $0.element, tags: ["table", "ul", "ol"]) != nil
+        }), try removeSignatureLines(lines, from: found.firstRow, through: lastNonEmpty, changing: true, preserving: "") else { return false }
+        if found.hasLogoAbove {
+            let sites = lines[found.nameRow...lastNonEmpty].map(\.text)
+            try removeTemplateLogo(above: found.nameRow, in: lines, body: body) { target in
+                sites.contains { FirmTemplateSignature.isPage(target, onSite: $0) }
+            }
+        }
+        return true
+    }
+
+    /// Every visible line of the body above `rows`, the last one first, or nil where the body does not
+    /// end in them. The signature's lines are paragraphs, items and rows alone (`signatureLines`), and
+    /// Gmail and Apple Mail write a message's first line, and one after a list, straight into the body.
+    private static func visibleLines(above rows: ArraySlice<SignatureLine>, in body: Element) -> [String]? {
+        func visible(_ text: String) -> [Unicode.Scalar] { text.unicodeScalars.filter { !$0.properties.isWhitespace } }
+        var rest = rows.flatMap { visible($0.text) }[...]
+        var lines = inlineHeaderLines(in: body, splitBlockLines: true).map(\.text)
+        while !rest.isEmpty {
+            guard let last = lines.popLast().map(visible), rest.suffix(last.count).elementsEqual(last) else { return nil }
+            rest = rest.dropLast(last.count)
+        }
+        return lines.reversed()
+    }
+
+    /// The logo a template draws above the name: one picture on a line of its own, of a logo's size
+    /// and linked to the site the template names. Any other picture there is the author's. In an
+    /// element that holds text too, the message's or the name it is signed with, the logo stays.
+    private static func removeTemplateLogo(
+        above name: Int, in lines: [SignatureLine], body: Element, isOnTheFirmsSite: (String) -> Bool
+    ) throws {
+        // Blank lines that share an element are asked about it once.
+        var asked: Element?
+        for line in lines[max(0, name - trailingSignatureLookback)..<name].reversed() where line.element !== asked {
+            asked = line.element
+            guard line.text.isEmpty, firstVisibleTextNode(in: line.element) == nil else { return }
+            let pictures = try line.element.select("img").array()
+            guard let picture = pictures.first else { continue }
+            guard pictures.count == 1, isSignatureLogo(picture),
+                  linkTarget(enclosing: picture, within: body).map(isOnTheFirmsSite) == true else { return }
+            try invalidateSerializedAncestors(of: line.element)
+            try line.element.remove()
+            return
+        }
     }
 
     /// The most rows a scan takes on the sender's own name above them (`takesBracketRow`): a
@@ -1066,36 +1115,26 @@ extension EmailDOMQuoteRemover {
             sender.isOwnNameRow(lines[index].text) &&
                 !isUnderNameHeading(index, lowerBound: 0) { lines[$0].text }
         }
-        func isFieldUnderOwnName(_ index: Int) -> Bool {
-            Self.isFieldUnderOwnName(
-                lines[index].text, links: lines[index].links, over: index + 1 < lines.count ? lines[index + 1].text : nil
-            )
-        }
-        // A row no rule places, between the contact rows and the sender's own name row above it, or
-        // one that only that name places (`isFieldUnderOwnName`), which is not counted among them.
+        // A row no rule places, between the contact rows and the sender's own name row above it.
         func takesBracketRow(_ index: Int) -> Bool {
-            guard contactLineCount > 0, !sender.isUnknown else { return false }
-            let isUnplaced = !isFieldUnderOwnName(index)
-            if isUnplaced {
-                guard senderEvidence.bracketRows < maximumSenderBracketRows,
-                      isSenderBracketField(lines[index].text, links: lines[index].links, sender: sender) else { return false }
-            }
-            return reachesOwnNameRow(
-                above: index, lowerBound: scanStart,
-                unplacedRowsLeft: maximumSenderBracketRows - senderEvidence.bracketRows - (isUnplaced ? 1 : 0), sender: sender,
-                text: { lines[$0].text },
-                isPlaced: { above in
-                    isTrailingSignatureContactLine(lines[above]) || isSignatureSupportLine(lines[above].text) ||
-                        isCityStateRowUnderSignatureRow(above, in: lines) || isFieldUnderOwnName(above) ||
-                        (isSignatureLicenseLine(lines[above].text, namingJurisdiction: true) && takesLicenseRows())
-                },
-                isField: { isSenderBracketField(lines[$0].text, links: lines[$0].links, sender: sender) }
-            )
+            contactLineCount > 0 && senderEvidence.bracketRows < maximumSenderBracketRows &&
+                isSenderBracketField(lines[index].text, links: lines[index].links, sender: sender) &&
+                reachesOwnNameRow(
+                    above: index, lowerBound: scanStart,
+                    unplacedRowsLeft: maximumSenderBracketRows - senderEvidence.bracketRows - 1, sender: sender,
+                    text: { lines[$0].text },
+                    isPlaced: { above in
+                        isTrailingSignatureContactLine(lines[above]) || isSignatureSupportLine(lines[above].text) ||
+                            isCityStateRowUnderSignatureRow(above, in: lines) ||
+                            (isSignatureLicenseLine(lines[above].text, namingJurisdiction: true) && takesLicenseRows())
+                    },
+                    isField: { isSenderBracketField(lines[$0].text, links: lines[$0].links, sender: sender) }
+                )
         }
         // Moves the top of the signature and touches no count: the rows around it, the contact
         // rows between two labels among them, are each still judged and counted as they come.
         func takeBracketRow() {
-            if !isFieldUnderOwnName(scanIndex) { senderEvidence.bracketRows += 1 }
+            senderEvidence.bracketRows += 1
             senderEvidence.awaitsOwnName = true
             signatureStart = scanIndex
             scanIndex -= 1
@@ -1304,10 +1343,8 @@ extension EmailDOMQuoteRemover {
             // sign-off that opens the container down to its last contact row.
             if let containerTail, !(sawSignOffBeforeSignature && scanIndex == containerTail.signOff) { return false }
 
-            // A row only the sender's name places is a contact detail to this guard, or a second
-            // person's record under a first whose number stands in one reads as part of it.
-            if hasRepeatedContactRecords((signatureStart...lastNonEmpty).map {
-                (text: lines[$0].text, isContact: isTrailingSignatureContactLine(lines[$0]) || isFieldUnderOwnName($0))
+            if hasRepeatedContactRecords(lines[signatureStart...lastNonEmpty].map {
+                (text: $0.text, isContact: isTrailingSignatureContactLine($0))
             }, sender: sender) {
                 return false
             }
@@ -1387,33 +1424,6 @@ extension EmailDOMQuoteRemover {
         // refuses before it removes), and the rewind puts back the hoist's `signatureStart`.
         if dropBannerLines(), try removeSignature() { return signatureStart }
         return nil
-    }
-
-    /// The logo of a signature that opens at the sender's own name over a long line of dashes, as a
-    /// firm's template draws it (reported 2026-12-30): one picture on a line of its own above the
-    /// name, of a logo's size and linked to a site's address.
-    ///
-    /// Any other picture there is the author's: one that links to a page is a "Pay now" to an
-    /// invoice (code review of PR 773), and a small one that links nowhere may be anything.
-    private static func removeLogo(
-        above top: Int, in lines: [SignatureLine], body: Element, sender: SignatureSender
-    ) throws {
-        guard sender.isOwnNameRow(lines[top].text),
-              let below = lines[(top + 1)...].first(where: { !$0.text.isEmpty }),
-              matchesEntireLine(SignaturePatterns.longDelimiterLine, text: below.text) else { return }
-        // Blank lines that share an element are asked about it once.
-        var asked: Element?
-        for line in lines[max(0, top - trailingSignatureLookback)..<top].reversed() where line.element !== asked {
-            asked = line.element
-            guard line.text.isEmpty, firstVisibleTextNode(in: line.element) == nil else { return }
-            let pictures = try line.element.select("img").array()
-            guard let picture = pictures.first else { continue }
-            guard pictures.count == 1, isSignatureLogo(picture),
-                  linkTarget(enclosing: picture, within: body).map(isSiteAddress) == true else { return }
-            try invalidateSerializedAncestors(of: line.element)
-            try line.element.remove()
-            return
-        }
     }
 
     /// What one scan has read off the sender, for the rows it has taken so far.
@@ -1503,68 +1513,6 @@ extension EmailDOMQuoteRemover {
         return !holdsAddressOrSite(text) || sender.holdsOwnAddress(text)
     }
 
-    /// Whether a row that no rule places anywhere else is a field of the signature the sender's own
-    /// name heads: asked only between that name and the contact rows (`takesBracketRow`, and the
-    /// text pass's), because an author types rows much like each of these.
-    ///
-    /// The two signatures reported on 2026-12-30 hold one row of each kind (names and numbers
-    /// changed), and each is read as written there and no wider:
-    /// - a street address behind a bank's code for the office, "NY5-529-04-10, 300 Example Road,
-    ///   Melville, NY 11747" (`signatureMailCodeAddressPattern`);
-    /// - a building numbered in words with its floor or suite, over the row of its city and ZIP:
-    ///   "One Example Park, Floor 47" (`signatureBuildingRowPattern`);
-    /// - a phone under a label the contact test does not know: "DID: +886.2.5555.5002", "Taiwan M:
-    ///   +886.955.555.002" (`signatureNamedPhoneLabelPattern`);
-    /// - a street address in Chinese, "台北市北投區範例街76號" (`signatureChineseAddressPattern`).
-    ///
-    /// Any other row with a figure in it is the message (`isSenderBracketField` refuses it): under a
-    /// name it is an appointment, an order, an amount or another person's number. A first version
-    /// let a figure pass beside any street word, link or 號, and took "Appointment: Dr. Lee, January
-    /// 5, 10 AM" and "訂單4821號" with the signature (code review of PR 773).
-    static func isFieldUnderOwnName(_ text: String, links: [VisibleLineLink], over below: String?) -> Bool {
-        let row = text.trimmingCharacters(in: visibleTextTrimSet)
-        guard row.utf16.count <= SignatureSender.maximumRowUTF16Count else { return false }
-        let targets = links.map { $0.rawTarget.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if let label = signatureNamedPhoneLabelPattern?.firstMatch(in: row, range: NSRange(location: 0, length: row.utf16.count)) {
-            return targets.allSatisfy { matchesEntireLine(signatureTelTargetPattern, text: $0) } &&
-                isSignaturePhoneLineAsWritten((row as NSString).substring(from: NSMaxRange(label.range)))
-        }
-        guard targets.isEmpty else { return false }
-        return matchesEntireLine(signatureMailCodeAddressPattern, text: row) ||
-            matchesEntireLine(signatureChineseAddressPattern, text: row) ||
-            (matchesEntireLine(signatureBuildingRowPattern, text: row) &&
-                below.map { matchesEntireLine(signatureCityStateZipPattern, text: $0) } == true)
-    }
-
-    /// The code is a state's, one or two digits, then groups of three, two and two. A job's or an
-    /// order's number before its address ("WO26-0412, 12 Elm Street, …") is written shorter.
-    private static let signatureMailCodeAddressPattern = try? NSRegularExpression(
-        pattern: "^(?:" + signatureStateCodes + #")\d{1,2}-\d{3}-\d{2}-\d{2},\s*\d{1,6}\s+[^,\s][^,]{0,59},\s*"# +
-            signatureCityStateZip + "$"
-    )
-
-    /// A street address whose number is a word, which is what keeps it from reading as one ("One
-    /// Example Park, Floor 47"). "Example Hall, Room 204" is a place someone meets.
-    private static let signatureBuildingRowPattern: NSRegularExpression? = {
-        let number = "(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten)"
-        let word = #"\p{Lu}[\p{L}\p{M}.'’-]*"#
-        return try? NSRegularExpression(pattern: "^" + number + #"(?:\s+"# + word + "){1,4},\\s*" + signatureUnit + "$")
-    }()
-
-    /// The direct line's abbreviation, or the country of a firm's office before a one-letter label.
-    /// The list is what tells "Taiwan M:" from "Bob M:", who is a person with a number of his own.
-    private static let signatureNamedPhoneLabelPattern = try? NSRegularExpression(
-        pattern: #"^(?:DID|DDI|(?:Taiwan|China|Hong Kong|Macau|Japan|Korea|Singapore|US|USA|UK)\s+[MCOFDTPWH])\s*:\s*"#
-    )
-
-    /// City, district, street and house number, with a floor or none. 號 after a figure alone is as
-    /// often a day of the month or an order's number.
-    private static let signatureChineseAddressPattern = try? NSRegularExpression(
-        pattern: #"^(?:\d{3,6}\s?)?\p{Han}{2,3}[市巿縣县]\p{Han}{1,3}[區区鄉乡鎮镇市]\p{Han}{1,6}?(?:大道|[路街])"# +
-            #"(?:[一二三四五六七八九十\d]{1,3}段)?(?:\d{1,4}巷)?(?:\d{1,4}弄)?\d{1,4}(?:[-之]\d{1,3})?\s?[號号]"# +
-            #"(?:\d{1,3}\s?[樓楼](?:之\d{1,3})?)?$"#
-    )
-
     /// A contact row's label in a cell or line of its own, colon and all: "Office:", "Email:".
     private static func isContactRowLabel(_ text: String) -> Bool {
         let label = text.trimmingCharacters(in: visibleTextTrimSet)
@@ -1580,12 +1528,6 @@ extension EmailDOMQuoteRemover {
                 let host = word.prefix { $0 != "/" }
                 return host.contains(".") && matchesEntireLine(URLPatterns.bareHostLine, text: String(host))
             }
-    }
-
-    private static func holdsAddress(_ line: SignatureLine) -> Bool {
-        containsEmailAddress(line.text) || line.links.contains {
-            $0.rawTarget.range(of: #"^\s*mailto:"#, options: [.regularExpression, .caseInsensitive]) != nil
-        }
     }
 
     private static func holdsOwnAddress(_ line: SignatureLine, sender: SignatureSender) -> Bool {
@@ -2066,7 +2008,7 @@ extension EmailDOMQuoteRemover {
 
     /// A site's address, with or without its scheme, never a page on it: "Payment link:
     /// https://pay.example.com/inv/4512" is an invoice the author is sending.
-    static func isSiteAddress(_ value: String) -> Bool {
+    private static func isSiteAddress(_ value: String) -> Bool {
         var host = value.replacingOccurrences(of: #"^https?://"#, with: "", options: [.regularExpression, .caseInsensitive])
         if host.hasSuffix("/") { host.removeLast() }
         return !host.contains("/") && !host.contains("?") && matchesEntireLine(URLPatterns.bareHostLine, text: host)
@@ -2786,8 +2728,7 @@ extension EmailDOMQuoteRemover {
     /// line break in the paragraph of the club's site, so it vetoed the removal of the whole
     /// signature, and the bubble showed the crest above the text. A photo or screenshot pasted
     /// there is declared larger, and one in a paragraph of its own below the signature is never
-    /// asked about. `removeLogo` asks it as well, of one image above the sender's own name, and only
-    /// where the image links to a site.
+    /// asked about.
     ///
     /// HONEST SCOPE: an image the author shrinks to that size and sets on its own line in the
     /// last row's paragraph, by a line break after the signature's last row, goes with it.
@@ -3061,11 +3002,8 @@ extension EmailDOMQuoteRemover {
 
     private static func isSignaturePhoneLineAsWritten(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Each of these two starts only where a run of white space does, which changes no match: a
-        // row of plain text keeps its runs, and tried at every space of one, one email's run of
-        // 60,000 took 20 minutes in a debug build (code review of PR 773).
         let slashNormalized = trimmed.replacingOccurrences(
-            of: #"(?<!\s)\s+/\s+"#,
+            of: #"\s+/\s+"#,
             with: "|",
             options: .regularExpression
         )
@@ -3088,7 +3026,7 @@ extension EmailDOMQuoteRemover {
         // ("Tel: +886-3-555-0123 Ext. 15000 MVPN 6688"); without the split the short number
         // sat in the phone's suffix and rejected the row.
         let normalized = line.replacingOccurrences(
-            of: #"(?<!\s)(?:\s*[|•│┃¦]\s*|\s+)(?=(?:(?:[mcofdtpwh]|tel|telephone|phone|cell|mobile|office|work|home|direct|desk|main|fax)\s*:|"# +
+            of: #"(?:\s*[|•│┃¦]\s*|\s+)(?=(?:(?:[mcofdtpwh]|tel|telephone|phone|cell|mobile|office|work|home|direct|desk|main|fax)\s*:|"# +
                 #"mvpn\s*[:#.]?\s*\d))"#,
             with: "|",
             options: [.regularExpression, .caseInsensitive]

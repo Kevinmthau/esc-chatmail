@@ -34,10 +34,13 @@ enum EmailDOMQuoteRemover {
     ///   (`SignatureSender`), required so no caller leaves it out; `.unknown`
     ///   for own mail and for HTML with no message. It reaches the trailing
     ///   contact signature scan alone.
+    /// - Parameter onFirmTemplate: called where a firm's template was taken
+    ///   (`FirmTemplateSignature`), and what is returned has no signature left.
     static func removeQuotes(
         from html: String?,
         mode: RemovalMode = .quotedAndSignatures,
-        sender: SignatureSender
+        sender: SignatureSender,
+        onFirmTemplate: () -> Void = {}
     ) -> String? {
         guard let html else { return nil }
 
@@ -80,7 +83,7 @@ enum EmailDOMQuoteRemover {
             if mode == .quotedAndSignatures {
                 try truncateTrailingLegalDisclaimer(in: document)
                 try truncateAtSignatureMarkers(in: document)
-                try truncateTrailingContactSignature(in: document, sender: sender)
+                if try truncateTrailingContactSignature(in: document, sender: sender) { onFirmTemplate() }
             }
             if inputIsFragment, let body = document.body() {
                 return try body.html()

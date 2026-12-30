@@ -16,46 +16,51 @@ import Foundation
 /// derives as it did before this type existed.
 ///
 /// What is stored is the evidence, not the header's spelling: two headers that give the same
-/// name words, the same bracketed words and the same address are the same sender, which is what
-/// the caches keyed on `cacheKeyComponent` and `RichContentVerdictInputs`' equality need.
-/// `Message` and the bubble's request therefore build equal values for the same row although one
-/// trims the address and the other does not.
+/// names and the same address are the same sender, which is what the caches keyed on
+/// `cacheKeyComponent` and `RichContentVerdictInputs`' equality need. `Message` and the
+/// bubble's request therefore build equal values for the same row although one trims the
+/// address and the other does not.
 struct SignatureSender: Sendable, Hashable {
     /// The display name as the words a name row is compared with: folded for case and
     /// diacritics, given name first, without honorifics, suffixes and initials. Empty where
     /// the header gives no name evidence (see `nameEvidence(from:)`).
     let nameTokens: [String]
 
-    /// What the header writes in brackets beside the name, as its words, folded as the name's
-    /// are: "林小明" and "example" for "Sandy Lin(林小明_Example)". They are the only words a row may
-    /// hold before a bar and the sender's name (`isOwnNameRow(_:)`). Empty where the header gives
-    /// no name evidence.
-    let bracketedWords: Set<String>
-
-    /// Another first name a row may open with: the one the message at hand is signed with, where that
-    /// is a shortened form of the header's (`asSigned`). Nil in every sender read from a header, so no
-    /// cache key needs it.
-    private let signedFirstName: String?
+    /// The names the header writes in brackets beside the name, in another script: "林小明" for
+    /// "Sandy Lin(林小明_Example)". Empty where the header gives no name evidence. Evidence for
+    /// `isNameInTwoScripts` alone.
+    let namesInOtherScripts: Set<String>
 
     /// The header's address, trimmed and lowercased, or nil where there is none to compare:
     /// blank, not holding exactly one "@", or longer than an address can be.
     let address: String?
 
+    /// Whether `FirmTemplateSignature` is asked about this sender's mail: false only in the copy that
+    /// `withoutFirmTemplates` makes for the length of one derivation, so no cache key needs it.
+    private(set) var hasFirmTemplates = true
+
+    /// This sender for the passes' own answer about a message that ends in a firm's template.
+    var withoutFirmTemplates: SignatureSender {
+        var copy = self
+        copy.hasFirmTemplates = false
+        return copy
+    }
+
     /// No evidence: the user's own mail, text typed in a composer, a string with no message
     /// behind it. Every decision is then made by markers and line shape alone.
-    static let unknown = SignatureSender(nameTokens: [], bracketedWords: [], signedFirstName: nil, address: nil)
+    static let unknown = SignatureSender(nameTokens: [], namesInOtherScripts: [], address: nil)
 
-    private init(nameTokens: [String], bracketedWords: Set<String>, signedFirstName: String?, address: String?) {
+    private init(nameTokens: [String], namesInOtherScripts: Set<String>, address: String?) {
         self.nameTokens = nameTokens
-        self.bracketedWords = bracketedWords
-        self.signedFirstName = signedFirstName
+        self.namesInOtherScripts = namesInOtherScripts
         self.address = address
     }
 
     init(displayName: String?, address: String?) {
-        let name = Self.nameEvidence(from: displayName)
+        let nameTokens = Self.nameEvidence(from: displayName)
         self.init(
-            nameTokens: name.tokens, bracketedWords: name.bracketed, signedFirstName: nil,
+            nameTokens: nameTokens,
+            namesInOtherScripts: nameTokens.isEmpty ? [] : Self.namesInOtherScripts(in: displayName ?? ""),
             address: Self.addressEvidence(from: address)
         )
     }
@@ -80,7 +85,7 @@ struct SignatureSender: Sendable, Hashable {
         guard !isUnknown else { return "unknown" }
         // Each word is written with its length, so no two senders share a canonical form.
         func written(_ words: [String]) -> String { words.map { "\($0.utf8.count):\($0)" }.joined() + "|" }
-        let canonical = written(nameTokens) + written(bracketedWords.sorted()) + (address ?? "")
+        let canonical = written(nameTokens) + written(namesInOtherScripts.sorted()) + (address ?? "")
         return SHA256.hash(data: Data(canonical.utf8))
             .prefix(8)
             .map { String(format: "%02x", $0) }
@@ -135,43 +140,35 @@ struct SignatureSender: Sendable, Hashable {
     /// organisation's two-word name ("Example Billing") is evidence like a person's; what
     /// keeps it from taking a body line is that a row must be those words and nothing else
     /// (`isOwnNameRow`).
-    private static func nameEvidence(from displayName: String?) -> (tokens: [String], bracketed: Set<String>) {
-        guard let displayName else { return ([], []) }
+    private static func nameEvidence(from displayName: String?) -> [String] {
+        guard let displayName else { return [] }
         var name = EmailNormalizer.strippingBidiControls(displayName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf16.count <= maximumRowUTF16Count,
-              !EmailNormalizer.isEmailAddressShapedDisplayName(name) else { return ([], []) }
+              !EmailNormalizer.isEmailAddressShapedDisplayName(name) else { return [] }
 
-        let parts = splittingBracketedParts(name)
-        name = parts.name
+        name = withoutBracketedParts(name)
         if let via = name.range(of: " via ") {
             name = String(name[..<via.lowerBound])
         }
         name = givenNameFirst(SignatureSignOffPolicy.nameLineForNameTest(name))
-        guard name.count <= maximumNameLength else { return ([], []) }
+        guard name.count <= maximumNameLength else { return [] }
 
-        var tokens = nameTokens(in: name)
-        guard tokens.count >= 2 else { return ([], []) }
-        // A directory numbers people who share a name ("Sandy1 Lin"); they sign without it.
-        let unnumbered = tokens[0].trimmingCharacters(in: .decimalDigits)
-        if tokens[0].hasPrefix(unnumbered), unnumbered.count >= 2 { tokens[0] = unnumbered }
-        return (tokens, Set(bareWords(in: parts.bracketed)))
+        let tokens = nameTokens(in: name)
+        return tokens.count >= 2 ? tokens : []
     }
 
     /// `name` without each part that runs from an opening parenthesis or bracket to the next
-    /// closing one, and without the white space before it, and what those parts hold. A part that
-    /// is never closed stays in the name. One pass: each scalar is appended once and moved at most
-    /// once, so a name of nothing but opening brackets is read once.
-    private static func splittingBracketedParts(_ name: String) -> (name: String, bracketed: String) {
+    /// closing one, and without the white space before it. A part that is never closed stays.
+    /// One pass: each scalar is appended once and removed at most once, so a name of nothing
+    /// but opening brackets is read once.
+    private static func withoutBracketedParts(_ name: String) -> String {
         var kept: [Unicode.Scalar] = []
-        var bracketed = String.UnicodeScalarView()
         /// Where the open part, and the white space before it, starts in `kept`.
         var openPartStart: Int?
         for scalar in name.unicodeScalars {
             if let start = openPartStart {
                 if scalar == ")" || scalar == "]" {
-                    // The bracket that opened the part goes with it, so two parts stay apart.
-                    bracketed.append(contentsOf: kept[start...])
                     kept.removeSubrange(start...)
                     openPartStart = nil
                 } else {
@@ -190,7 +187,7 @@ struct SignatureSender: Sendable, Hashable {
         }
         var view = String.UnicodeScalarView()
         view.append(contentsOf: kept)
-        return (String(view), String(bracketed))
+        return String(view)
     }
 
     /// "Smith, Jane" as "Jane Smith": one comma, one to three words on each side.
@@ -211,18 +208,6 @@ struct SignatureSender: Sendable, Hashable {
             .map { String(String.UnicodeScalarView($0)) }
     }
 
-    private static func folded(_ word: String) -> String {
-        word.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-    }
-
-    /// The words of `text` with nothing but letters, marks and digits in them, folded: two in
-    /// "林小明_Example", where `words(in:)` reads one.
-    private static func bareWords(in text: String) -> [String] {
-        text.unicodeScalars
-            .split(whereSeparator: { !isLetterOrDigit($0) })
-            .map { folded(String(String.UnicodeScalarView($0))) }
-    }
-
     /// The name words of `text`, in order. A word is what stands between white space, read
     /// without the punctuation at its ends and folded for case and diacritics, with a
     /// typographic apostrophe read as the plain one ("O’Neil" is "O'Neil"). A word of fewer
@@ -230,7 +215,8 @@ struct SignatureSender: Sendable, Hashable {
     /// honorific or a suffix, with or without its full stops ("Dr.", "Ph.D.").
     private static func nameTokens(in text: String) -> [String] {
         words(in: text).compactMap { word in
-            let folded = Self.folded(word)
+            let folded = word
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
                 .replacingOccurrences(of: "\u{2019}", with: "'")
                 .replacingOccurrences(of: "\u{02BC}", with: "'")
             let bare = folded.trimmingCharacters(in: wordEdgePunctuation)
@@ -280,11 +266,6 @@ struct SignatureSender: Sendable, Hashable {
     /// "Will grant access tomorrow". A set of the name's words anywhere in the row took each of
     /// those.
     ///
-    /// The name may also stand after the row's one bar, where the header itself writes in brackets
-    /// what stands before it (`rowAfterItsBar(_:)`: "林小明 | Sandy Lin"). A first name shorter than
-    /// the header's is another name here: a message signed so is read for its sender by
-    /// `asSigned(in:text:holdsOwnAddress:)`.
-    ///
     /// What follows the separator is the title and is not compared, but the whole row must
     /// still be a field and not a sentence that opens with the name ("Jane Smith, our CFO,
     /// will join us on Thursday"): not typed text (`EmailDOMQuoteRemover.readsAsTypedText`,
@@ -299,30 +280,10 @@ struct SignatureSender: Sendable, Hashable {
         guard !nameTokens.isEmpty else { return false }
         let row = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !row.isEmpty, row.utf16.count <= Self.maximumRowUTF16Count,
-              opensWithOwnName(row) || rowAfterItsBar(row).map(opensWithOwnName) == true,
-              !Self.holdsFigureOfItsOwn(row) else { return false }
+              let part = Self.namePart(of: SignatureSignOffPolicy.nameLineForNameTest(row)),
+              Self.words(in: part).count <= Self.maximumNamePartWordCount,
+              holdsOwnName(Self.nameTokens(in: part)), !Self.holdsFigureOfItsOwn(row) else { return false }
         return !EmailDOMQuoteRemover.readsAsTypedText(row) && !EmailDOMQuoteRemover.isInTheAuthorsVoice(row)
-    }
-
-    private func opensWithOwnName(_ row: String) -> Bool {
-        guard let part = Self.namePart(of: SignatureSignOffPolicy.nameLineForNameTest(row)),
-              Self.words(in: part).count <= Self.maximumNamePartWordCount else { return false }
-        return holdsOwnName(Self.nameTokens(in: part))
-    }
-
-    /// What follows the row's one bar, where every word before the bar is one the header writes in
-    /// brackets beside the name: the name in another script, or the firm.
-    ///
-    /// The header has to say so (code review of PR 773). Anything else before a bar is a form's
-    /// label ("Guest | Jane Smith") or the author's own words: unwrapping plain text joins the last
-    /// line of a message to a name row that opens with a letter that has no case ("Approved 林小明 |
-    /// Sandy Lin"), and the answer went with the signature.
-    private func rowAfterItsBar(_ row: String) -> String? {
-        let sides = row.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-        guard sides.count == 2 else { return nil }
-        let before = Self.bareWords(in: String(sides[0]))
-        guard !before.isEmpty, before.allSatisfy(bracketedWords.contains) else { return nil }
-        return String(sides[1])
     }
 
     /// Whether `text` is the sender's own name row with nothing after the name but a pronoun
@@ -361,11 +322,10 @@ struct SignatureSender: Sendable, Hashable {
         #"(?: ?(?:x|ext\.?|extension) ?[0-9]{1,6})?(?![\p{L}\p{N}])"#
 
     private func holdsOwnName(_ rowTokens: [String]) -> Bool {
-        guard let first = rowTokens.first, first == nameTokens.first || first == signedFirstName,
-              rowTokens.last == nameTokens.last else { return false }
-        var matched = 1
+        guard rowTokens.first == nameTokens.first, rowTokens.last == nameTokens.last else { return false }
+        var matched = 0
         var others = 0
-        for token in rowTokens.dropFirst() {
+        for token in rowTokens {
             if matched < nameTokens.count, token == nameTokens[matched] {
                 matched += 1
             } else {
@@ -375,58 +335,52 @@ struct SignatureSender: Sendable, Hashable {
         return matched == nameTokens.count && others <= Self.maximumMiddleTokenCount
     }
 
-    // MARK: - A shortened first name
+    // MARK: - Name in a firm's template
 
-    /// This sender, known also by the first name the message is signed with, where that is a short
-    /// form of the header's ("Jeff Palmer, CFA" from "Palmer, Jeffrey") or the header's is one of it.
-    /// It names every row it did, so what goes with it includes what goes without.
+    /// Whether `text` is the sender's name as a firm's template prints it, and nothing else: the
+    /// header's, or its first name shortened ("Jeff Palmer, CFA" from "Palmer, Jeffrey") or without
+    /// the number a directory adds ("Sandy Lin" from "Sandy1 Lin").
     ///
-    /// The name alone does not say so. A relative shares the surname and often the start of the
-    /// first name (Don and Donna, Daniel and Danielle, Wei and Weimin), and such a person's card,
-    /// passed on by the author, went as the author's own signature (code review of PR 773). So the
-    /// first address at or under the row must be the sender's own.
-    ///
-    /// The rows are read from the last up. A row that is the sender's name as the header has it ends
-    /// the look, because the message is signed with that; so does a sign-off, because what stands
-    /// above it is not what the rows under it sign.
-    ///
-    /// - Parameters:
-    ///   - rows: the message's last rows, as far up as the caller's scan reads.
-    ///   - holdsOwnAddress: whether the row at an index holds the sender's own address, or nil where
-    ///     it holds no address.
-    func asSigned(in rows: ClosedRange<Int>, text: (Int) -> String, holdsOwnAddress: (Int) -> Bool?) -> SignatureSender {
-        guard address != nil, !nameTokens.isEmpty else { return self }
-        var standsOverOwnAddress = false
-        for index in rows.reversed() {
-            let row = text(index)
-            guard !row.isEmpty else { continue }
-            if let isOwn = holdsOwnAddress(index) { standsOverOwnAddress = isOwn }
-            if isOwnNameRow(row) || EmailDOMQuoteRemover.isLikelySignOffLine(row) { return self }
-            if standsOverOwnAddress, let first = formOfFirstName(opening: row) {
-                let signed = SignatureSender(
-                    nameTokens: nameTokens, bracketedWords: bracketedWords, signedFirstName: first, address: address
-                )
-                if signed.isOwnNameRow(row) { return signed }
-            }
-        }
-        return self
+    /// For `FirmTemplateSignature` alone, which asks for the rest of the template with it. By itself
+    /// it is no evidence: a relative and a namesake are called so too, and every pass that asks for
+    /// the sender's name asks `isOwnNameRow(_:)`.
+    func isTemplateName(_ text: String) -> Bool {
+        guard let first = nameTokens.first, text.utf16.count <= Self.maximumNameLength,
+              let name = text.range(of: Self.templateNamePattern, options: .regularExpression) else { return false }
+        let words = Self.nameTokens(in: String(text[name]))
+        guard let own = words.first, words.dropFirst().elementsEqual(nameTokens.dropFirst()) else { return false }
+        return own == first || own == first.trimmingCharacters(in: .decimalDigits) ||
+            (own.count >= 3 && first.count >= own.count + 2 && first.hasPrefix(own) && first.allSatisfy(\.isLetter))
     }
 
-    /// The first name `row` opens with, where that is a shorter or a longer form of the sender's.
-    private func formOfFirstName(opening row: String) -> String? {
-        guard row.utf16.count <= Self.maximumRowUTF16Count,
-              let part = Self.namePart(of: SignatureSignOffPolicy.nameLineForNameTest(row)),
-              let first = Self.nameTokens(in: part).first, let own = nameTokens.first else { return nil }
-        return Self.isShortForm(first, of: own) || Self.isShortForm(own, of: first) ? first : nil
+    /// Whether `text` is the sender's name in two scripts, one on each side of a bar: "林小明 | Sandy
+    /// Lin". The header has to hold both, or a form's label ("Guest | Jane Smith") reads the same.
+    func isNameInTwoScripts(_ text: String) -> Bool {
+        let sides = text.split(whereSeparator: { $0 == "|" || $0 == "\u{FF5C}" }).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard sides.count == 2 else { return false }
+        return (namesInOtherScripts.contains(sides[0]) && isTemplateName(sides[1])) ||
+            (isTemplateName(sides[0]) && namesInOtherScripts.contains(sides[1]))
     }
 
-    /// Whether `short` is how `name` starts: three letters or more, with two or more left off. Only
-    /// letters are left off, so "Mary" is not short for "Mary-Jane". A short form that is no start of
-    /// the name ("Bill") matches nothing.
-    private static func isShortForm(_ short: String, of name: String) -> Bool {
-        short.count >= 3 && name.count >= short.count + 2 && name.hasPrefix(short) &&
-            name.dropFirst(short.count).allSatisfy(\.isLetter)
+    /// The name before the credentials a template prints after it. A comma, a figure or any other
+    /// mark in the row leaves no match: "Jane Smith, Declined" says more than the name.
+    private static let templateNamePattern =
+        #"^[\p{L}\p{M}.'’ -]+(?=(?:, ?(?:CFA|CFP|CPA|CAIA|CIMA|CPWA|CRPC|ChFC|CLU|JD|MBA|PhD)[®™]?)*$)"#
+
+    private static func namesInOtherScripts(in displayName: String) -> Set<String> {
+        guard displayName.utf16.count <= maximumRowUTF16Count, let bracketedPattern, let otherScriptPattern else { return [] }
+        let whole = displayName as NSString
+        return Set(bracketedPattern.matches(in: displayName, range: NSRange(location: 0, length: whole.length)).flatMap { part in
+            otherScriptPattern.matches(in: displayName, range: part.range).map { whole.substring(with: $0.range) }
+        })
     }
+
+    private static let bracketedPattern = try? NSRegularExpression(pattern: #"[(\[][^()\[\]]*[)\]]"#)
+
+    /// A word of two letters or more, none of them Latin.
+    private static let otherScriptPattern = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{M}\p{N}])[\p{L}\p{M}--\p{Latin}]{2,}(?![\p{L}\p{M}\p{N}])"#
+    )
 
     // MARK: - Address
 

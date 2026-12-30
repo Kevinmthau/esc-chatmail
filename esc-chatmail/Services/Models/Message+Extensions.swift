@@ -46,7 +46,7 @@ enum MessagePreviewText {
 
     /// A stored text as one list line. It is asked with strings alone (a row's stored
     /// preview or snippet, by `conversationPreview`'s default and the row model's fallback),
-    /// so it has no sender to pass, and gets what the plain-text scorer removes by shape.
+    /// so it passes no sender: the plain-text scorer it reaches has no sender rule.
     static func compactListText(_ text: String?) -> String? {
         let snippet = TextSnippetCreator.createSnippet(
             from: text,
