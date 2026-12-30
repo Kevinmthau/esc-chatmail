@@ -134,8 +134,12 @@ struct SignatureSender: Sendable, Hashable {
         name = givenNameFirst(SignatureSignOffPolicy.nameLineForNameTest(name))
         guard name.count <= maximumNameLength else { return [] }
 
-        let tokens = nameTokens(in: name)
-        return tokens.count >= 2 ? tokens : []
+        var tokens = nameTokens(in: name)
+        guard tokens.count >= 2 else { return [] }
+        // A directory numbers people who share a name ("Sandy1 Lin"); they sign without it.
+        let unnumbered = tokens[0].trimmingCharacters(in: .decimalDigits)
+        if tokens[0].hasPrefix(unnumbered), unnumbered.count >= 2 { tokens[0] = unnumbered }
+        return tokens
     }
 
     /// `name` without each part that runs from an opening parenthesis or bracket to the next
@@ -246,6 +250,11 @@ struct SignatureSender: Sendable, Hashable {
     /// "Will grant access tomorrow". A set of the name's words anywhere in the row took each of
     /// those.
     ///
+    /// The first name may be the short form of the header's, or the header's of it
+    /// (`isFirstName(_:theSameAs:)`: "Jeff Palmer" for "Palmer, Jeffrey"). The name may also stand
+    /// after the row's one bar ("林小明 | Sandy Lin"), unless what is before the bar is a form's
+    /// label for it.
+    ///
     /// What follows the separator is the title and is not compared, but the whole row must
     /// still be a field and not a sentence that opens with the name ("Jane Smith, our CFO,
     /// will join us on Thursday"): not typed text (`EmailDOMQuoteRemover.readsAsTypedText`,
@@ -260,10 +269,23 @@ struct SignatureSender: Sendable, Hashable {
         guard !nameTokens.isEmpty else { return false }
         let row = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !row.isEmpty, row.utf16.count <= Self.maximumRowUTF16Count,
-              let part = Self.namePart(of: SignatureSignOffPolicy.nameLineForNameTest(row)),
-              Self.words(in: part).count <= Self.maximumNamePartWordCount,
-              holdsOwnName(Self.nameTokens(in: part)), !Self.holdsFigureOfItsOwn(row) else { return false }
+              opensWithOwnName(row) || Self.rowAfterItsOneBar(row).map(opensWithOwnName) == true,
+              !Self.holdsFigureOfItsOwn(row) else { return false }
         return !EmailDOMQuoteRemover.readsAsTypedText(row) && !EmailDOMQuoteRemover.isInTheAuthorsVoice(row)
+    }
+
+    private func opensWithOwnName(_ row: String) -> Bool {
+        guard let part = Self.namePart(of: SignatureSignOffPolicy.nameLineForNameTest(row)),
+              Self.words(in: part).count <= Self.maximumNamePartWordCount else { return false }
+        return holdsOwnName(Self.nameTokens(in: part))
+    }
+
+    private static func rowAfterItsOneBar(_ row: String) -> String? {
+        let sides = row.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard sides.count == 2, !sides[0].isEmpty, !sides[0].hasSuffix(":"),
+              !["name", "full name"].contains(sides[0].lowercased()) else { return nil }
+        return sides[1]
     }
 
     /// Whether `text` is the sender's own name row with nothing after the name but a pronoun
@@ -282,7 +304,7 @@ struct SignatureSender: Sendable, Hashable {
     /// The doubt goes to the text: a phone number written in no form `phoneNumberPattern` knows, a
     /// suite, a class year, and a firm with a figure in its name leave the row to the rules that
     /// read no sender.
-    private static func holdsFigureOfItsOwn(_ row: String) -> Bool {
+    static func holdsFigureOfItsOwn(_ row: String) -> Bool {
         guard row.rangeOfCharacter(from: .decimalDigits) != nil else { return false }
         let withoutAddresses = words(in: row)
             .filter { !$0.contains("@") && !$0.contains("://") && !$0.lowercased().hasPrefix("www.") }
@@ -302,10 +324,11 @@ struct SignatureSender: Sendable, Hashable {
         #"(?: ?(?:x|ext\.?|extension) ?[0-9]{1,6})?(?![\p{L}\p{N}])"#
 
     private func holdsOwnName(_ rowTokens: [String]) -> Bool {
-        guard rowTokens.first == nameTokens.first, rowTokens.last == nameTokens.last else { return false }
-        var matched = 0
+        guard rowTokens.count >= 2, let rowFirst = rowTokens.first, let first = nameTokens.first,
+              Self.isFirstName(rowFirst, theSameAs: first), rowTokens.last == nameTokens.last else { return false }
+        var matched = 1
         var others = 0
-        for token in rowTokens {
+        for token in rowTokens.dropFirst() {
             if matched < nameTokens.count, token == nameTokens[matched] {
                 matched += 1
             } else {
@@ -313,6 +336,16 @@ struct SignatureSender: Sendable, Hashable {
             }
         }
         return matched == nameTokens.count && others <= Self.maximumMiddleTokenCount
+    }
+
+    /// The same first name, or one the start of the other ("Jeff", "Jeffrey"): at least three
+    /// letters, and at least two fewer than the whole, because one letter more is as often another
+    /// person of the family ("Paul" and "Paula", "Eric" and "Erica"). A short form that is no
+    /// start of the name ("Bill") matches nothing.
+    private static func isFirstName(_ one: String, theSameAs other: String) -> Bool {
+        if one == other { return true }
+        let (short, long) = one.count < other.count ? (one, other) : (other, one)
+        return short.count >= 3 && long.count >= short.count + 2 && long.hasPrefix(short)
     }
 
     // MARK: - Address

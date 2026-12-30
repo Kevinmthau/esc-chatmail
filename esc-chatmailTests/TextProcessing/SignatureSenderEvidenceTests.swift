@@ -286,8 +286,8 @@ final class SignatureSenderEvidenceTests: XCTestCase {
         XCTAssertFalse(try kept(body + Self.bank, sender: Self.jane).contains("212-555-0142"))
     }
 
-    /// HONEST SCOPE: in an email with no HTML the firm's row still stops the text scorer, which
-    /// reads no sender, and the signature stays.
+    /// HONEST SCOPE: in an email with no HTML the firm's row under a sign-off still stops the text
+    /// scorer, which reads the sender only where there is no sign-off, and the signature stays.
     func testPlainText_firmUnderTheOwnName_stays() {
         let text = (["The forms are attached.", "", "Regards.", "Jane Smith"] + Self.bank).joined(separator: "\n")
         let bubble = ChatBubbleTextProcessor.plainTextOnlyFallback(from: text, sender: Self.jane).mainText
