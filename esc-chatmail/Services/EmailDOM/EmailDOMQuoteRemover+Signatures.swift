@@ -965,8 +965,14 @@ extension EmailDOMQuoteRemover {
             )
         }
         if !sender.isUnknown {
-            if try truncateAtRuleUnderOwnName(lines, lastNonEmpty: lastNonEmpty, sender: sender) { return }
             let topOfShape = try scan(sender: .unknown, changing: false)
+            // Not where a scan starts the signature higher: a firm's row over the name goes too.
+            if let topOverRule = signatureTopOverRule(
+                lastNonEmpty: lastNonEmpty, sender: sender, text: { lines[$0].text },
+                isContact: { isTrailingSignatureContactLine(lines[$0]) }
+            ), topOverRule <= topOfShape ?? Int.max,
+               topOverRule <= (try scan(sender: sender, topOfShape: topOfShape, changing: false)) ?? Int.max,
+               try removeSignatureUnderOwnName(lines, from: topOverRule, through: lastNonEmpty) { return }
             if try scan(sender: sender, topOfShape: topOfShape, changing: true) != nil { return }
             if topOfShape == nil { return }
         }
@@ -1413,18 +1419,23 @@ extension EmailDOMQuoteRemover {
     ///
     /// The name and the line say whose block it is, not that nothing in it was typed, and a
     /// business sets off an order the same way ("Harbor Dental" over a line, then "Order #4821"
-    /// and its address). So two rows below the line must be contact rows, and none may read as typed
-    /// or hold, beside Latin letters, a figure that is no phone, address or link's. The name must head neither a form nor a card under a lead-in
-    /// nor the first of two people's records. Shared by the DOM scan and the plain-text scorer.
+    /// and its address). So two rows below the line must be contact rows, and each of the others must
+    /// pass `isRowUnderRule`. The name must head neither a form nor a card under a lead-in nor the
+    /// first of two people's records, and is looked for no further up than the scan reads. Shared by
+    /// the DOM scan and the plain-text scorer.
+    ///
+    /// HONEST SCOPE: a note of a few words typed below such a signature goes with it where it does
+    /// not read as typed ("See attached", a sentence in Chinese).
     static func signatureTopOverRule(
         lastNonEmpty: Int, sender: SignatureSender, text: (Int) -> String, isContact: (Int) -> Bool
     ) -> Int? {
-        func rowAbove(_ index: Int) -> Int? {
-            stride(from: index - 1, through: 0, by: -1).first { !text($0).isEmpty }
+        func rowAbove(_ index: Int, lowerBound: Int = 0) -> Int? {
+            stride(from: index - 1, through: lowerBound, by: -1).first { !text($0).isEmpty }
         }
-        for rule in stride(from: lastNonEmpty - 1, through: max(0, lastNonEmpty - trailingSignatureLookback), by: -1)
+        let scanStart = max(0, lastNonEmpty - trailingSignatureLookback)
+        for rule in stride(from: lastNonEmpty - 1, through: scanStart, by: -1)
         where matchesEntireLine(signatureRulePattern, text: text(rule)) {
-            guard let name = rowAbove(rule), sender.isOwnNameRow(text(name)) else { continue }
+            guard let name = rowAbove(rule, lowerBound: scanStart), sender.isOwnNameRow(text(name)) else { continue }
             let below = ((rule + 1)...lastNonEmpty).filter { !text($0).isEmpty }
             let contacts = below.filter(isContact)
             guard contacts.count >= 2, contacts.contains(where: { !isBareHostContactLine(text($0)) }),
@@ -1439,6 +1450,16 @@ extension EmailDOMQuoteRemover {
         return nil
     }
 
+    /// An order's or an amount's number, or a time of day.
+    private static let signatureForeignFigurePattern = try? NSRegularExpression(pattern: #"#\s?\d|\p{Sc}|\d:\d\d"#)
+
+    /// A house or floor number as Chinese and Japanese write one ("範例街76號").
+    private static let signatureHouseNumberPattern = try? NSRegularExpression(pattern: #"\d\s?[號号樓楼]"#)
+
+    /// Whether a row below the line of dashes that is no contact row may be the signature's: not
+    /// typed, not in the author's voice, no sign-off, lead-in or postscript. A figure in it must be a
+    /// phone's or a link's, or stand in a row with a street word, an address or a house number, and
+    /// be no order's number, amount or time ("Order #4821 - 12 Elm Street").
     private static func isRowUnderRule(_ text: String) -> Bool {
         // The plain-text path joins a phone's row and an address's into one, longer than a field.
         let words = text.split(whereSeparator: \.isWhitespace)
@@ -1448,21 +1469,19 @@ extension EmailDOMQuoteRemover {
         guard !readsAsTyped, !isInTheAuthorsVoice(text), !isLikelySignOffLine(text),
               !SignatureSignOffPolicy.isAuthoredLeadInLine(text) || isContactRowLabel(text),
               !LegalDisclaimerPolicy.evidence(for: text).isPostscript else { return false }
-        return isContactSignatureLine(text) || !SignatureSender.holdsFigureOfItsOwn(text) ||
-            text.range(of: "[A-Za-z]", options: .regularExpression) == nil
+        return !SignatureSender.holdsFigureOfItsOwn(text) ||
+            ((isContactSignatureLine(text) || matchesPattern(signatureHouseNumberPattern, in: text)) &&
+             !matchesPattern(signatureForeignFigurePattern, in: text))
     }
 
-    /// Removes what `signatureTopOverRule` finds, with the logo on a line of its own above it.
-    private static func truncateAtRuleUnderOwnName(
-        _ lines: [SignatureLine], lastNonEmpty: Int, sender: SignatureSender
+    /// Removes what `signatureTopOverRule` found, with the logo on a line of its own above it.
+    private static func removeSignatureUnderOwnName(
+        _ lines: [SignatureLine], from top: Int, through lastNonEmpty: Int
     ) throws -> Bool {
-        guard let top = signatureTopOverRule(
-            lastNonEmpty: lastNonEmpty, sender: sender, text: { lines[$0].text },
-            isContact: { isTrailingSignatureContactLine(lines[$0]) }
-        ), try removeSignatureLines(
+        guard try removeSignatureLines(
             lines, from: top, through: lastNonEmpty, changing: true, preserving: "", allowingLogoInLastRow: true
         ) else { return false }
-        for line in lines[..<top].reversed() {
+        for line in lines[max(0, top - trailingSignatureLookback)..<top].reversed() {
             guard line.text.isEmpty, !line.element.hasText() else { break }
             let images = try line.element.select("img").array()
             if images.isEmpty { continue }

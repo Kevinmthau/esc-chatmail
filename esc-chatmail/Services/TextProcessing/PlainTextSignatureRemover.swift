@@ -175,8 +175,9 @@ enum PlainTextSignatureRemover {
     // MARK: - Public API
 
     /// - Parameter sender: who sent the message (`SignatureSender`). The scorer's own passes do
-    ///   not read it. Before them, a signature with no sign-off that the sender's own name row
-    ///   heads goes from that row down, as it does from HTML (`signatureTopAtOwnName`).
+    ///   not read it. Beside them, a signature with no sign-off that the sender's own name row
+    ///   heads goes from that row down, as it does from HTML (`signatureTopAtOwnName`). The shorter
+    ///   answer is taken, so the sender only adds a removal: a "-- " over the name still goes.
     static func removeSignature(from text: String, sender: SignatureSender) -> String {
         let normalized = withoutTrailingLegalDisclaimer(TextProcessing.normalizeLineEndings(text))
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,10 +196,14 @@ enum PlainTextSignatureRemover {
             return trimmed
         }
 
-        if let top = signatureTopAtOwnName(in: lines, lastNonEmpty: lastNonEmpty, sender: sender) {
-            return joinLines(lines, upTo: top)
-        }
+        let byShape = removeSignatureByShape(from: lines, lastNonEmpty: lastNonEmpty, trimmed: trimmed)
+        guard let top = signatureTopAtOwnName(in: lines, lastNonEmpty: lastNonEmpty, sender: sender) else { return byShape }
+        let fromOwnName = joinLines(lines, upTo: top)
+        return fromOwnName.utf16.count < byShape.utf16.count ? fromOwnName : byShape
+    }
 
+    /// The scorer's passes, which read no sender. `trimmed` is the text of `lines`.
+    private static func removeSignatureByShape(from lines: [String], lastNonEmpty: Int, trimmed: String) -> String {
         let scanStart = max(0, lastNonEmpty - trailingScanLineLimit)
         let delimiters = SignatureDelimiterPolicy(rows: Array(lines[...lastNonEmpty]))
         // Pass 1: Look for definitive signature indicators near the end.

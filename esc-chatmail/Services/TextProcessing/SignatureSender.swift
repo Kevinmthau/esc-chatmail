@@ -316,8 +316,8 @@ struct SignatureSender: Sendable, Hashable {
 
     /// A phone number written as one: ten digits in groups, with or without the country's 1, or
     /// "+", a country code and groups; an extension may follow. Bare digits are no phone number
-    /// here, because an order's number is written so. Every repeat is bounded, and the row it is
-    /// asked of is at most `maximumRowUTF16Count` units.
+    /// here, because an order's number is written so. Every repeat is bounded, so a row of any
+    /// length is read in linear time.
     private static let phoneNumberPattern =
         #"(?<![\p{L}\p{N}\p{Sc}#.,-])(?:(?:\+?1[ .-]?)?(?:\([0-9]{3}\) ?|[0-9]{3}[ .-])[0-9]{3}[ .-][0-9]{4}"# +
         #"|\+[0-9]{1,3}(?:[ .()-]{1,2}[0-9]{1,4}){2,6})"# +

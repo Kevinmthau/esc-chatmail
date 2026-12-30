@@ -39,7 +39,7 @@ final class OutlookSignatureShapeTests: XCTestCase {
         assertBubble(html(["Hi Kevin,", "Happy New Year!", ""] + Self.bank), Self.jeffrey, "Happy New Year!")
     }
 
-    /// Revert-check: `truncateAtRuleUnderOwnName` answering false fails this.
+    /// Revert-check: `signatureTopOverRule` answering nil fails this.
     func testRuleUnderTheOwnName_endsTheMessageAtTheName_withItsLogo() throws {
         let body = html(["Hi Kevin,", "Happy New Year to you too.", "", Self.logo] + Self.taipei)
         assertBubble(body, Self.sandy, "Happy New Year to you too.")
@@ -89,6 +89,10 @@ final class OutlookSignatureShapeTests: XCTestCase {
         let contacts = ["jane@example.com", "212-555-0142"]
         let kept: [[String]] = [
             ["Thank you.", "Jane Smith", Self.rule, "12 Elm Street", "Order #4821", "Total: $38.50"] + contacts,
+            ["Thank you.", "Jane Smith", Self.rule, "Order #4821 - 12 Elm Street"] + contacts,
+            ["See you soon.", "Jane Smith", Self.rule, "Appointment: Dr. Lee, January 5, 10:30 AM"] + contacts,
+            ["Thank you.", "Jane Smith", Self.rule, "#4821", "$38.50"] + contacts,
+            ["謝謝。", "Jane Smith", Self.rule, "訂單 4821"] + contacts,
             ["See below.", "Jane Smith", Self.rule, "jane@example.com", "please bring the blue folder", "212-555-0142"],
             ["Both can sign.", "Jane Smith", Self.rule] + contacts + ["Bob Jones", "bob@example.com", "212-555-0143"],
             ["My card:", "Jane Smith", Self.rule] + contacts
@@ -118,6 +122,50 @@ final class OutlookSignatureShapeTests: XCTestCase {
             let cleaned = EmailDOMQuoteRemover.removeQuotes(from: html(rows), sender: Self.jane)
             XCTAssertEqual(cleaned?.contains("cid:photo"), true, cleaned ?? "nil")
         }
+    }
+
+    /// The sender only adds a removal: what the scorer cuts above the name with no sender still goes
+    /// (code review of PR 773, where a "-- " over the name stayed in the bubble).
+    ///
+    /// Revert-check: `removeSignature` answering the cut at the name without comparing the two.
+    func testPlainText_whatStandsBetweenTheMessageAndTheName_stillGoes() {
+        let signature = ["Jane Smith", "Director", "Example Corp", "Tel: 212-555-0142", "Email: jane@example.com"]
+        for above in ["-- ", "_______________", Self.rule, "[cid:image001.png@01D]", "Sent from my iPhone", "Example Partners LLC"] {
+            let text = (["Hi Kevin,", "", "The report is attached.", "", above] + signature).joined(separator: "\n")
+            for sender in [Self.jane, .unknown] {
+                let result = ChatBubbleTextProcessor.plainTextOnlyFallback(from: text, sender: sender)
+                XCTAssertEqual(result.mainText?.hasSuffix("The report is attached."), true, "\(above): \(result.mainText ?? "nil")")
+                XCTAssertEqual(result.listLine, "Hi Kevin, The report is attached.", above)
+            }
+        }
+    }
+
+    /// The same in HTML: a firm's row over the name goes as it does with no line of dashes.
+    ///
+    /// Revert-check: `truncateTrailingContactSignature` taking the line of dashes without asking
+    /// where the sender's own scan starts the signature.
+    func testRuleUnderTheOwnName_withAFirmOverTheName_goesFromTheFirm() {
+        let rows = ["Hi Kevin,", "Done.", "Thanks,", "Jane", "Example Partners LLC", "Jane Smith", Self.rule, "Director",
+                    "Tel: 212-555-0142", "jane@example.com"]
+        let preview = MessageProcessor.deriveHTMLChatPreview(from: html(rows), sender: Self.jane)
+        XCTAssertEqual(preview?.contains("Example Partners"), false, preview ?? "nil")
+        XCTAssertEqual(preview?.contains("Jane"), true, preview ?? "nil")
+    }
+
+    /// The name is looked for no further up than the scan reads, so the range it hands on is bounded
+    /// however many blank rows a sender puts between the two.
+    ///
+    /// Revert-check: `signatureTopOverRule` looking for the name up to the first row.
+    func testRuleUnderTheOwnName_nameFarAboveTheRule_isNotIt() {
+        func top(blankRows: Int) -> Int? {
+            let rows = ["Jane Smith"] + Array(repeating: "", count: blankRows) + [Self.rule, "jane@example.com", "212-555-0142"]
+            return EmailDOMQuoteRemover.signatureTopOverRule(
+                lastNonEmpty: rows.count - 1, sender: Self.jane, text: { rows[$0] },
+                isContact: { EmailDOMQuoteRemover.isTrailingSignatureContactLine(rows[$0]) }
+            )
+        }
+        XCTAssertEqual(top(blankRows: 2), 0)
+        XCTAssertNil(top(blankRows: 200))
     }
 
     /// Revert-check: `isBuildingRow(_:overCityRow:)` without its row below fails the third, and
