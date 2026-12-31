@@ -35,7 +35,7 @@ Written 2026-11-09 against `main` at `dce09d42`. **Decided 2026-11-09: SwiftUI o
 | OAuth | Web client `esc-chatmail-web` in Google Cloud project `esc-gmail-client`. Origins: `localhost:5173`, `127.0.0.1:5173`, `https://mail.mushpot.net` | Delete the client |
 | Mail stored in browsers | One IndexedDB database per account plus a service-worker cache, in every browser you used | Sign out and clear site data |
 | Dev tooling | `.claude/launch.json`, whose only configuration is `web` | Delete |
-| Docs | `CLAUDE.md` lines 3, 19–26, 33, 42 and 131–132; the two "From `web/`" blocks in `README_GOLDEN_CORPUS.md`; the web items in `docs/scalability-review.md` | Edit |
+| Docs | `CLAUDE.md` lines 3, 19–26, 33, 42 and 131–132; the two "From `web/`" blocks in `README_GOLDEN_CORPUS.md`; the web items in `docs/archive/scalability-review-2026-10.md` | Edit |
 
 Keep these, even though a search for "web" or "netlify" finds them:
 
@@ -199,7 +199,7 @@ After PR 371 the Mac app compiled with 0 errors. PRs B, D and E were compile-che
 
 - **BGTasks.** `BGTaskScheduler` and every `BG*Task` type are `API_UNAVAILABLE(macos)` (checked in the macOS 27.2 SDK headers).
   - Put the BGTask layer behind `#if os(iOS)`.
-  - Give `BackgroundTaskScheduling`, which is already a protocol, an `NSBackgroundActivityScheduler` implementation for the three database-maintenance jobs (vacuum, analyze, cleanup). The weekly VACUUM was retired later on both platforms (`docs/scalability-review.md`, `weekly-full-vacuum-wal`), so the Mac schedules analyze and cleanup only (`DatabaseMaintenanceService`).
+  - Give `BackgroundTaskScheduling`, which is already a protocol, an `NSBackgroundActivityScheduler` implementation for the three database-maintenance jobs (vacuum, analyze, cleanup). The weekly VACUUM was retired later on both platforms (`docs/archive/scalability-review-2026-10.md`, `weekly-full-vacuum-wal`), so the Mac schedules analyze and cleanup only (`DatabaseMaintenanceService`).
 - **When sync runs.** Today a `.background` scene phase stops foreground sync and schedules the BGTasks (`handleScenePhaseChange` in `esc_chatmailApp.swift`). On the Mac:
   - Start the foreground sync session when `initializeApp()` finishes, and keep it running until the app quits.
   - Sync immediately when the app becomes active and when the Mac wakes.
@@ -735,7 +735,7 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
   - **Arrow keys page through a message's attachments:** the system Quick Look panel's own. A click on an attachment gives the panel every attachment of its message (`AttachmentGridView.presentQuickLook`, `QuickLookPresentation.itemURLs`, `AttachmentQuickLookModifier`). Read from the code, not measured.
   - **Escape leaves selection:** not built, by Kevin's call (2026-12-03; Phase 2's status). The Mac has no selection mode to leave: several rows are selected with Shift- and Command-click.
   - **The From: alias picker:** not built (decision 5).
-- **Re-rank the iOS items in `docs/scalability-review.md`.** They now apply to the Mac too, and a desktop app that stays open all day runs the 60 s sync loop for hours.
+- **Re-rank the iOS items in `docs/archive/scalability-review-2026-10.md`.** They now apply to the Mac too, and a desktop app that stays open all day runs the 60 s sync loop for hours.
   - **Done 2026-12-03,** by reading the docs and the code; nothing was measured. The ranking is that review's section "Re-ranked for the Mac, 2026-12-03". The items that matter most on the Mac are open:
     - The store-wide maintenance passes run about five times a day, because the daily cleanup job runs them again without marking their 6-hour cadence.
     - An open chat reloads its latest window on the main thread for each change.
@@ -770,7 +770,7 @@ Almost none of it has been seen in the app. Each entry has its own list of what 
      - On line 132, keep the part about the `.xcconfig` files.
      - Add the Mac build and test commands, and the Mac rules: sandbox tripwire, Mac lifecycle, `Platform/` folder.
    - Remove the "From `web/`" blocks from `README_GOLDEN_CORPUS.md`.
-   - Mark the web items in `docs/scalability-review.md` as retired instead of deleting them.
+   - Mark the web items in `docs/archive/scalability-review-2026-10.md` as retired instead of deleting them.
    - **Done 2026-12-03.** The line numbers above are from 2026-11-09; the lines were found by what they say. The Mac commands and rules were already in `CLAUDE.md`. Beyond the list:
      - The rules that named the web port as a partner (`CLAUDE.md`, `docs/contracts/mail-content.md`, `docs/contracts/people-and-conversations.md`) no longer do. Where the port's behavior was the reason for a rule, the reason stays, naming the deleted port.
      - `README_GOLDEN_CORPUS.md` was rewritten for the iOS and Mac replay alone. The corpus's own notes, which say "both platforms", were left as written.
