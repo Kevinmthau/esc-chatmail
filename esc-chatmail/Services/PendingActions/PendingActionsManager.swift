@@ -724,14 +724,6 @@ actor PendingActionsManager: PendingActionsManagerProtocol {
         return nil
     }
 
-    public func stopMonitoring() {
-        networkMonitor.stop()
-        cancelAuthenticationRetryTask()
-        cancelQuotaRetryTask()
-        cancelTransientRetryTask()
-        isInitialized = false
-    }
-
     // MARK: - Queue Actions
 
     /// The only enqueue. The caller committed the row in its own save, with

@@ -528,5 +528,4 @@ private final class StartCountingNetworkMonitor: NetworkMonitorProtocol, @unchec
     var onConnectivityChange: ((Bool) -> Void)?
     var startCount: Int { lock.withLock { _startCount } }
     func start() { lock.withLock { _startCount += 1 } }
-    func stop() {}
 }

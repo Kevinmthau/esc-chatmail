@@ -7,7 +7,6 @@ protocol NetworkMonitorProtocol: AnyObject {
     var isConnected: Bool { get }
     var onConnectivityChange: ((Bool) -> Void)? { get set }
     func start()
-    func stop()
 }
 
 // MARK: - Network Monitor
@@ -55,10 +54,5 @@ final class AppNetworkMonitor: NetworkMonitorProtocol {
 
         monitor.start(queue: queue)
         Log.debug("Network monitor started", category: .sync)
-    }
-
-    func stop() {
-        monitor.cancel()
-        Log.debug("Network monitor stopped", category: .sync)
     }
 }

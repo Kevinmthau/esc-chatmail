@@ -4,8 +4,6 @@ import Foundation
 enum MessageCacheInvalidationReason: String, Sendable {
     /// The message entity was deleted.
     case messageDeleted
-    /// The message's source content changed (new/edited HTML, attachments).
-    case contentChanged
     /// Caller-initiated invalidation without a more specific cause.
     case explicit
 }

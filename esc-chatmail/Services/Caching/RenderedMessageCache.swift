@@ -62,7 +62,6 @@ enum RenderedMessageArtifactType: String, Sendable {
 }
 
 enum RenderedMessageInvalidationReason: String, Sendable {
-    case sourceSignatureChanged
     case explicit
     case memoryWarning
     case backgroundTrim

@@ -59,9 +59,6 @@ protocol PendingActionsManagerProtocol: Actor {
     /// Returns the count of pending or failed actions that haven't exceeded retry limit.
     func pendingActionCount() async -> Int
 
-    /// Stops network monitoring and cleans up resources.
-    func stopMonitoring()
-
     // MARK: - Abandoned Action Management
 
     /// Returns all permanently failed (abandoned) actions.

@@ -2,8 +2,6 @@ import Foundation
 
 enum RemoteConfigFlag: String, Sendable {
     case syncRecoveryEnabled
-    case previewRenderingExperimentsEnabled
-    case backgroundRefreshEnabled
     case remoteImageLoadingEnabled
     case databaseMaintenanceEnabled
 }

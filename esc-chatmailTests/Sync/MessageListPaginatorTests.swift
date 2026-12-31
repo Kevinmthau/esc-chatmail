@@ -209,7 +209,6 @@ final class MessageListPaginatorTests: XCTestCase {
             pages.append(page)
         }
 
-        XCTAssertEqual(pages.map(\.pageIndex), [1, 2, 3])
         XCTAssertEqual(pages.map(\.messageIds), [["first"], ["second"], []])
         XCTAssertEqual(pages.map(\.nextPageToken), ["page-2", "page-3", nil])
     }
@@ -259,7 +258,6 @@ final class MessageListPaginatorTests: XCTestCase {
         try await stream.forEachPage { pages.append($0) }
 
         XCTAssertEqual(pages.map(\.messageIds), [["first"], ["second"]])
-        XCTAssertEqual(pages.map(\.pageIndex), [1, 2])
     }
 
     /// Only the stored token is given up: a 400 on a token Gmail itself just
@@ -346,7 +344,6 @@ final class MessageListPaginatorTests: XCTestCase {
         try await stream.forEachPage { pages.append($0) }
 
         XCTAssertEqual(pages.map(\.messageIds), [["first"], ["second"], []])
-        XCTAssertEqual(pages.map(\.pageIndex), [1, 2, 3])
     }
 
     /// Only the stored token's first answer is doubted: an empty last page
@@ -427,11 +424,8 @@ final class MessageListPaginatorTests: XCTestCase {
         let page = SyncConfig.pagedListingPageSize
         func fraction(listed: Int, processed: Int, ended: Bool) -> Double {
             PagedSyncCheckpoint(
-                pageIndex: 1,
                 listedCount: listed,
                 processedCount: processed,
-                successfulCount: processed,
-                failedCount: 0,
                 nextPageToken: ended ? nil : "next"
             ).listingProgressFraction
         }
