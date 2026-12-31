@@ -331,11 +331,11 @@ enum FirmTemplateSignature {
             #"(?:[一二三四五六七八九十\d]{1,3}段)?(?:\d{1,4}巷)?(?:\d{1,4}弄)?\d{1,4}(?:[-之]\d{1,3})?[號号](?:\d{1,3}[樓楼](?:之\d{1,3})?)?$"#
     )
 
-    /// A bank's or a company's name, with the small words such a name holds ("Bank of Example Private
-    /// Bank"), and the line a broker's template prints for the office that supervises it.
+    /// A bank's or a company's name, "Bank of Example Private Bank" too, and the line a broker's template
+    /// prints for the office that supervises it. No other small word is a name's here: with "for" among
+    /// them "Encl. Operating Agreement for Harbor View LLC", typed below the block, went as one.
     private static let firmPattern = try? NSRegularExpression(
-        pattern: #"^\p{Lu}[\p{L}.'’-]*,?(?: (?:\p{Lu}[\p{L}.'’-]*,?|&|of|and|the|for)){0,7} (?:Bank|Incorporated|Inc\.?|LLC|N\.A\.)$"# +
-            "|^Office of Supervisory Jurisdiction$"
+        pattern: #"^(?:Bank of )?(?:(?:\p{Lu}[\p{L}'’-]*,?|&) ){1,7}(?:Bank|Incorporated|Inc\.?|LLC|N\.A\.)$|^Office of Supervisory Jurisdiction$"#
     )
 
     /// A message that points at the rows below it: at an address, a number or contact details "below",
@@ -360,7 +360,7 @@ enum FirmTemplateSignature {
             #"\#(detail)\#(sameSentence)(?:below|at the (?:bottom|end) of)"#, #"below\#(sameSentence)\#(detail)"#,
             #"(?:my|our) e-?mail (?:is|and (?:[\w-]+ ){1,4}are) below"#, #"(?:using|use|at) the (?:[\w-]+ ){0,2}(?:details|info|information) below"#,
             #"\#(own) (?:is|are) as follows"#, #"(?:to|at) the following (?:[\w-]+ ){0,2}(?:address|numbers?)"#,
-            #"(?:(?:in|from|see) (?:my|our|the)|in|see) (?:e-?mail )?signature(?! (?:page|card|form|line))"#,
+            #"(?:in|from|see) (?:my|our|the) (?:e-?mail )?signature|(?:in|see) (?:e-?mail )?signature(?! (?:page|card|form))"#,
             #"(?:to|at) (?:my|our) (?:[\w-]+ ){0,2}(?:offices?|branch|address|attention)"#,
             "(?:to|at|use) (?:this|these) (?:contact )?(?:address|numbers?|details|info|information)",
             #"(?:here(?:['’]s| is| are)|this is|use) \#(own)"#, #"(?:send|mail|ship|deliver|bring) (?:\w+ ){1,4}here"#,
@@ -373,13 +373,14 @@ enum FirmTemplateSignature {
     }()
 
     /// The same in Chinese, asked of the message without its spaces: a word in bold reads as one with a
-    /// space on each side. "新年快樂，有事請打電話給我。" gives no new number, and nor does "附上報價單，請聯絡我。"
+    /// space on each side. It keeps the rows under a "新年快樂，有事請打電話給我。" too: told apart from it by the
+    /// words around "新", news of a new contact ("新的聯絡窗口") lost them.
     private static let chinesePointingPattern: NSRegularExpression? = {
         let detail = "地址|新址|電話|电话|手機|手机|分機|分机|名片", contact = "[聯联連连][絡络繫系]"
         let phrases = [
             "(?:\(detail)|\(contact))[^。！？]{0,20}(?:如下|以下|下列|下方|下面|見下|见下|簽名|签名)",
             "(?:以下|下列|下方|下面)[^。！？]{0,8}(?:\(detail)|\(contact))",
-            "(?:新(?!年)|更新|(?:這是|这是|附上)我?們?们?的?)[^。！？]{0,8}(?:\(detail)|\(contact)(?:方式|資訊|资讯|資料|资料|人))",
+            "(?:新的?|更新|(?:這是|这是|附上)我?們?们?的?)[^。！？]{0,8}(?:\(detail)|\(contact))",
             "簽名檔|签名档", "[寄送][到至回]我?[們们]?本?的?公司"
         ]
         return try? NSRegularExpression(pattern: phrases.joined(separator: "|"))

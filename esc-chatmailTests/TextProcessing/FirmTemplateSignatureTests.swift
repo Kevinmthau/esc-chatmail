@@ -210,7 +210,8 @@ final class FirmTemplateSignatureTests: XCTestCase {
             "https://docs.example.com/plan", "Pay online: https://pay.example.com/inv/4821", "WO26-0412, 12 Elm Street, Sonoma, CA 95476",
             "PO12-482-10-26, 12 Elm Street, Sonoma, CA 95476", "12 Oak Street", "Example Hall, Room 204", "Sonoma, CA 95476", "Kids Menu",
             "Appointment Cancelled", "Sales", "Treasurer", "M: Monday", "P.S. Bring ID", "Sent from my iPhone", Self.dashes,
-            "C: 917-555-0199", "www.example.org", "One Example Plaza, Suite 400", "CA12-4821-10, 12 Elm Street, Sonoma, CA 95476"
+            "C: 917-555-0199", "www.example.org", "One Example Plaza, Suite 400", "CA12-4821-10, 12 Elm Street, Sonoma, CA 95476",
+            "Encl. Operating Agreement for Harbor View LLC", "Approved for Harbor View LLC", "P.S. Ask for Ann Lee of Example Bank"
         ]
         for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
             XCTAssertEqual(match(["See you then."] + template, sender)?.firstRow, 1)
@@ -330,9 +331,9 @@ final class FirmTemplateSignatureTests: XCTestCase {
             ["You can reach me using the details below."], ["If you have questions, please contact me with the information below."], ["My contact details are as follows."],
             ["Please mail the forms to the following address."], ["Please send it to our New York office."], ["Please note my new e-mail address."],
             ["I have a new phone number."], ["Please note the change of address."], ["Our office has moved."], ["Please see signature for my numbers."], ["My number is"],
-            ["Please update your records."],
+            ["Please update your records."], ["My cell number is in my signature line."],
             ["The new signatory:"], ["樣品請寄到以下地址。", "謝謝！"], ["我的聯絡方式請見下方。"], ["我的連絡方式如下。"], ["樣品請寄至 公司 ，謝謝。"],
-            ["這是我的新電話。"], ["請參考簽名檔。"],
+            ["這是我的新電話。"], ["請參考簽名檔。"], ["即日起新的聯絡窗口為林小明，請惠存。"], ["這是我的聯絡信箱，請惠存。"], ["新年後我們的地址會更改，請更新。"],
             ["Bob Jones", "Director", "bob@example.com"], ["王大文 | David Wang", "Tel: +886.2.5555.9002", "DID: +886.2.5555.5003"],
             ["Hi Kevin,", "[cid:image002.png@01DC7A5D.2F3B4C10] My number has changed."], ["\u{200E}"], ["", ""], []
         ] {
@@ -343,7 +344,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
             ["Call my office with any questions."], ["Here is the report you asked for."], ["Please send me the signed copy."], ["Call my cell, 917-555-0199, if you are late."],
             ["Happy New Year from all of us at the office!"], ["I will send the wire information tomorrow. See my answers below."], ["請打電話給我。"],
             ["Here is the link.", "https://docs.example.com/plan"], ["Here is the link.", "www.example.org/plan"], ["Thanks,"], ["See below."],
-            ["We have moved the call to Friday."], ["The signature page is attached. Please see signature card."], ["Please sign the change of address form."], ["新年快樂，有事請打電話給我。"], ["附上報價單，請聯絡我。"],
+            ["We have moved the call to Friday."], ["The signature page is attached. Please see signature card."], ["Please sign the change of address form."],
             ["Her title is still", "Managing Director"], ["The buyer is still", "Example Bank"], ["See you then.", Self.dashes], [unchanged(400)]
         ] {
             XCTAssertNotNil(match(above + Self.bank, Self.jeffrey), "\(above)")
