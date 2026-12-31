@@ -126,5 +126,4 @@ private final class ConnectedNetworkMonitor: NetworkMonitorProtocol {
     var isConnected: Bool { true }
     var onConnectivityChange: ((Bool) -> Void)?
     func start() {}
-    func stop() {}
 }

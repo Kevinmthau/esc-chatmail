@@ -25,30 +25,31 @@ final class MailDerivedCacheCleanupTests: XCTestCase {
     /// `AuthSession.clearMailDerivedCaches` makes the avatar assertion fail, and deleting
     /// `await EnhancedImageCache.shared.clearAll()` makes the image one fail.
     func testClearMailDerivedCaches_storedAvatarAndCachedImage_areRemoved() async throws {
-        let email = "cleanup-\(UUID().uuidString)@example.com"
+        // Where `AvatarStorage.shared` keeps its files, and where earlier builds wrote them.
+        let avatars = try XCTUnwrap(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
+            .appendingPathComponent("Avatars", isDirectory: true)
+        let avatar = avatars.appendingPathComponent("cleanup-\(UUID().uuidString).jpg")
         let imageKey = "https://example.com/\(UUID().uuidString).png"
         let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { context in
             UIColor.red.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
         }
-        let savedAvatar = await AvatarStorage.shared.saveAvatar(
-            for: email,
-            imageData: try XCTUnwrap(image.pngData())
-        )
+        try FileManager.default.createDirectory(at: avatars, withIntermediateDirectories: true)
+        try XCTUnwrap(image.pngData()).write(to: avatar)
         await EnhancedImageCache.shared.set(image, for: imageKey)
         // The image is read back from its file, not from memory, before the cleanup.
         await EnhancedImageCache.shared.clearMemory()
-        let avatarWasStored = await AvatarStorage.shared.avatarExists(for: email)
         let imageWasCached = await EnhancedImageCache.shared.get(for: imageKey) != nil
-        XCTAssertNotNil(savedAvatar)
-        XCTAssertTrue(avatarWasStored, "Precondition: the avatar's file is there")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: avatar.path), "Precondition: the avatar's file is there")
         XCTAssertTrue(imageWasCached, "Precondition: the image is in the cache")
 
         await AuthSession.clearMailDerivedCaches()
 
-        let avatarIsStored = await AvatarStorage.shared.avatarExists(for: email)
         let imageIsCached = await EnhancedImageCache.shared.get(for: imageKey) != nil
-        XCTAssertFalse(avatarIsStored, "A sign-out left a correspondent's photo")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: avatar.path),
+            "A sign-out left a correspondent's photo"
+        )
         XCTAssertFalse(imageIsCached, "A sign-out left an image downloaded for mail")
     }
     #endif

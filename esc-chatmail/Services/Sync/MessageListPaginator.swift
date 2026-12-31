@@ -1,17 +1,13 @@
 import Foundation
 
 struct MessageIDPage: Equatable, Sendable {
-    let pageIndex: Int
     let messageIds: [String]
     let nextPageToken: String?
 }
 
 struct PagedSyncCheckpoint: Equatable, Sendable {
-    let pageIndex: Int
     let listedCount: Int
     let processedCount: Int
-    let successfulCount: Int
-    let failedCount: Int
     let nextPageToken: String?
 
     var isComplete: Bool {
@@ -126,7 +122,6 @@ struct MessageIDPageStream: Sendable {
 
             try await handler(
                 MessageIDPage(
-                    pageIndex: pageIndex,
                     messageIds: messageIds,
                     nextPageToken: nextPageToken
                 )
@@ -238,11 +233,8 @@ struct MessageListPaginator {
             guard !page.messageIds.isEmpty else {
                 await progressHandler(
                     PagedSyncCheckpoint(
-                        pageIndex: page.pageIndex,
                         listedCount: listedCount,
                         processedCount: processedCount,
-                        successfulCount: successfulCount,
-                        failedCount: failedIds.count,
                         nextPageToken: page.nextPageToken
                     )
                 )
@@ -259,11 +251,8 @@ struct MessageListPaginator {
             ) { pageProcessed, _ in
                 await progressHandler(
                     PagedSyncCheckpoint(
-                        pageIndex: page.pageIndex,
                         listedCount: listedCount,
                         processedCount: processedCount + pageProcessed,
-                        successfulCount: successfulCount,
-                        failedCount: failedIds.count,
                         nextPageToken: page.nextPageToken
                     )
                 )
@@ -288,11 +277,8 @@ struct MessageListPaginator {
 
             await progressHandler(
                 PagedSyncCheckpoint(
-                    pageIndex: page.pageIndex,
                     listedCount: listedCount,
                     processedCount: processedCount,
-                    successfulCount: successfulCount,
-                    failedCount: failedIds.count,
                     nextPageToken: page.nextPageToken
                 )
             )

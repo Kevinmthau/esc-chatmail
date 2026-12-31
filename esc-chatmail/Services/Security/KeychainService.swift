@@ -62,7 +62,6 @@ final class KeychainService: KeychainServiceProtocol {
         case googleAccessToken = "com.esc.inboxchat.google.accessToken"
         case googleRefreshToken = "com.esc.inboxchat.google.refreshToken"
         case googleUserEmail = "com.esc.inboxchat.google.userEmail"
-        case googleUserId = "com.esc.inboxchat.google.userId"
 
         // App State
         case localStoreResetRequired = "com.esc.inboxchat.localStoreResetRequired.v1"
@@ -70,12 +69,6 @@ final class KeychainService: KeychainServiceProtocol {
         case durableSignedOut = "com.esc.inboxchat.durableSignedOut.v1"
         case installationId = "com.esc.inboxchat.installationId"
         case installationTimestamp = "com.esc.inboxchat.installationTimestamp"
-        case lastSyncToken = "com.esc.inboxchat.lastSyncToken"
-        case encryptionKey = "com.esc.inboxchat.encryptionKey"
-
-        // User Preferences (secure)
-        case biometricEnabled = "com.esc.inboxchat.biometricEnabled"
-        case pinCode = "com.esc.inboxchat.pinCode"
     }
 
     // MARK: - Initialization

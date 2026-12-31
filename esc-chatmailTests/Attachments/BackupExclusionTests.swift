@@ -288,12 +288,12 @@ final class BackupExclusionTests: XCTestCase {
         let storage = AvatarStorage(avatarsDirectory: avatars)
         XCTAssertTrue(BackupExclusion.isExcluded(avatars))
 
-        _ = await storage.saveAvatar(for: "someone@example.com", imageData: Data([1, 2, 3]))
+        let avatar = avatars.appendingPathComponent("someone.jpg")
+        try Data([1, 2, 3]).write(to: avatar)
         await storage.deleteAllAvatars()
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: avatars.path))
         XCTAssertTrue(BackupExclusion.isExcluded(avatars))
-        let exists = await storage.avatarExists(for: "someone@example.com")
-        XCTAssertFalse(exists)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: avatar.path))
     }
 }

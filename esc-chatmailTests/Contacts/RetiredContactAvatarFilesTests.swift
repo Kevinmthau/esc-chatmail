@@ -45,10 +45,10 @@ final class RetiredContactAvatarFilesTests: XCTestCase {
 
     /// Through the removal the app runs, the folder and its files are gone, and it is
     /// recorded as done.
-    func testRemoveIfNeeded_throughItsRemoval_removesTheFolder() async {
+    func testRemoveIfNeeded_throughItsRemoval_removesTheFolder() async throws {
         let storage = AvatarStorage(avatarsDirectory: avatarsDirectory)
-        let saved = await storage.saveAvatar(for: "friend@example.com", imageData: Data([0x01]))
-        XCTAssertNotNil(saved, "Precondition: an avatar file from an earlier build")
+        // An avatar file from an earlier build. The storage has just made the folder.
+        try Data([0x01]).write(to: avatarsDirectory.appendingPathComponent("friend.jpg"))
 
         await RetiredContactAvatarFiles.removeIfNeeded(defaults: defaults) {
             await storage.removeAvatarsDirectory()

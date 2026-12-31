@@ -2982,7 +2982,6 @@ private final class AlwaysConnectedNetworkMonitor: NetworkMonitorProtocol {
     var isConnected: Bool { true }
     var onConnectivityChange: ((Bool) -> Void)?
     func start() {}
-    func stop() {}
 }
 
 /// Fails the listed messages that many times each, then succeeds; records
@@ -3044,7 +3043,6 @@ private final class FlappingNetworkMonitor: NetworkMonitorProtocol, @unchecked S
     }
 
     func start() {}
-    func stop() {}
 
     func reportOfflineOnceThenReconnect() {
         lock.withLock { offlineReadPending = true }
@@ -3055,7 +3053,6 @@ private final class NeverConnectedNetworkMonitor: NetworkMonitorProtocol {
     var isConnected: Bool { false }
     var onConnectivityChange: ((Bool) -> Void)?
     func start() {}
-    func stop() {}
 }
 
 private final class ControllableNetworkMonitor: NetworkMonitorProtocol, @unchecked Sendable {
@@ -3077,7 +3074,6 @@ private final class ControllableNetworkMonitor: NetworkMonitorProtocol, @uncheck
     }
 
     func start() {}
-    func stop() {}
 
     func setConnected(_ isConnected: Bool) {
         let handler = lock.withLock { () -> ((Bool) -> Void)? in

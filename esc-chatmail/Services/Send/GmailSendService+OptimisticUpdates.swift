@@ -1207,21 +1207,6 @@ extension GmailSendService {
         }
     }
 
-    /// Deletes an optimistic message (used when send fails).
-    @MainActor
-    func deleteOptimisticMessage(_ message: Message) {
-        let optimisticMessageID = message.id
-        let conversationCleanup = OptimisticFailureConversationCleanup(
-            message: message,
-            persistedSnapshot: fetchOptimisticSendMutationSnapshot(messageID: optimisticMessageID)
-        )
-        viewContext.delete(message)
-        finalizeOptimisticFailureCleanup(conversationCleanup, restoreRollupFields: true)
-        deleteOptimisticSendMutationRecord(messageID: optimisticMessageID)
-
-        saveOptimisticFailureCleanup()
-    }
-
     @MainActor
     private func rollbackOptimisticCreation(
         _ message: Message,

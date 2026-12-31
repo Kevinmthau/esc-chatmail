@@ -2139,7 +2139,6 @@ private actor BlockingReadStatePendingActionsManager: PendingActionsManagerProto
 
     func processAllPendingActions() async {}
     func pendingActionCount() async -> Int { actionTypes.count }
-    func stopMonitoring() {}
     func fetchAbandonedActions() async -> [AbandonedActionInfo] { [] }
     func retryAllAbandonedActions() async {}
     func dismissAllAbandonedActions() async {}
@@ -2271,7 +2270,6 @@ private final class ConnectedNetworkMonitorStub: NetworkMonitorProtocol {
     var isConnected: Bool { true }
     var onConnectivityChange: ((Bool) -> Void)?
     func start() {}
-    func stop() {}
 }
 
 /// Wraps a real test stack but reports every `saveIfNeeded` as failed, to exercise the
@@ -2401,7 +2399,6 @@ actor MockPendingActionsManager: PendingActionsManagerProtocol {
     func pendingActionCount() async -> Int {
         queuedSingleActions.count + queuedConversationActions.count
     }
-    func stopMonitoring() {}
     func fetchAbandonedActions() async -> [AbandonedActionInfo] { [] }
     func retryAllAbandonedActions() async {}
     func dismissAllAbandonedActions() async {}
