@@ -1,6 +1,6 @@
 # Accessibility
 
-This file covers what transcript rows, conversation rows and icon-only controls say, VoiceOver announcements, field placeholders as accessibility names, and Dynamic Type and contrast. Its text was moved verbatim from CLAUDE.md on 2026-11-30 (architecture review 2026-11, invariant-enforcement#3) and is as binding as CLAUDE.md itself; CLAUDE.md keeps a one-line summary of each rule, which never relaxes what is written here. Each `## From CLAUDE.md: …` heading names the CLAUDE.md section the rules under it came from, and a reference in them such as "above", "below", "the next bullet" or "under Conventions" is to CLAUDE.md's order and sections, where each moved bullet's summary still stands in its place.
+This file covers what transcript rows, conversation rows and icon-only controls say, VoiceOver announcements, field placeholders as accessibility names, and Dynamic Type and contrast. Its text was moved verbatim from CLAUDE.md, most of it on 2026-11-30 (architecture review 2026-11, invariant-enforcement#3) and the rest on 2026-12-31, and is as binding as CLAUDE.md itself; CLAUDE.md keeps a short line on each subject, which leaves rules out and never relaxes what is written here. Each `## From CLAUDE.md: …` heading names the CLAUDE.md section the rules under it came from, and a reference in them such as "above", "below", "the next bullet" or "under Conventions" is to CLAUDE.md's order and sections as they were before it was shortened (`git show b3adbd65:CLAUDE.md`).
 
 ## From CLAUDE.md: Traps
 

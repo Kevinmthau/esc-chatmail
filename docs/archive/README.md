@@ -22,6 +22,10 @@ green / 90-minute timeout") are no longer true.
   `FakeGmailIncrementalSyncTests` (`sync-persist-7`) pin the gap, and the fix
   waits on a capture of Gmail's history records for Not spam and untrash and on
   the two questions in the item's "Kevin decides".
+- `scalability-review-2026-10.md`: the October 2026 scalability review (100k+
+  messages) with every finding, its re-ranking for the Mac and its "Suggested
+  order". Code comments that cite `docs/scalability-review.md` by a finding's
+  slug or by a step mean this file; that path now holds only what is still open.
 - `consolidation.md`: phase-3 cross-cutting consolidation campaign. ORG2's
   `ProcessedTextCache` retirement later shipped; that section is a snapshot of
   the investigation, not current status. `ChatPreviewRepair` is the remaining

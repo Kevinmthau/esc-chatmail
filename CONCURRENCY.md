@@ -32,6 +32,16 @@ touched for other reasons.
   cannot host (see its header comment). Every locked class documents its lock
   discipline.
 
+## A main-actor singleton read from off the main actor
+
+A default that needs `GmailAPIClient.shared`, which is main-actor, from code off
+the main actor reads it through `SharedGmailAPIClient.client()`, which hops on
+first use and keeps the client (`MainActorValueOnce`; two first callers racing
+may each hop, and get the same client), never
+`await MainActor.run { GmailAPIClient.shared }` before each request
+(architecture review 2026-11, di-modularity#6; `MainActorValueOnceTests` pins
+it; moved from CLAUDE.md on 2026-12-31).
+
 ## Build-setting ratchet
 
 - `SWIFT_STRICT_CONCURRENCY = minimal` is set explicitly in the project (all
