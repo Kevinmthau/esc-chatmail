@@ -349,7 +349,7 @@ struct SignatureSender: Sendable, Hashable {
               let name = text.range(of: Self.templateNamePattern, options: .regularExpression) else { return false }
         let words = Self.nameTokens(in: String(text[name]))
         guard let own = words.first, words.dropFirst().elementsEqual(nameTokens.dropFirst()) else { return false }
-        return own == first || own == first.trimmingCharacters(in: .decimalDigits) ||
+        return own == first.trimmingCharacters(in: .decimalDigits) ||
             (own.count >= 3 && first.count >= own.count + 2 && first.hasPrefix(own) && first.allSatisfy(\.isLetter))
     }
 

@@ -15,7 +15,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
 
     private static let bank = [
         "Jeff Palmer, CFA", "Senior Vice President", "Private Client Manager", "",
-        "Example Bank Private Bank", "One Example Park, Floor 47", "New York, NY 10036",
+        "Bank of Example Private Bank", "One Example Park, Floor 47", "New York, NY 10036",
         "T: 212-555-0127 | M: 917.555.0177 | F: 704.555.0165", "jeffrey.palmer@example.com", "",
         "Office of Supervisory Jurisdiction", "Example Lynch, Pierce, Rowe & Smith Incorporated",
         "NY5-529-04-10, 300 Example Road, Melville, NY 11747", "T: 212-555-0176"
@@ -31,8 +31,8 @@ final class FirmTemplateSignatureTests: XCTestCase {
 
     // MARK: - The two reports
 
-    /// Revert-check: `removeFirmTemplate` answering false for the HTML, and `FirmTemplateSignature.ending`
-    /// answering nil for the text.
+    /// Revert-check: `EmailDOMQuoteRemover.firmTemplate` answering nil for the HTML, and
+    /// `FirmTemplateSignature.ending` for the text; and `firmPattern` without its small words.
     func testBothTemplates_inEveryLayout_endTheMessageAboveTheName() {
         for (sender, template, last) in [(Self.jeffrey, Self.bank, "Happy New Year!"), (Self.sandy, Self.taipei, "Happy New Year to you too.")] {
             let rows = ["Hi Kevin,", last, ""] + template
@@ -44,7 +44,9 @@ final class FirmTemplateSignatureTests: XCTestCase {
                 html(rows), linked, "<p>Hi Kevin,</p><p>\(last)</p><p>\(escaped)</p>", "<div>Hi Kevin,<br>\(last)<br><br>\(escaped)</div>",
                 // Word gives the house number between Chinese words a span of its own.
                 "<p>Hi Kevin,</p><p>\(last)</p><p>" + escaped.replacingOccurrences(of: "範例街76號", with: "範例街<span>76</span>號") + "</p>",
-                html(rows) + "<hr><p>\(Self.disclaimer)</p>"
+                html(rows) + "<hr><p>\(Self.disclaimer)</p>",
+                // Outlook marks where its signature starts with an anchor that goes nowhere.
+                html(rows).replacingOccurrences(of: ">\(template[0])<", with: "><a name=\"_MailAutoSig\">\(template[0])</a><")
             ] {
                 XCTAssertEqual(derived(body, sender, isHTML: true), Derived("Hi Kevin, " + last), body)
             }
@@ -65,14 +67,16 @@ final class FirmTemplateSignatureTests: XCTestCase {
         XCTAssertEqual(derived(marked.joined(separator: "\n"), Self.sandy, isHTML: false), Derived("Happy New Year to you too."))
     }
 
-    /// Revert-check: `signsUnderSignOff` answering false where it answers true, and for the last its test
-    /// for the logo's marker.
+    /// Revert-check: `signsUnderSignOff` answering false where it answers true, `isSignOff` without "BR",
+    /// and for the last the test for the logo's marker.
     func testTemplateUnderASignOff_keepsTheNameTheMessageIsSignedWith() {
         for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
-            let rows = ["The forms are attached.", "Best regards,", ""] + template
-            let kept = Derived("The forms are attached. Best regards, " + template[0])
-            XCTAssertEqual(derived(html(rows), sender, isHTML: true), kept)
-            XCTAssertEqual(derived(rows.joined(separator: "\n"), sender, isHTML: false), kept)
+            for closing in ["Best regards,", "BR,"] {
+                let rows = ["The forms are attached.", closing, ""] + template
+                let kept = Derived("The forms are attached. \(closing) \(template[0])")
+                XCTAssertEqual(derived(html(rows), sender, isHTML: true), kept)
+                XCTAssertEqual(derived(rows.joined(separator: "\n"), sender, isHTML: false), kept)
+            }
         }
         let marked = ["The quotation is attached.", "Best regards,", "[cid:image001.png@01DC7A5D.2F3B4C10]"] + Self.taipei
         XCTAssertEqual(match(marked, Self.sandy)?.firstRow, 4)
@@ -84,7 +88,8 @@ final class FirmTemplateSignatureTests: XCTestCase {
     /// link under a sign-off. So they are not asked again, and each reads as it did above the template.
     ///
     /// Revert-check: for plain text, `ending(of:sender:)`'s caller deriving the text above the template
-    /// again; for HTML, `tookFirmTemplate` false.
+    /// again; for HTML, `tookFirmTemplate` false, and for the last message `start(_:of:)` comparing the
+    /// comma that sign-off formatting writes.
     func testMessageAboveATemplate_isNotReadAgain() {
         let answers = ["On 12/29/2026 9:00 AM, Kevin wrote:", "> Can we meet on Tuesday?", "Yes, 10 AM", "> Should I bring the forms?", "Please do.", ""]
         for (rows, kept) in [
@@ -93,12 +98,31 @@ final class FirmTemplateSignatureTests: XCTestCase {
             (["Please call my assistant.", "", "Ann Lee", "Client Associate", "Tel: 212-555-0142", "ann.lee@example.com, 9 to 5 weekdays", ""], nil),
             (["The forms are ready to sign.", "", "Thanks,", "Jeff", "", "Upload the forms here https://portal.example.com/upload", ""], nil),
             (["Both files are up.", "", "Thanks,", "Jeff", "", "https://docs.example.com/plan", "https://docs.example.com/budget", ""], nil),
+            // In plain text a marker with words beside it is no logo.
+            (["Hi Kevin,", "", "[cid:image002.png@01DC7A5D.2F3B4C10] This is the new sample. Please confirm by Friday.", ""], nil),
             (answers, "Yes, 10 AM > Should I bring the forms? Please do.")
         ] as [([String], String?)] {
             let message = kept ?? rows.filter { !$0.isEmpty }.joined(separator: " ")
-            XCTAssertEqual(derived((rows + Self.bank).joined(separator: "\n"), Self.jeffrey, isHTML: false), Derived(message))
-            if kept == nil { XCTAssertEqual(derived(html(rows + Self.bank), Self.jeffrey, isHTML: true), Derived(message)) }
+            for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
+                XCTAssertEqual(derived((rows + template).joined(separator: "\n"), sender, isHTML: false), Derived(message))
+                if kept == nil { XCTAssertEqual(derived(html(rows + template), sender, isHTML: true), Derived(message)) }
+            }
         }
+        let closed = derived(html(["Please see the attached. Thanks", ""] + Self.bank), Self.jeffrey, isHTML: true)
+        XCTAssertEqual(closed?.bubble, "Please see the attached. Thanks,")
+        XCTAssertEqual(closed?.list, "Please see the attached. Thanks")
+    }
+
+    /// Where the passes start above the name, over a typed closing, the block is theirs: they hide the
+    /// logo there too, one with no link, and the text reads the same either way.
+    ///
+    /// Revert-check: what `scans(changing: false)` answers left unasked in `truncateTrailingContactSignature`.
+    func testLogoUnderATypedClosing_goesAsThePassesTakeIt() throws {
+        let sender = SignatureSender(displayName: "Sandy Lin(林小明)", address: "sandy.lin@example.com")
+        let body = html(["Hi Kevin,", "See you then.", "Best regards,", "Sandy", "", #"<img width="140" height="42" src="cid:image001.png@01DC7A5D.2F3B4C10">"#,
+                         "Sandy Lin | 林小明", Self.dashes, "T: +886.2.5555.9001", "F: +886.2.5555.9002", "M: +886.955.555.002"])
+        XCTAssertFalse(try XCTUnwrap(EmailDOMQuoteRemover.removeQuotes(from: body, sender: sender)).contains("<img"))
+        XCTAssertEqual(derived(body, sender, isHTML: true), Derived("Hi Kevin, See you then. Best regards, Sandy"))
     }
 
     /// The answer is the passes' own or a shorter start of it, so what they hide stays hidden: a title
@@ -115,14 +139,15 @@ final class FirmTemplateSignatureTests: XCTestCase {
     /// Over a template the passes take whole, the text ends in what its author typed, which may begin as
     /// the template does.
     ///
-    /// Revert-check: the comparison with `above` in `PlainTextEnding.removed(from:)`.
+    /// Revert-check: the comparison with `above` in `PlainTextEnding.removed(from:)`, and for the last
+    /// `above` read from the 80 lines over the template alone.
     func testNameTypedAboveATemplateThePassesTakeWhole_stays() {
         let whole = ["Jeffrey Palmer", "Managing Director", "Example Bank", "NY5-529-04-10, 300 Example Road, Melville, NY 11747",
                      "T: 212-555-0127", "jeffrey.palmer@example.com"]
         let long = "The forms are attached, and the originals will follow by mail on Monday or Tuesday."
         for rows in [
             ["It is attached.", "", "Thanks,", "Jeff", ""], [long, "", "Thanks,", "Jeff", ""], [long, "", "Thanks,", "Jeffrey Palmer", ""],
-            [long, "", "Please see Exhibit J", "", "-- "]
+            [long, "", "Please see Exhibit J", "", "-- "], ["It is attached.", "", "Thanks,", "Jeff"] + Array(repeating: "", count: 90)
         ] {
             let kept = rows.filter { !$0.isEmpty && $0 != "-- " }.joined(separator: " ")
             XCTAssertEqual(derived((rows + whole).joined(separator: "\n"), Self.jeffrey, isHTML: false), Derived(kept))
@@ -136,7 +161,8 @@ final class FirmTemplateSignatureTests: XCTestCase {
         let ending = try XCTUnwrap(FirmTemplateSignature.ending(of: "See you then.\n\n" + Self.taipei.joined(separator: "\n"), sender: Self.sandy))
         XCTAssertEqual(ending.removed(from: "See you then. " + Self.taipei.joined(separator: " ")), "See you then.")
         XCTAssertEqual(ending.removed(from: "See you\nthen.\n\n林小明 | Sandy Lin"), "See you\nthen.")
-        for answer in ["See you then.", "See you then. 林小明 | Sandy Lin and more", "林小明 | Sandy Lin", "See you 林小明"] {
+        for answer in ["See you then.", "See you then. 林小明 | Sandy Lin and more", "See you then. " + Self.taipei.joined(separator: " ") + " and more",
+                       "林小明 | Sandy Lin", "See you 林小明"] {
             XCTAssertEqual(ending.removed(from: answer), answer)
         }
         let signed = try XCTUnwrap(FirmTemplateSignature.ending(of: "Regards,\n" + Self.taipei.joined(separator: "\n"), sender: Self.sandy))
@@ -145,8 +171,9 @@ final class FirmTemplateSignatureTests: XCTestCase {
         }
     }
 
-    /// The logo goes with the template it belongs to: it links to the site the template names. No other
-    /// picture goes, and nor does an element that holds the message too.
+    /// The logo goes with the template it belongs to: it links to the site the template names, or to a
+    /// page of it where it is as wide as a wordmark. No other picture goes, a product's with a link to its
+    /// page among them, and nor does an element that holds the message too.
     ///
     /// Revert-check: `removeTemplateLogo` doing nothing for the first two, and without each test of its
     /// two guards for one of the others.
@@ -154,6 +181,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
         func picture(_ target: String, _ size: String = #"width="90" height="30""#) -> String { "<a href=\"\(target)\"><img src=\"cid:kept\" \(size)></a>" }
         for (picture, goes) in [
             (Self.logo, true), (picture("https://example.com/en/index.html"), true), (picture("https://www.brand.example.org/"), false),
+            (picture("https://www.example.com/", #"width="111" height="72""#), true), (picture("https://www.example.com/products/lamp", #"width="100" height="100""#), false),
             (picture("https://www.example.com/", #"width="800" height="600""#), false), (#"<img src="cid:stamp" width="90" height="30">"#, false),
             (Self.logo + Self.logo, false)
         ] {
@@ -168,10 +196,11 @@ final class FirmTemplateSignatureTests: XCTestCase {
 
     // MARK: - What makes a block a template
 
-    /// Whatever is typed in a template, wherever in it, the block is none, and the passes decide as
-    /// they always did.
+    /// Whatever is typed in a template, on a row of its own or beside a row of the template's, the block is
+    /// none, and the passes decide as they always did.
     ///
-    /// Revert-check: `kind(of:linkTargets:sender:)` answering a title for a row it does not know.
+    /// Revert-check: `kind(of:linkTargets:sender:)` answering a title for a row it does not know, a second
+    /// site in the one template and any in the other, and each pattern of a row without its `^` or its `$`.
     func testTypedRowAnywhereInATemplate_leavesTheBlock() {
         let typed = [
             "Not attending", "Vegetarian meal", "Plus one: Bob Jones", "Moved to Monday morning", "Closed Monday", "Approved",
@@ -180,7 +209,8 @@ final class FirmTemplateSignatureTests: XCTestCase {
             "Email: bob@example.com", "Home: 212-555-0143", "Cell: 917-555-0199", "212-555-0142", "Emergency line: 212-555-1234",
             "https://docs.example.com/plan", "Pay online: https://pay.example.com/inv/4821", "WO26-0412, 12 Elm Street, Sonoma, CA 95476",
             "PO12-482-10-26, 12 Elm Street, Sonoma, CA 95476", "12 Oak Street", "Example Hall, Room 204", "Sonoma, CA 95476", "Kids Menu",
-            "Appointment Cancelled", "Sales", "Treasurer", "M: Monday", "P.S. Bring ID", "Sent from my iPhone", Self.dashes
+            "Appointment Cancelled", "Sales", "Treasurer", "M: Monday", "P.S. Bring ID", "Sent from my iPhone", Self.dashes,
+            "C: 917-555-0199", "www.example.org", "One Example Plaza, Suite 400", "CA12-4821-10, 12 Elm Street, Sonoma, CA 95476"
         ]
         for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
             XCTAssertEqual(match(["See you then."] + template, sender)?.firstRow, 1)
@@ -189,6 +219,13 @@ final class FirmTemplateSignatureTests: XCTestCase {
                     var rows = template
                     rows.insert(row, at: position)
                     XCTAssertNil(match(["See you then."] + rows, sender), "\(row) at \(position)")
+                }
+            }
+            for position in template.indices {
+                for typed in [template[position] + " until Friday", "until Friday " + template[position]] {
+                    var rows = template
+                    rows[position] = typed
+                    XCTAssertNil(match(["See you then."] + rows, sender), typed)
                 }
             }
         }
@@ -218,6 +255,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
         XCTAssertNotNil(match(["See you then.", "Sandy Lin"] + sandys, Self.sandy))
         XCTAssertNil(match(["See you then.", "林小明 | Sandy Lin"] + sandys, Self.sandy))
         XCTAssertNil(match(["See you then.", "Sandy Lin"] + Self.taipei.dropFirst(), Self.sandy))
+        XCTAssertNil(match(["See you then."] + Self.bank + [Self.taipei[5]], Self.jeffrey))
     }
 
     /// Only the sender's own name heads a template. A relative's, a namesake's or a colleague's does
@@ -275,17 +313,28 @@ final class FirmTemplateSignatureTests: XCTestCase {
     /// it, where another person's record stands above, and where nothing does. An ordinary line that
     /// shares a word with those keeps nothing.
     ///
-    /// Revert-check: each test of `signsUnderSignOff` and `isContactRow`, `messageLineCount` at 6, and for
-    /// the last two `visibleLines(above:in:)` answering the lines that `signatureLines` holds.
+    /// Revert-check: each test of `signsUnderSignOff` and `isContactRow`, each line of the message asked by
+    /// its last 320 characters, and for the first of the last two `visibleLines(above:in:)` answering the
+    /// lines that `signatureLines` holds.
     func testMessageThatKeepsTheRowsBelowIt_leavesTheBlock() {
+        func unchanged(_ count: Int) -> String { String(repeating: "The fee schedule has not changed. ", count: count) }
         for above in [
             ["Our new address is below."], ["My cell is below."], ["Contact info below."], ["My number in the U.S. is below."], ["Here are my details"],
             ["Please send it here. Thanks!"], ["Please mail the check to this address."], ["Please return the forms to my office. Happy New Year!"],
             ["My number has changed.", "Thanks,"], ["The address is in my signature."], ["My new address and direct number are below.", "", "Thanks,", "Jeff"],
             ["The transfer cleared. Please send the original documents to the", "address below."], ["We have moved. Our address is below.", "Please update your records."],
             ["You can reach me at the numbers below."], ["My new address is below."] + Array(repeating: "The fee schedule has not changed.", count: 10),
-            ["The new signatory:"], ["樣品請寄到以下地址。", "謝謝！"], ["我的聯絡方式請見下方。"], ["Bob Jones", "Director", "bob@example.com"],
-            ["王大文 | David Wang", "Tel: +886.2.5555.9002", "DID: +886.2.5555.5003"], ["", ""], []
+            ["Please note that my new address and direct number are below. " + unchanged(12)], [unchanged(500)],
+            ["The address for the original signed forms, along with a copy of your driver's license and a voided check, is below."],
+            ["The address of our St. Louis office is below."], ["Please find below the address for the forms."], ["My e-mail is below."], ["My direct dial is below."],
+            ["You can reach me using the details below."], ["If you have questions, please contact me with the information below."], ["My contact details are as follows."],
+            ["Please mail the forms to the following address."], ["Please send it to our New York office."], ["Please note my new e-mail address."],
+            ["I have a new phone number."], ["Please note the change of address."], ["Our office has moved."], ["Please see signature for my numbers."], ["My number is"],
+            ["Please update your records."],
+            ["The new signatory:"], ["樣品請寄到以下地址。", "謝謝！"], ["我的聯絡方式請見下方。"], ["我的連絡方式如下。"], ["樣品請寄至 公司 ，謝謝。"],
+            ["這是我的新電話。"], ["請參考簽名檔。"],
+            ["Bob Jones", "Director", "bob@example.com"], ["王大文 | David Wang", "Tel: +886.2.5555.9002", "DID: +886.2.5555.5003"],
+            ["Hi Kevin,", "[cid:image002.png@01DC7A5D.2F3B4C10] My number has changed."], ["\u{200E}"], ["", ""], []
         ] {
             XCTAssertNil(match(above + Self.bank, Self.jeffrey), "\(above)")
             XCTAssertNil(match(above + Self.taipei, Self.sandy), "\(above)")
@@ -293,7 +342,9 @@ final class FirmTemplateSignatureTests: XCTestCase {
         for above in [
             ["Call my office with any questions."], ["Here is the report you asked for."], ["Please send me the signed copy."], ["Call my cell, 917-555-0199, if you are late."],
             ["Happy New Year from all of us at the office!"], ["I will send the wire information tomorrow. See my answers below."], ["請打電話給我。"],
-            ["Here is the link.", "https://docs.example.com/plan"], ["Thanks,"]
+            ["Here is the link.", "https://docs.example.com/plan"], ["Here is the link.", "www.example.org/plan"], ["Thanks,"], ["See below."],
+            ["We have moved the call to Friday."], ["The signature page is attached. Please see signature card."], ["Please sign the change of address form."], ["新年快樂，有事請打電話給我。"], ["附上報價單，請聯絡我。"],
+            ["Her title is still", "Managing Director"], ["The buyer is still", "Example Bank"], ["See you then.", Self.dashes], [unchanged(400)]
         ] {
             XCTAssertNotNil(match(above + Self.bank, Self.jeffrey), "\(above)")
         }
@@ -304,23 +355,31 @@ final class FirmTemplateSignatureTests: XCTestCase {
         }
     }
 
-    /// Revert-check: `linkTargets` read in none of the places `kind(of:linkTargets:sender:)` and `match` do.
+    /// Revert-check: `linkTargets` read in none of the places `kind(of:linkTargets:sender:)` and `match` do,
+    /// and answered empty by `firmTemplate` and by `plainTextRow`.
     func testRowThatLinksSomewhereElse_leavesTheBlock() {
         let rows = ["See you then."] + Self.bank
         func index(of row: String) throws -> Int { try XCTUnwrap(rows.firstIndex(of: row)) }
         for (row, target, goes) in [
             ("jeffrey.palmer@example.com", "mailto:jeffrey.palmer@example.com", true), ("T: 212-555-0176", "tel:+12125550176", true),
             ("jeffrey.palmer@example.com", "mailto:bob@example.com", false), ("T: 212-555-0176", "https://pay.example.com/inv/4821", false),
-            ("Example Bank Private Bank", "https://docs.example.com/plan", false), ("Jeff Palmer, CFA", "https://docs.example.com/plan", false)
+            ("Bank of Example Private Bank", "https://docs.example.com/plan", false), ("Jeff Palmer, CFA", "https://docs.example.com/plan", false)
         ] {
             XCTAssertEqual(try match(rows, Self.jeffrey, links: [index(of: row): target]) != nil, goes, "\(row) to \(target)")
         }
         for (target, goes) in [("https://example.com/tw/", true), ("https://pay.example.com/inv/4821", false), ("www" + String(repeating: " ", count: 20_000) + "x", false)] {
             XCTAssertEqual(match(["See you then."] + Self.taipei, Self.sandy, links: [Self.taipei.count: target]) != nil, goes, String(target.prefix(40)))
         }
+        let linked = html(rows).replacingOccurrences(
+            of: ">Bank of Example Private Bank<", with: #"><a href="https://docs.example.com/plan">Bank of Example Private Bank</a><"#
+        )
+        let text = rows.map { $0 == "Bank of Example Private Bank" ? $0 + " <https://docs.example.com/plan>" : $0 }.joined(separator: "\n")
+        for (body, isHTML) in [(linked, true), (text, false)] {
+            XCTAssertEqual(derived(body, Self.jeffrey, isHTML: isHTML)?.bubble?.contains("T: 212-555-0127"), true, body)
+        }
     }
 
-    /// Revert-check: the ancestors asked for in `removeFirmTemplate`, and for the picture
+    /// Revert-check: the ancestors asked for in `firmTemplate`, and for the picture
     /// `removeSignatureLines`, which takes no picture among the rows.
     func testTemplateInATableOrAListOrAroundAPicture_stays() {
         let table = "<table>" + Self.bank.map { "<tr><td>\($0)</td></tr>" }.joined() + "</table>"
@@ -333,11 +392,13 @@ final class FirmTemplateSignatureTests: XCTestCase {
     }
 
     /// The rows are read from the last one up, and no further than a template reaches, however many
-    /// there are, blank ones too, and however long. The line above the template may be any length.
+    /// there are, blank ones too, and however long. The line above the template may be any length, and
+    /// say again and again what the message is searched for.
     ///
     /// Revert-check: `maximumRowCount` for the first, `maximumLineCount` for the second,
-    /// `maximumRowUTF16Count` for the third, and for the last `rowText` left out of what
-    /// `isTrailingSignatureContactLine` is asked.
+    /// `maximumRowUTF16Count` for the third, and for the last two `rowText` left out of what
+    /// `isTrailingSignatureContactLine` is asked, and `pointingPattern` taking the full stop of "st." in
+    /// two ways.
     func testRowsPastATemplatesLength_areNotRead() {
         var asked = 0
         XCTAssertNil(FirmTemplateSignature.match(endingAt: 2_000, sender: Self.jeffrey, row: { _ in
@@ -350,6 +411,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
         XCTAssertNil(match(["See you then."] + Self.bank + [long], Self.jeffrey))
         let start = Date()
         XCTAssertNotNil(match(["T 212" + String(repeating: " ", count: 10_000) + "555 / 0142"] + Self.bank, Self.jeffrey))
+        XCTAssertNotNil(match([String(repeating: "address, st. 1 st. 2 st. 3 st. 4 st. 5 st. 6 st. 7 ", count: 40) + "Thanks."] + Self.bank, Self.jeffrey))
         XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     }
 

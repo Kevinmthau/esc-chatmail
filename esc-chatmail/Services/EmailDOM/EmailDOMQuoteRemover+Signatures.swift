@@ -929,47 +929,48 @@ extension EmailDOMQuoteRemover {
     /// no sign-off the signature starts at the sender's name, unless shape alone starts it higher
     /// (a firm's name over the person's), which is what the first scan is asked, changing nothing.
     ///
-    /// A firm's template is asked for first, whole (`removeFirmTemplate`). True where one was taken: what
-    /// is left then has no signature for a later pass to look for.
+    /// A firm's template is asked for first, whole (`firmTemplate`), and taken where these scans do not
+    /// start higher: where they do they know the signature, and what stands above its name too, a logo
+    /// under a typed closing. True where one was taken: what is left then has no signature for a later
+    /// pass to look for.
     @discardableResult
     static func truncateTrailingContactSignature(in document: Document, sender: SignatureSender) throws -> Bool {
         guard let body = document.body() else { return false }
         let lines = signatureLines(in: body)
         guard let lastNonEmpty = lines.indices.last(where: { !lines[$0].text.isEmpty }) else { return false }
-        if try removeFirmTemplate(in: lines, lastNonEmpty: lastNonEmpty, body: body, sender: sender) { return true }
         func scan(sender: SignatureSender, topOfShape: Int? = nil, changing: Bool) throws -> Int? {
             try removeTrailingContactSignature(
                 lines, lastNonEmpty: lastNonEmpty, body: body, sender: sender, topOfShape: topOfShape, changing: changing
             )
         }
-        if !sender.isUnknown {
-            let topOfShape = try scan(sender: .unknown, changing: false)
-            if try scan(sender: sender, topOfShape: topOfShape, changing: true) != nil { return false }
-            if topOfShape == nil { return false }
+        func scans(changing: Bool) throws -> Int? {
+            if !sender.isUnknown {
+                let topOfShape = try scan(sender: .unknown, changing: false)
+                if let top = try scan(sender: sender, topOfShape: topOfShape, changing: changing) { return top }
+                if topOfShape == nil { return nil }
+            }
+            return try scan(sender: .unknown, changing: changing)
         }
-        _ = try scan(sender: .unknown, changing: true)
+        if let found = firmTemplate(in: lines, lastNonEmpty: lastNonEmpty, body: body, sender: sender),
+           try scans(changing: false) ?? lastNonEmpty >= found.nameRow,
+           try removeSignatureLines(lines, from: found.firstRow, through: lastNonEmpty, changing: true, preserving: "") {
+            if found.hasLogoAbove { try removeTemplateLogo(above: found.nameRow, of: lines[found.nameRow...lastNonEmpty], in: lines, body: body) }
+            return true
+        }
+        _ = try scans(changing: true)
         return false
     }
 
-    /// Removes a firm's template that ends the message (`FirmTemplateSignature`), with its logo; false
-    /// where there is none, and then nothing has changed and the scan below decides as ever. A row in a
-    /// table or a list is no template's: a table of contacts whose last row is the sender's own would
-    /// lose it.
-    private static func removeFirmTemplate(
+    /// The firm's template that ends the message (`FirmTemplateSignature`). A row in a table or a list is
+    /// no template's: a table of contacts whose last row is the sender's own would lose it.
+    private static func firmTemplate(
         in lines: [SignatureLine], lastNonEmpty: Int, body: Element, sender: SignatureSender
-    ) throws -> Bool {
-        guard let found = FirmTemplateSignature.match(endingAt: lastNonEmpty, sender: sender, row: {
+    ) -> FirmTemplateSignature.Match? {
+        FirmTemplateSignature.match(endingAt: lastNonEmpty, sender: sender, row: {
             FirmTemplateSignature.Row(text: lines[$0].text, linkTargets: lines[$0].links.map(\.rawTarget))
-        }, above: { visibleLines(above: lines[$0...lastNonEmpty], in: body) }), !lines[found.nameRow...lastNonEmpty].contains(where: {
-            signatureAncestor(of: $0.element, tags: ["table", "ul", "ol"]) != nil
-        }), try removeSignatureLines(lines, from: found.firstRow, through: lastNonEmpty, changing: true, preserving: "") else { return false }
-        if found.hasLogoAbove {
-            let sites = lines[found.nameRow...lastNonEmpty].map(\.text)
-            try removeTemplateLogo(above: found.nameRow, in: lines, body: body) { target in
-                sites.contains { FirmTemplateSignature.isPage(target, onSite: $0) }
-            }
+        }, above: { visibleLines(above: lines[$0...lastNonEmpty], in: body) }).flatMap { found in
+            lines[found.nameRow...lastNonEmpty].contains { signatureAncestor(of: $0.element, tags: ["table", "ul", "ol"]) != nil } ? nil : found
         }
-        return true
     }
 
     /// Every visible line of the body above `rows`, the last one first, or nil where the body does not
@@ -986,21 +987,26 @@ extension EmailDOMQuoteRemover {
         return lines.reversed()
     }
 
-    /// The logo a template draws above the name: one picture on a line of its own, of a logo's size
-    /// and linked to the site the template names. Any other picture there is the author's. In an
-    /// element that holds text too, the message's or the name it is signed with, the logo stays.
+    /// The logo a template draws above the name: one picture on a line of its own, of a logo's size,
+    /// linked to the front page of the site the template names, or to any page of it where the picture
+    /// has a wordmark's shape. Any other picture there is the author's: a product's, linked to its own
+    /// page. In an element that holds text too, the message's or the name it is signed with, the logo
+    /// stays.
     private static func removeTemplateLogo(
-        above name: Int, in lines: [SignatureLine], body: Element, isOnTheFirmsSite: (String) -> Bool
+        above name: Int, of rows: ArraySlice<SignatureLine>, in lines: [SignatureLine], body: Element
     ) throws {
+        func isTheFirms(_ picture: Element, linkedTo target: String) -> Bool {
+            rows.contains { FirmTemplateSignature.isPage(target, onSite: $0.text) } && (isSiteAddress(target) || isSignatureWordmark(picture))
+        }
         // Blank lines that share an element are asked about it once.
         var asked: Element?
         for line in lines[max(0, name - trailingSignatureLookback)..<name].reversed() where line.element !== asked {
             asked = line.element
-            guard line.text.isEmpty, firstVisibleTextNode(in: line.element) == nil else { return }
+            guard firstVisibleTextNode(in: line.element) == nil else { return }
             let pictures = try line.element.select("img").array()
             guard let picture = pictures.first else { continue }
-            guard pictures.count == 1, isSignatureLogo(picture),
-                  linkTarget(enclosing: picture, within: body).map(isOnTheFirmsSite) == true else { return }
+            guard pictures.count == 1, isSignatureLogo(picture), let target = linkTarget(enclosing: picture, within: body),
+                  isTheFirms(picture, linkedTo: target) else { return }
             try invalidateSerializedAncestors(of: line.element)
             try line.element.remove()
             return

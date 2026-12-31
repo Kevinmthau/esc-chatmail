@@ -53,8 +53,9 @@ enum FirmTemplateSignature {
     /// How far up from its last row a template is looked for, blank lines included, as the DOM scan
     /// looks for a signature: what removes the rows reads the whole range once for each blank one.
     private static let maximumLineCount = 80
-    /// How many lines above the name are asked whether they point at the rows.
-    private static let messageLineCount = 80
+    /// The longest message above the name that is asked whether it points at the rows. News of a move
+    /// opens a message as often as it ends one, so a longer one is not asked in part: it keeps the rows.
+    private static let maximumMessageUTF16Count = 16_000
 
     /// The template that ends with the row at `last`, or nil.
     ///
@@ -121,7 +122,7 @@ enum FirmTemplateSignature {
         let lines = PlainTextSignatureRemover.withoutTrailingLegalDisclaimer(TextProcessing.normalizeLineEndings(text))
             .components(separatedBy: "\n")
         guard let found = match(endingAt: lines.count - 1, sender: sender, row: { plainTextRow(lines[$0]) }, above: {
-            lines[..<$0].suffix(maximumLineCount).reversed().map { plainTextRow($0).text }
+            lines[..<$0].reversed().map { plainTextRow($0).text }
         }) else { return nil }
         func visible(_ lines: ArraySlice<String>) -> [Unicode.Scalar] {
             lines.flatMap { $0.unicodeScalars.filter { !$0.properties.isWhitespace } }
@@ -129,18 +130,27 @@ enum FirmTemplateSignature {
         var top = found.nameRow
         // The logo's marker, "[cid:image001.png@01DC7A5D.2F3B4C10]", goes or stays with the name below it.
         if found.hasLogoAbove, let above = lines[..<top].lastIndex(where: { !$0.trimmingCharacters(in: edgeSet).isEmpty }),
-           lines[above].hasPrefix(logoMarker) {
+           isLogoMarker(lines[above].trimmingCharacters(in: edgeSet)) {
             top = above
         }
         let keepsName = found.firstRow != found.nameRow
+        var above: [Unicode.Scalar] = []
+        for line in lines[..<top].reversed() where above.count < aboveCount { above = visible([line]) + above }
         return PlainTextEnding(
             rows: visible(lines[top...]), keptCount: keepsName ? visible(lines[top..<found.firstRow]).count : 0,
-            above: visible(lines[..<top].suffix(maximumLineCount)).suffix(aboveCount)
+            above: above.suffix(aboveCount)
         )
     }
 
-    /// How plain text writes a picture.
-    private static let logoMarker = "[cid:"
+    /// Whether `line` is how plain text writes a picture, with its link, and nothing else: words beside
+    /// one are the author's.
+    private static func isLogoMarker(_ line: String) -> Bool {
+        line.utf16.count <= 4 * maximumRowUTF16Count && matches(logoMarkerPattern, line)
+    }
+
+    private static let logoMarkerPattern = try? NSRegularExpression(
+        pattern: #"^\[cid:[^\[\]\s]+\](?: ?<https?://[^<>\s]+>)?$"#, options: [.caseInsensitive]
+    )
 
     /// A line of plain text as a row. Outlook writes a link's target after its text:
     /// "jane@example.com<mailto:jane@example.com>".
@@ -162,10 +172,10 @@ enum FirmTemplateSignature {
     private static func template(headedBy name: String, sender: SignatureSender, kinds: [Kind]) -> Bool? {
         switch kinds.first {
         case .title where kinds.contains(.mailCodeAddress) && kinds.contains(.ownAddress) && kinds.contains(.phone) &&
-            !kinds.contains(.dashes):
+            kinds.allSatisfy({ ![.dashes, .site, .address].contains($0) }):
             return sender.isTemplateName(name) ? false : nil
         case .dashes where kinds.dropFirst().allSatisfy({ [.phone, .address, .site, .ownAddress].contains($0) }) &&
-            kinds.count(where: { $0 == .phone }) >= 2:
+            kinds.count(where: { $0 == .phone }) >= 2 && kinds.count(where: { $0 == .site }) <= 1:
             return sender.isNameInTwoScripts(name) ? true : nil
         default:
             return nil
@@ -181,26 +191,29 @@ enum FirmTemplateSignature {
     private static func signsUnderSignOff(_ above: [String], sender: SignatureSender) -> Bool? {
         var isUnderSignOff = false
         var message: [String] = []
-        for line in above where message.count < messageLineCount {
+        for line in above {
             let line = line.trimmingCharacters(in: edgeSet)
             // Plain text has the logo's marker where HTML has the logo.
-            if line.isEmpty || line.hasPrefix(logoMarker) { continue }
-            if message.isEmpty, !isUnderSignOff, isSignOff(line) {
+            if line.isEmpty || isLogoMarker(line) { continue }
+            if message.isEmpty, isSignOff(line) {
                 isUnderSignOff = true
             } else {
-                message.append(String(line.suffix(2 * maximumRowUTF16Count)))
+                message.append(line)
             }
         }
         guard let last = message.first else { return isUnderSignOff ? true : nil }
-        guard !SignatureSignOffPolicy.isAuthoredLeadInLine(last), !isContactRow(last, sender: sender),
-              !matches(pointingPattern, message.reversed().joined(separator: " ")) else { return nil }
+        let text = message.reversed().joined(separator: " ")
+        guard text.utf16.count <= maximumMessageUTF16Count,
+              !SignatureSignOffPolicy.isAuthoredLeadInLine(last), !isContactRow(last, sender: sender),
+              !matches(pointingPattern, text), !matches(chinesePointingPattern, text.filter { $0 != " " }) else { return nil }
         return isUnderSignOff
     }
 
     private static func isSignOff(_ line: String) -> Bool {
-        line.utf16.count <= maximumRowUTF16Count && SignaturePatterns.signOffPhrases.contains(
-            line.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        )
+        guard line.utf16.count <= maximumRowUTF16Count else { return false }
+        let phrase = line.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        // Business mail from Taiwan closes with "BR," as often as with the words it stands for.
+        return phrase == "br" || SignaturePatterns.signOffPhrases.contains(phrase)
     }
 
     /// Whether the message's last line is a contact row, by these patterns or by the passes' own test.
@@ -209,12 +222,15 @@ enum FirmTemplateSignature {
     private static func isContactRow(_ line: String, sender: SignatureSender) -> Bool {
         guard let text = rowText(line) else { return false }
         if let kind = kind(of: text, linkTargets: [], sender: sender) { return ![.title, .firm, .dashes].contains(kind) }
-        return !text.contains("://") && EmailDOMQuoteRemover.isTrailingSignatureContactLine(text)
+        return !matches(pagePattern, text) && EmailDOMQuoteRemover.isTrailingSignatureContactLine(text)
     }
+
+    private static let pagePattern = try? NSRegularExpression(pattern: #"://|^www\.\S+/\S"#, options: [.caseInsensitive])
 
     // MARK: - Rows
 
-    private static let edgeSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{200B}\u{FEFF}"))
+    /// White space, and the marks that show nothing: a line of those alone is no message.
+    private static let edgeSet = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
 
     /// A row as the patterns read it, with single spaces, or nil where it is too long to be one.
     private static func rowText(_ text: String) -> String? {
@@ -263,9 +279,9 @@ enum FirmTemplateSignature {
 
     /// Up to four numbers, each under a label: "T: 212-555-0127 | M: 917.555.0177", "Tel:
     /// +886.2.5555.9001 EXT:35002", "DID: +886.2.5555.5002", "Taiwan M: +886.955.555.002". A number
-    /// with no label, or one under a word a person writes ("Cell:", "Home:"), is the message.
+    /// with no label, or one under a label neither template prints ("Cell:", "C:"), is the message.
     private static let phonePattern: NSRegularExpression? = {
-        let label = "(?:Tel|Fax|DID|(?:(?:Taiwan|China|Hong Kong|Japan|Korea|Singapore|US|UK) )?[TMODCF])"
+        let label = "(?:Tel|Fax|DID|(?:(?:Taiwan|China|Hong Kong|Japan|Korea|Singapore|US|UK) )?[TMF])"
         let number = #"(?:\+\d{1,3}[ .-]?)?\(?\d{1,4}\)?(?:[ .-]\d{2,4}){2,4}(?: ?(?:x|ext\.?) ?:? ?\d{1,6})?"#
         let labelled = label + #" ?[:.] ?"# + number
         return try? NSRegularExpression(
@@ -315,40 +331,57 @@ enum FirmTemplateSignature {
             #"(?:[一二三四五六七八九十\d]{1,3}段)?(?:\d{1,4}巷)?(?:\d{1,4}弄)?\d{1,4}(?:[-之]\d{1,3})?[號号](?:\d{1,3}[樓楼](?:之\d{1,3})?)?$"#
     )
 
-    /// A bank's or a company's name, and the line a broker's template prints for the office that
-    /// supervises it.
+    /// A bank's or a company's name, with the small words such a name holds ("Bank of Example Private
+    /// Bank"), and the line a broker's template prints for the office that supervises it.
     private static let firmPattern = try? NSRegularExpression(
-        pattern: #"^(?:(?:\p{Lu}[\p{L}'’-]*,?|&) ){1,7}(?:Bank|Incorporated|Inc\.?|LLC|N\.A\.)$|^Office of Supervisory Jurisdiction$"#
+        pattern: #"^\p{Lu}[\p{L}.'’-]*,?(?: (?:\p{Lu}[\p{L}.'’-]*,?|&|of|and|the|for)){0,7} (?:Bank|Incorporated|Inc\.?|LLC|N\.A\.)$"# +
+            "|^Office of Supervisory Jurisdiction$"
     )
 
     /// A message that points at the rows below it: at an address, a number or contact details "below",
-    /// "in my signature", "at this number", with "here are my", as new ("our new address"), or at a
-    /// place the rows give ("to my office"). Those rows are what the author is sending, and without
-    /// them the message points at nothing.
+    /// "in my signature", "at this number", with "here are my", as new ("our new address"), at a place
+    /// the rows give ("to our New York office"), or by stopping short of them ("My number is"). Those
+    /// rows are what the author is sending, and without them the message points at nothing.
     ///
     /// HONEST SCOPE: it knows these words. Under any other line the rows go, one that only speaks of an
     /// office or a number among them ("Call my office with any questions."), as the rows of every
     /// signature the passes know do. What such a line shares with ordinary mail stays out of it: "See
-    /// my answers below.", "Happy New Year from all of us at the office!"
+    /// my answers below.", "See below.", "We have moved the call to Friday.", "Happy New Year from all of
+    /// us at the office!"
     private static let pointingPattern: NSRegularExpression? = {
-        let own = #"(?:my|our) (?:\w+ ){0,2}(?:address(?:es)?|numbers?|phone|cell|mobile|fax|extension|details|info|information|card)"#
-        let detail = "(?:address(?:es)?|numbers?|phone|cell|mobile|fax|extension|direct line|contact (?:details|info|information)|" + own + ")"
-        // A full stop ends a sentence where a capital follows it: "my number in the U.S. is below".
-        let sameSentence = #"\b(?:[^.!?]|\.(?! (?-i:\p{Lu})|$)){0,80}?\b"#
-        let english = [
-            detail + sameSentence + #"(?:below|at the (?:bottom|end) of)"#, "below" + sameSentence + detail,
-            #"(?:in|from|see) (?:my|our|the) (?:e-?mail )?signature"#, #"(?:to|at) (?:my|our) (?:\w+ )?(?:office|branch|attention)"#,
+        let noun = "address(?:es)?|numbers?|phone|cell|mobile|fax|extension", card = "details|info|information|card"
+        let own = #"(?:my|our) (?:[\w-]+ ){0,3}(?:\#(noun)|\#(card))"#
+        let detail = #"(?:\#(noun)|direct (?:line|dial)|(?:my|our|contact) (?:[\w-]+ ){0,3}(?:\#(card)))"#
+        // A full stop ends a sentence where a capital follows it ("my number in the U.S. is below"), but
+        // for "St. Louis" and "Ms. Lee". No two of these take the same character: the search would double
+        // at every "st." otherwise.
+        let sameSentence = #"\b(?:[^.!?]|\.(?! (?-i:\p{Lu})|$)|(?<=\b(?:St|Mr|Ms|Mrs|Dr|Inc))\.(?= (?-i:\p{Lu}))){0,120}?\b"#
+        let phrases = [
+            #"\#(detail)\#(sameSentence)(?:below|at the (?:bottom|end) of)"#, #"below\#(sameSentence)\#(detail)"#,
+            #"(?:my|our) e-?mail (?:is|and (?:[\w-]+ ){1,4}are) below"#, #"(?:using|use|at) the (?:[\w-]+ ){0,2}(?:details|info|information) below"#,
+            #"\#(own) (?:is|are) as follows"#, #"(?:to|at) the following (?:[\w-]+ ){0,2}(?:address|numbers?)"#,
+            #"(?:(?:in|from|see) (?:my|our|the)|in|see) (?:e-?mail )?signature(?! (?:page|card|form|line))"#,
+            #"(?:to|at) (?:my|our) (?:[\w-]+ ){0,2}(?:offices?|branch|address|attention)"#,
             "(?:to|at|use) (?:this|these) (?:contact )?(?:address|numbers?|details|info|information)",
-            #"(?:here(?:['’]s| is| are)|this is|use) "# + own, #"(?:send|mail|ship|deliver|bring) (?:\w+ ){1,4}here"#,
-            #"(?:my|our) (?:new|updated) (?:\w+ ){0,2}(?:address|numbers?|phone|cell|mobile|fax|extension|contact|card)"#,
-            own + " (?:has|have) changed", "update your (?:records|contacts|address book)"
-        ].joined(separator: "|")
-        let word = "(?:地址|電話|电话|手機|手机|分機|分机|聯絡|聯繫|联络|联系|名片)"
-        let chinese = [
-            word + "[^。！？]{0,20}(?:如下|以下|下列|下方|下面|見下|见下|簽名|签名)",
-            "(?:以下|下列|下方|下面|新的?|更新|(?:這是|这是|附上)我?們?们?的?)[^。！？]{0,8}" + word,
-            "簽名檔|签名档", "[寄送]到我?[們们]?的?公司"
-        ].joined(separator: "|")
-        return try? NSRegularExpression(pattern: #"\b(?:"# + english + #")\b|"# + chinese, options: [.caseInsensitive])
+            #"(?:here(?:['’]s| is| are)|this is|use) \#(own)"#, #"(?:send|mail|ship|deliver|bring) (?:\w+ ){1,4}here"#,
+            #"(?:my|our) (?:new|updated) (?:[\w-]+ ){0,2}(?:e-?mail|contact|card|\#(noun))"#,
+            "(?:a|the) new (?:(?:phone|cell|mobile|direct|office|mailing|street|e-?mail) )?(?:address|number)",
+            #"\#(own) (?:has|have) changed"#, "change of address(?! (?:form|request))", "(?:we(?: have|['’]ve)|(?:my|our) offices? (?:has|have)) moved(?: to|(?! ))",
+            "update your (?:records|contacts|address book)", "(?:to|at|is|are)$"
+        ]
+        return try? NSRegularExpression(pattern: #"\b(?:\#(phrases.joined(separator: "|")))\b"#, options: [.caseInsensitive])
+    }()
+
+    /// The same in Chinese, asked of the message without its spaces: a word in bold reads as one with a
+    /// space on each side. "新年快樂，有事請打電話給我。" gives no new number, and nor does "附上報價單，請聯絡我。"
+    private static let chinesePointingPattern: NSRegularExpression? = {
+        let detail = "地址|新址|電話|电话|手機|手机|分機|分机|名片", contact = "[聯联連连][絡络繫系]"
+        let phrases = [
+            "(?:\(detail)|\(contact))[^。！？]{0,20}(?:如下|以下|下列|下方|下面|見下|见下|簽名|签名)",
+            "(?:以下|下列|下方|下面)[^。！？]{0,8}(?:\(detail)|\(contact))",
+            "(?:新(?!年)|更新|(?:這是|这是|附上)我?們?们?的?)[^。！？]{0,8}(?:\(detail)|\(contact)(?:方式|資訊|资讯|資料|资料|人))",
+            "簽名檔|签名档", "[寄送][到至回]我?[們们]?本?的?公司"
+        ]
+        return try? NSRegularExpression(pattern: phrases.joined(separator: "|"))
     }()
 }
