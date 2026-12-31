@@ -15,6 +15,9 @@ enum HTMLCleanupFallback {
         /// The mode that produced `html`; nil when every attempt wiped the
         /// content and the original HTML was returned.
         let appliedMode: HTMLQuoteRemover.RemovalMode?
+        /// Whether a firm's template was taken from `html` (`FirmTemplateSignature`): no pass over
+        /// its text looks for a signature then.
+        let tookFirmTemplate: Bool
     }
 
     /// - Parameter sender: who sent the message, handed to every mode's cleanup.
@@ -34,17 +37,20 @@ enum HTMLCleanupFallback {
             // So a mode the sender emptied is asked again without one before it is given up.
             let senders = sender.isUnknown || mode != .quotedAndSignatures ? [sender] : [sender, SignatureSender.unknown]
             for sender in senders {
-                let cleaned = HTMLQuoteRemover.removeQuotes(from: html, mode: mode, sender: sender) ?? html
+                var tookFirmTemplate = false
+                let cleaned = HTMLQuoteRemover.removeQuotes(
+                    from: html, mode: mode, sender: sender, onFirmTemplate: { tookFirmTemplate = true }
+                ) ?? html
                 if rejectedOutputs.contains(where: { $0.utf8.elementsEqual(cleaned.utf8) }) {
                     continue
                 }
                 if HTMLMeaningfulContentChecker.hasMeaningfulContent(cleaned) {
-                    return Result(html: cleaned, appliedMode: mode)
+                    return Result(html: cleaned, appliedMode: mode, tookFirmTemplate: tookFirmTemplate)
                 }
                 rejectedOutputs.append(cleaned)
             }
         }
 
-        return Result(html: html, appliedMode: nil)
+        return Result(html: html, appliedMode: nil, tookFirmTemplate: false)
     }
 }

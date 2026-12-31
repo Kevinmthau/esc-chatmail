@@ -615,7 +615,7 @@ enum PlainTextSignatureRemover {
     /// A disclaimer worded unlike every hard indicator still ends the message
     /// (`LegalDisclaimerPolicy`). It goes first, so a contact signature it followed is
     /// the tail the passes after it look at.
-    private static func withoutTrailingLegalDisclaimer(_ text: String) -> String {
+    static func withoutTrailingLegalDisclaimer(_ text: String) -> String {
         let lines = text.components(separatedBy: "\n")
         guard let start = LegalDisclaimerPolicy.trailingDisclaimerStartLine(in: lines) else { return text }
         return lines[..<start].joined(separator: "\n")

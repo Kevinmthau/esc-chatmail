@@ -1251,6 +1251,22 @@
       "senderEmail": "jane@acme.example.com",
       "inputHTML": "<div>Sure, here is how to reach us</div><div>jane@acme.example.com</div><div>415-555-0100 (cell)</div><div>212-555-0199 (office)</div>",
       "expected": "Sure, here is how to reach us jane@acme.example.com 415-555-0100 (cell) 212-555-0199 (office)"
+    },
+    {
+      "id": "html_bank_template_with_mail_code_and_no_sign_off_removed",
+      "notes": "A bank's Outlook template with no sign-off above it (reported 2026-12-30, names and numbers changed). Revert-check: FirmTemplateSignature.",
+      "senderName": "Palmer, Jeffrey",
+      "senderEmail": "jeffrey.palmer@example.com",
+      "inputHTML": "<div class=\"WordSection1\"><p class=\"MsoNormal\">Hi Kevin,</p><p class=\"MsoNormal\">Happy New Year!</p><p class=\"MsoNormal\">&nbsp;</p><p class=\"MsoNormal\">Jeff Palmer, CFA</p><p class=\"MsoNormal\">Senior Vice President</p><p class=\"MsoNormal\">Private Client Manager</p><p class=\"MsoNormal\">&nbsp;</p><p class=\"MsoNormal\">Bank of Example Private Bank</p><p class=\"MsoNormal\">One Example Park, Floor 47</p><p class=\"MsoNormal\">New York, NY 10036</p><p class=\"MsoNormal\">T: 212-555-0127 | M: 917.555.0177 | F: 704.555.0165</p><p class=\"MsoNormal\">jeffrey.palmer@example.com</p><p class=\"MsoNormal\">&nbsp;</p><p class=\"MsoNormal\">Office of Supervisory Jurisdiction</p><p class=\"MsoNormal\">Example Lynch, Pierce, Rowe &amp; Smith Incorporated</p><p class=\"MsoNormal\">NY5-529-04-10, 300 Example Road, Melville, NY 11747</p><p class=\"MsoNormal\">T: 212-555-0176</p></div>",
+      "expected": "Hi Kevin,\n\nHappy New Year!"
+    },
+    {
+      "id": "html_template_with_name_in_two_scripts_over_dashes_removed",
+      "notes": "An Outlook template with the sender's name in two scripts over a line of dashes, and its logo, with no sign-off above it (reported 2026-12-30, names and numbers changed). Revert-check: FirmTemplateSignature.",
+      "senderName": "Sandy1 Lin(林小明_Example)",
+      "senderEmail": "sandy1_lin@example.com",
+      "inputHTML": "<div class=\"WordSection1\"><p class=\"MsoNormal\">Hi Kevin,</p><p class=\"MsoNormal\">Happy New Year to you too.</p><p class=\"MsoNormal\">&nbsp;</p><p class=\"MsoNormal\"><a href=\"https://www.example.com/\"><img src=\"cid:image001\" width=\"90\" height=\"30\"></a></p><p class=\"MsoNormal\">林小明 | Sandy Lin</p><p class=\"MsoNormal\">----------------------------------------------</p><p class=\"MsoNormal\">Tel: +886.2.5555.9001 EXT:35002</p><p class=\"MsoNormal\">DID: +886.2.5555.5002</p><p class=\"MsoNormal\">Taiwan M: +886.955.555.002</p><p class=\"MsoNormal\">5F, No. 76, Example St.,Beitou District, Taipei City, Taiwan 112</p><p class=\"MsoNormal\">台北巿北投區範例街76號</p><p class=\"MsoNormal\">www.example.com</p></div>",
+      "expected": "Hi Kevin,\n\nHappy New Year to you too."
     }
   ],
   "rawSourceHTMLRecoveryCases": [

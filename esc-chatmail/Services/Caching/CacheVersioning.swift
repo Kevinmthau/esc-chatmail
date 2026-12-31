@@ -115,7 +115,9 @@ enum CacheVersioning {
     /// contact row, and a firm's row between a sign-off and the sender's own address goes with the
     /// contacts: a bank's signature stayed whole on those two rows. The quote is cut at Outlook on
     /// the web's reply header where that comes first (`EmailDOMQuoteRemover.firstOutlookReplyHeader`).
-    static let chatPreviewDerivationVersion = "2026-12-23-signature-sender-v1"
+    /// 2026-12-30: two firms' Outlook templates are taken whole, a bank's and one with the sender's
+    /// name in two scripts, which stayed whole with no sign-off above them (`FirmTemplateSignature`).
+    static let chatPreviewDerivationVersion = "2026-12-30-firm-template-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -190,7 +192,9 @@ enum CacheVersioning {
     /// firm's row between a sign-off and the sender's own address goes. Quoted history is cut at
     /// Outlook on the web's reply header where that comes first. The preview snapshot's version
     /// needs no bump: its key holds a digest of the HTML it drew.
-    static let richContentVerdictEpoch: Int16 = 22
+    /// 23: two firms' templates leave the cleaned HTML, where the whole signature had counted toward
+    /// the verdict (`FirmTemplateSignature`).
+    static let richContentVerdictEpoch: Int16 = 23
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

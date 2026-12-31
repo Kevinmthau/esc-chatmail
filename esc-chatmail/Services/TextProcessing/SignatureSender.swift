@@ -16,7 +16,7 @@ import Foundation
 /// derives as it did before this type existed.
 ///
 /// What is stored is the evidence, not the header's spelling: two headers that give the same
-/// name words and the same address are the same sender, which is what the caches keyed on
+/// names and the same address are the same sender, which is what the caches keyed on
 /// `cacheKeyComponent` and `RichContentVerdictInputs`' equality need. `Message` and the
 /// bubble's request therefore build equal values for the same row although one trims the
 /// address and the other does not.
@@ -26,22 +26,41 @@ struct SignatureSender: Sendable, Hashable {
     /// the header gives no name evidence (see `nameEvidence(from:)`).
     let nameTokens: [String]
 
+    /// The names the header writes in brackets beside the name, in another script: "林小明" for
+    /// "Sandy Lin(林小明_Example)". Empty where the header gives no name evidence. Evidence for
+    /// `isNameInTwoScripts` alone.
+    let namesInOtherScripts: Set<String>
+
     /// The header's address, trimmed and lowercased, or nil where there is none to compare:
     /// blank, not holding exactly one "@", or longer than an address can be.
     let address: String?
 
+    /// Whether `FirmTemplateSignature` is asked about this sender's mail: false only in the copy that
+    /// `withoutFirmTemplates` makes for the length of one derivation, so no cache key needs it.
+    private(set) var hasFirmTemplates = true
+
+    /// This sender for the passes' own answer about a message that ends in a firm's template.
+    var withoutFirmTemplates: SignatureSender {
+        var copy = self
+        copy.hasFirmTemplates = false
+        return copy
+    }
+
     /// No evidence: the user's own mail, text typed in a composer, a string with no message
     /// behind it. Every decision is then made by markers and line shape alone.
-    static let unknown = SignatureSender(nameTokens: [], address: nil)
+    static let unknown = SignatureSender(nameTokens: [], namesInOtherScripts: [], address: nil)
 
-    private init(nameTokens: [String], address: String?) {
+    private init(nameTokens: [String], namesInOtherScripts: Set<String>, address: String?) {
         self.nameTokens = nameTokens
+        self.namesInOtherScripts = namesInOtherScripts
         self.address = address
     }
 
     init(displayName: String?, address: String?) {
+        let nameTokens = Self.nameEvidence(from: displayName)
         self.init(
-            nameTokens: Self.nameEvidence(from: displayName),
+            nameTokens: nameTokens,
+            namesInOtherScripts: nameTokens.isEmpty ? [] : Self.namesInOtherScripts(in: displayName ?? ""),
             address: Self.addressEvidence(from: address)
         )
     }
@@ -64,8 +83,9 @@ struct SignatureSender: Sendable, Hashable {
     /// the text, so no key holds a name or an address.
     var cacheKeyComponent: String {
         guard !isUnknown else { return "unknown" }
-        // Each token is written with its length, so no two senders share a canonical form.
-        let canonical = nameTokens.map { "\($0.utf8.count):\($0)" }.joined() + "|" + (address ?? "")
+        // Each word is written with its length, so no two senders share a canonical form.
+        func written(_ words: [String]) -> String { words.map { "\($0.utf8.count):\($0)" }.joined() + "|" }
+        let canonical = written(nameTokens) + written(namesInOtherScripts.sorted()) + (address ?? "")
         return SHA256.hash(data: Data(canonical.utf8))
             .prefix(8)
             .map { String(format: "%02x", $0) }
@@ -314,6 +334,53 @@ struct SignatureSender: Sendable, Hashable {
         }
         return matched == nameTokens.count && others <= Self.maximumMiddleTokenCount
     }
+
+    // MARK: - Name in a firm's template
+
+    /// Whether `text` is the sender's name as a firm's template prints it, and nothing else: the
+    /// header's, or its first name shortened ("Jeff Palmer, CFA" from "Palmer, Jeffrey") or without
+    /// the number a directory adds ("Sandy Lin" from "Sandy1 Lin").
+    ///
+    /// For `FirmTemplateSignature` alone, which asks for the rest of the template with it. By itself
+    /// it is no evidence: a relative and a namesake are called so too, and every pass that asks for
+    /// the sender's name asks `isOwnNameRow(_:)`.
+    func isTemplateName(_ text: String) -> Bool {
+        guard let first = nameTokens.first, text.utf16.count <= Self.maximumNameLength,
+              let name = text.range(of: Self.templateNamePattern, options: .regularExpression) else { return false }
+        let words = Self.nameTokens(in: String(text[name]))
+        guard let own = words.first, words.dropFirst().elementsEqual(nameTokens.dropFirst()) else { return false }
+        return own == first.trimmingCharacters(in: .decimalDigits) ||
+            (own.count >= 3 && first.count >= own.count + 2 && first.hasPrefix(own) && first.allSatisfy(\.isLetter))
+    }
+
+    /// Whether `text` is the sender's name in two scripts, one on each side of a bar: "林小明 | Sandy
+    /// Lin". The header has to hold both, or a form's label ("Guest | Jane Smith") reads the same.
+    func isNameInTwoScripts(_ text: String) -> Bool {
+        let sides = text.split(whereSeparator: { $0 == "|" || $0 == "\u{FF5C}" }).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard sides.count == 2 else { return false }
+        return (namesInOtherScripts.contains(sides[0]) && isTemplateName(sides[1])) ||
+            (isTemplateName(sides[0]) && namesInOtherScripts.contains(sides[1]))
+    }
+
+    /// The name before the credentials a template prints after it. A comma, a figure or any other
+    /// mark in the row leaves no match: "Jane Smith, Declined" says more than the name.
+    private static let templateNamePattern =
+        #"^[\p{L}\p{M}.'’ -]+(?=(?:, ?(?:CFA|CFP|CPA|CAIA|CIMA|CPWA|CRPC|ChFC|CLU|JD|MBA|PhD)[®™]?)*$)"#
+
+    private static func namesInOtherScripts(in displayName: String) -> Set<String> {
+        guard displayName.utf16.count <= maximumRowUTF16Count, let bracketedPattern, let otherScriptPattern else { return [] }
+        let whole = displayName as NSString
+        return Set(bracketedPattern.matches(in: displayName, range: NSRange(location: 0, length: whole.length)).flatMap { part in
+            otherScriptPattern.matches(in: displayName, range: part.range).map { whole.substring(with: $0.range) }
+        })
+    }
+
+    private static let bracketedPattern = try? NSRegularExpression(pattern: #"[(\[][^()\[\]]*[)\]]"#)
+
+    /// A word of two letters or more, none of them Latin.
+    private static let otherScriptPattern = try? NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{M}\p{N}])[\p{L}\p{M}--\p{Latin}]{2,}(?![\p{L}\p{M}\p{N}])"#
+    )
 
     // MARK: - Address
 
