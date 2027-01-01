@@ -21,7 +21,9 @@ import Foundation
 ///   phones, the sender's own address among them. Its mark is the bank's code for an office before
 ///   that office's address: "NY5-529-04-10, 300 Example Road, Melville, NY 11747".
 /// - **In two scripts**: "林小明 | Sandy Lin", both names the From header's, over a line of dashes,
-///   then contact rows alone. The two names and the dashes are its mark.
+///   then contact rows alone. The two names and the dashes are its mark. Its people fill the rows
+///   in differently, and each way is named below: the address on one row or as a road over its
+///   district, the country's code with a "+" or none (second report, 2027-01-01, build 866).
 ///
 /// To take another template, add it here with a mark of its own. Never drop a mark, and never let a
 /// row through that no pattern below names.
@@ -43,7 +45,7 @@ enum FirmTemplateSignature {
     }
 
     private enum Kind {
-        case title, firm, building, city, mailCodeAddress, address, phone, site, ownAddress, dashes
+        case title, firm, building, city, mailCodeAddress, address, street, district, phone, site, ownAddress, dashes
     }
 
     /// The most rows a template holds below the name; the longer of the two reported has 11.
@@ -78,9 +80,10 @@ enum FirmTemplateSignature {
                       let message = above(index), let isUnderSignOff = signsUnderSignOff(message, sender: sender) else { return nil }
                 return Match(nameRow: index, firstRow: isUnderSignOff ? first : index, hasLogoAbove: hasLogoAbove)
             }
-            // A template's city stands under its building, so a city under anything else was typed.
+            // A template's city stands under its building, and its district under its street, so either
+            // under anything else was typed, and so was a building or a street over anything else.
             guard below.count < maximumRowCount, let kind = kind(of: text, linkTargets: line.linkTargets, sender: sender),
-                  (kind == .building) == (below.last?.kind == .city) else { return nil }
+                  (kind == .building) == (below.last?.kind == .city), (kind == .street) == (below.last?.kind == .district) else { return nil }
             below.append((index, kind))
         }
         return nil
@@ -172,9 +175,9 @@ enum FirmTemplateSignature {
     private static func template(headedBy name: String, sender: SignatureSender, kinds: [Kind]) -> Bool? {
         switch kinds.first {
         case .title where kinds.contains(.mailCodeAddress) && kinds.contains(.ownAddress) && kinds.contains(.phone) &&
-            kinds.allSatisfy({ ![.dashes, .site, .address].contains($0) }):
+            kinds.allSatisfy({ [.title, .firm, .building, .city, .mailCodeAddress, .phone, .ownAddress].contains($0) }):
             return sender.isTemplateName(name) ? false : nil
-        case .dashes where kinds.dropFirst().allSatisfy({ [.phone, .address, .site, .ownAddress].contains($0) }) &&
+        case .dashes where kinds.dropFirst().allSatisfy({ [.phone, .address, .street, .district, .site, .ownAddress].contains($0) }) &&
             kinds.count(where: { $0 == .phone }) >= 2 && kinds.count(where: { $0 == .site }) <= 1:
             return sender.isNameInTwoScripts(name) ? true : nil
         default:
@@ -257,6 +260,8 @@ enum FirmTemplateSignature {
         if matches(buildingPattern, text) { return .building }
         // Word puts a house number between Chinese words in a span of its own, which reads as a space.
         if matches(taiwanAddressPattern, text) || matches(chineseAddressPattern, text.filter { $0 != " " }) { return .address }
+        if matches(taiwanStreetPattern, text) { return .street }
+        if matches(taiwanDistrictPattern, text) { return .district }
         if matches(firmPattern, text) { return .firm }
         return matches(titlePattern, text) ? .title : nil
     }
@@ -280,9 +285,13 @@ enum FirmTemplateSignature {
     /// Up to four numbers, each under a label: "T: 212-555-0127 | M: 917.555.0177", "Tel:
     /// +886.2.5555.9001 EXT:35002", "DID: +886.2.5555.5002", "Taiwan M: +886.955.555.002". A number
     /// with no label, or one under a label neither template prints ("Cell:", "C:"), is the message.
+    ///
+    /// The country's code may stand with no "+" where a mark parts it from the area's, which is then
+    /// as short as the one digit it is in Taipei, and "(MVPN)", the firm's own mobile network, may
+    /// follow the number: "T: 886.2.5555.9001 EXT:35002 (MVPN)" (reported 2027-01-01, build 866).
     private static let phonePattern: NSRegularExpression? = {
         let label = "(?:Tel|Fax|DID|(?:(?:Taiwan|China|Hong Kong|Japan|Korea|Singapore|US|UK) )?[TMF])"
-        let number = #"(?:\+\d{1,3}[ .-]?)?\(?\d{1,4}\)?(?:[ .-]\d{2,4}){2,4}(?: ?(?:x|ext\.?) ?:? ?\d{1,6})?"#
+        let number = #"(?:\+\d{1,3}[ .-]?|\d{1,3}[ .-])?\(?\d{1,4}\)?(?:[ .-]\d{2,4}){2,4}(?: ?(?:x|ext\.?) ?:? ?\d{1,6})?(?: ?\(MVPN\))?"#
         let labelled = label + #" ?[:.] ?"# + number
         return try? NSRegularExpression(
             pattern: "^" + labelled + "(?: ?[|•·] ?" + labelled + "){0,3}$", options: [.caseInsensitive]
@@ -322,6 +331,23 @@ enum FirmTemplateSignature {
     private static let taiwanAddressPattern = try? NSRegularExpression(
         pattern: #"^(?:\d{1,3}F(?:-\d{1,2})?\.?, ?)?No\. ?\d{1,4}(?:-\d{1,3})?, ?[^,]{2,60}(?:, ?[^,]{2,40}){1,4}, ?Taiwan(?: \d{3,6})?$"#
     )
+
+    /// The same address on two rows, as another of the firm's people writes it (reported 2027-01-01,
+    /// build 866): "No. 76, Example St.," over "Beitou District, Taipei City 112". Each is a row only
+    /// with the other (`match`): a house number and a road with no city under them are as often an
+    /// order's line, and a district by itself is where someone will be.
+    private static let taiwanStreetPattern = try? NSRegularExpression(
+        pattern: #"^(?:\d{1,3}F(?:-\d{1,2})?\.?, ?)?No\. ?\d{1,4}(?:-\d{1,3})?, ?\p{Lu}[^,]{1,40} (?:St|Rd|Blvd|Ave|Ln)\.?,?$"#
+    )
+
+    /// A district and its city, each of up to three words that open with a capital, then the postal
+    /// code, the country, both or neither.
+    private static let taiwanDistrictPattern: NSRegularExpression? = {
+        let name = #"\p{Lu}[\p{L}'’-]{1,20}(?: \p{Lu}[\p{L}'’-]{1,20}){0,2}"#
+        return try? NSRegularExpression(
+            pattern: "^" + name + #" (?:District|Dist\.), ?"# + name + #" City(?: \d{3,6})?(?:, ?Taiwan(?: \d{3,6})?)?$"#
+        )
+    }()
 
     /// City, district, street and house number, with a floor or none, asked of the row without its
     /// spaces: "台北市北投區範例街76號". 號 after a figure alone is as often a day of the month or an

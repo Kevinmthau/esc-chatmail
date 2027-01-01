@@ -117,7 +117,10 @@ enum CacheVersioning {
     /// the web's reply header where that comes first (`EmailDOMQuoteRemover.firstOutlookReplyHeader`).
     /// 2026-12-30: two firms' Outlook templates are taken whole, a bank's and one with the sender's
     /// name in two scripts, which stayed whole with no sign-off above them (`FirmTemplateSignature`).
-    static let chatPreviewDerivationVersion = "2026-12-30-firm-template-v1"
+    /// 2027-01-01: the template in two scripts is taken as another of the firm's people fills it in,
+    /// with the country's code written without its "+", "(MVPN)" after the extension and the address
+    /// as a road over its district. Three rows no pattern named left the whole block in a reply.
+    static let chatPreviewDerivationVersion = "2027-01-01-firm-template-rows-v1"
 
     /// Epoch of persisted rich-content verdicts (`RichContentVerdict.storedValue`,
     /// `Message.richContentVerdict`). Bump whenever `RichContentVerdictResolver`
@@ -194,7 +197,9 @@ enum CacheVersioning {
     /// needs no bump: its key holds a digest of the HTML it drew.
     /// 23: two firms' templates leave the cleaned HTML, where the whole signature had counted toward
     /// the verdict (`FirmTemplateSignature`).
-    static let richContentVerdictEpoch: Int16 = 23
+    /// 24: the template in two scripts leaves the cleaned HTML as another of the firm's people fills
+    /// it in too, a road over its district among its rows, and its logo with it.
+    static let richContentVerdictEpoch: Int16 = 24
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the
