@@ -269,9 +269,10 @@ final class FirmTemplateSignatureTests: XCTestCase {
     /// Revert-check: `kind(of:linkTargets:sender:)` answering a title for a row it does not know, a second
     /// site in the one template and any in the other, and each pattern of a row without its `^` or its `$`.
     /// For the road and the district: either taken without the other in `match`; `taiwanStreetPattern`
-    /// taking any words after the house number, or read without regard to case; `taiwanDistrictPattern`
-    /// taking any words before the district, or the district or its city alone; and `phonePattern` taking
-    /// any word in brackets after a number, or "MVPN" without them.
+    /// taking any words after the house number, a road that opens with no capital, or read without regard
+    /// to case; `taiwanDistrictPattern` taking any words before the district, or the district or its city
+    /// alone; and `phonePattern` taking any word in brackets after a number, "MVPN" without them, a
+    /// country's code of one or two digits with no "+", or one of three with no mark after it.
     func testTypedRowAnywhereInATemplate_leavesTheBlock() {
         let typed = [
             "Not attending", "Vegetarian meal", "Plus one: Bob Jones", "Moved to Monday morning", "Closed Monday", "Approved",
@@ -284,7 +285,9 @@ final class FirmTemplateSignatureTests: XCTestCase {
             "C: 917-555-0199", "www.example.org", "One Example Plaza, Suite 400", "CA12-4821-10, 12 Elm Street, Sonoma, CA 95476",
             "Encl. Operating Agreement for Harbor View LLC", "Approved for Harbor View LLC", "P.S. Ask for Ann Lee of Example Bank",
             // A road with no district under it, a district with no road over it, and a number with a note of its own.
-            "No. 12, Example Rd.,", "Xinyi District, Taipei City 110", "T: 886.2.5555.9001 (home)", "M: 886.955.55.5002 MVPN"
+            "No. 12, Example Rd.,", "Xinyi District, Taipei City 110", "T: 886.2.5555.9001 (home)", "M: 886.955.55.5002 MVPN",
+            // Under a label, two dates with an hour, hours, and figures that are no number; and a country's code run into the area's.
+            "M: 4.1.2027 14.00", "M: 12.5.2027 14.00", "M: 9-5 10-12", "T: 1 2 34 56", "T: 88625.5555.9001 EXT:35002 (MVPN)"
         ]
         for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei), (Self.sandy, Self.taipeiOnTwoRows)] {
             XCTAssertEqual(match(["See you then."] + template, sender)?.firstRow, 1)
@@ -304,10 +307,12 @@ final class FirmTemplateSignatureTests: XCTestCase {
             }
         }
         // Where a road stands over its district, each has to be one: a line that only opens as a road does,
-        // or only closes as a district does, is the author's.
+        // or only closes as a district does, is the author's. Each rule of the two is broken once by itself:
+        // the road's word, its capital, and the city after the district.
         for (position, typed) in [
-            (4, "No. 5, bring your passport to"), (4, "No. 76, example st.,"), (4, "Gate 2, No. 76, Example St.,"),
-            (5, "Meet us in Beitou District, Taipei City"), (5, "Beitou District on Friday"), (5, "Taipei City 112")
+            (4, "No. 5, bring your passport to"), (4, "No. 5, Bring your passport"), (4, "No. 76, example st.,"), (4, "No. 76, example St.,"),
+            (4, "Gate 2, No. 76, Example St.,"), (5, "Meet us in Beitou District, Taipei City"), (5, "Beitou District on Friday"),
+            (5, "Beitou District"), (5, "Taipei City 112")
         ] {
             var rows = Self.taipeiOnTwoRows
             rows[position] = typed
@@ -406,11 +411,14 @@ final class FirmTemplateSignatureTests: XCTestCase {
 
     /// The rows stay where the message points at them, however its lines are wrapped and whatever closes
     /// it, where another person's record stands above, and where nothing does. An ordinary line that
-    /// shares a word with those keeps nothing.
+    /// shares a word with those keeps nothing, and neither does a road or a district that ends the
+    /// message: each is a row only with the other, and there it is where someone will be.
     ///
     /// Revert-check: each test of `signsUnderSignOff` and `isContactRow`, each line of the message asked by
     /// its last 320 characters, and for the first of the last two `visibleLines(above:in:)` answering the
-    /// lines that `signatureLines` holds.
+    /// lines that `signatureLines` holds. For the road and the district that end a message: `isContactRow`
+    /// answering for those two kinds as it does for a phone's. For the colleague's number with no "+":
+    /// `phonePattern` asking for the "+" before the country's code.
     func testMessageThatKeepsTheRowsBelowIt_leavesTheBlock() {
         func unchanged(_ count: Int) -> String { String(repeating: "The fee schedule has not changed. ", count: count) }
         for above in [
@@ -429,6 +437,8 @@ final class FirmTemplateSignatureTests: XCTestCase {
             ["The new signatory:"], ["樣品請寄到以下地址。", "謝謝！"], ["我的聯絡方式請見下方。"], ["我的連絡方式如下。"], ["樣品請寄至 公司 ，謝謝。"],
             ["這是我的新電話。"], ["請參考簽名檔。"], ["即日起新的聯絡窗口為林小明，請惠存。"], ["這是我的聯絡信箱，請惠存。"], ["新年後我們的地址會更改，請更新。"],
             ["Bob Jones", "Director", "bob@example.com"], ["王大文 | David Wang", "Tel: +886.2.5555.9002", "DID: +886.2.5555.5003"],
+            // A colleague's number as the second report's people write it is another person's row as well.
+            ["王大文 | David Wang", "T: 886.2.5555.9002 EXT:35003 (MVPN)"],
             ["Hi Kevin,", "[cid:image002.png@01DC7A5D.2F3B4C10] My number has changed."], ["\u{200E}"], ["", ""], []
         ] {
             XCTAssertNil(match(above + Self.bank, Self.jeffrey), "\(above)")
@@ -443,6 +453,23 @@ final class FirmTemplateSignatureTests: XCTestCase {
             ["Her title is still", "Managing Director"], ["The buyer is still", "Example Bank"], ["See you then.", Self.dashes], [unchanged(400)]
         ] {
             XCTAssertNotNil(match(above + Self.bank, Self.jeffrey), "\(above)")
+        }
+        // A road or a district that ends the message, or the one over the other: under it the block goes,
+        // as it did before either was a row of the one template.
+        for above in [
+            ["I will be at the show all day on Friday. You will find me in", "Xinyi District, Taipei City"],
+            ["The dinner on Friday is in", "Financial District, New York City"], ["The driver will wait for you in front of", "No. 12, Zhongshan Rd."],
+            ["The dinner on Friday is at", "No. 12, Zhongshan Rd.,", "Xinyi District, Taipei City 110"]
+        ] {
+            XCTAssertNotNil(match(above + Self.bank, Self.jeffrey), "\(above)")
+            XCTAssertNotNil(match(above + Self.taipei, Self.sandy), "\(above)")
+            XCTAssertNotNil(match(above + Self.taipeiOnTwoRows, Self.sandy), "\(above)")
+        }
+        let place = ["Hi Kevin,", "I will be at the show all day on Friday.", "Xinyi District, Taipei City", ""]
+        for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei), (Self.sandy, Self.taipeiOnTwoRows)] {
+            let kept = Derived("Hi Kevin, I will be at the show all day on Friday. Xinyi District, Taipei City")
+            XCTAssertEqual(derived(html(place + template), sender, isHTML: true), kept)
+            XCTAssertEqual(derived((place + template).joined(separator: "\n"), sender, isHTML: false), kept)
         }
         // Text outside any paragraph, above the rows and below them.
         let rows = Self.bank.map { "<div>\($0.isEmpty ? "<br>" : $0)</div>" }.joined()

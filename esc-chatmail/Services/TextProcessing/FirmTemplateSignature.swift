@@ -222,9 +222,17 @@ enum FirmTemplateSignature {
     /// Whether the message's last line is a contact row, by these patterns or by the passes' own test.
     /// A line that is a link to a page is none: it is what the author is sending. That test reads a run
     /// of spaces once for each place in it, so it is asked only of what may be a row, with single spaces.
+    ///
+    /// A road and a district are rows of the one template, each only with the other (`match`), and above
+    /// a block neither is asked as one: "Xinyi District, Taipei City" as a message's last line is where
+    /// the author will be. Read as another person's row it kept the whole block under it, which went
+    /// before either was a kind (code review of PR 776), so the passes' own test answers for both, as it
+    /// did then.
     private static func isContactRow(_ line: String, sender: SignatureSender) -> Bool {
         guard let text = rowText(line) else { return false }
-        if let kind = kind(of: text, linkTargets: [], sender: sender) { return ![.title, .firm, .dashes].contains(kind) }
+        if let kind = kind(of: text, linkTargets: [], sender: sender), ![.street, .district].contains(kind) {
+            return ![.title, .firm, .dashes].contains(kind)
+        }
         return !matches(pagePattern, text) && EmailDOMQuoteRemover.isTrailingSignatureContactLine(text)
     }
 
@@ -286,12 +294,15 @@ enum FirmTemplateSignature {
     /// +886.2.5555.9001 EXT:35002", "DID: +886.2.5555.5002", "Taiwan M: +886.955.555.002". A number
     /// with no label, or one under a label neither template prints ("Cell:", "C:"), is the message.
     ///
-    /// The country's code may stand with no "+" where a mark parts it from the area's, which is then
-    /// as short as the one digit it is in Taipei, and "(MVPN)", the firm's own mobile network, may
-    /// follow the number: "T: 886.2.5555.9001 EXT:35002 (MVPN)" (reported 2027-01-01, build 866).
+    /// A country's code of three digits may stand with no "+" where a mark parts it from the area's,
+    /// which is then as short as the one digit it is in Taipei, and "(MVPN)", the firm's own mobile
+    /// network, may follow the number: "T: 886.2.5555.9001 EXT:35002 (MVPN)" (reported 2027-01-01,
+    /// build 866). The code is the reported one's length and no shorter: one or two digits before a
+    /// single one are a date or an hour typed under a label ("M: 4.1.2027 14.00", "M: 9-5 10-12"), and
+    /// taken as a number such a row went with the block (code review of PR 776).
     private static let phonePattern: NSRegularExpression? = {
         let label = "(?:Tel|Fax|DID|(?:(?:Taiwan|China|Hong Kong|Japan|Korea|Singapore|US|UK) )?[TMF])"
-        let number = #"(?:\+\d{1,3}[ .-]?|\d{1,3}[ .-])?\(?\d{1,4}\)?(?:[ .-]\d{2,4}){2,4}(?: ?(?:x|ext\.?) ?:? ?\d{1,6})?(?: ?\(MVPN\))?"#
+        let number = #"(?:\+\d{1,3}[ .-]?|\d{3}[ .-])?\(?\d{1,4}\)?(?:[ .-]\d{2,4}){2,4}(?: ?(?:x|ext\.?) ?:? ?\d{1,6})?(?: ?\(MVPN\))?"#
         let labelled = label + #" ?[:.] ?"# + number
         return try? NSRegularExpression(
             pattern: "^" + labelled + "(?: ?[|•·] ?" + labelled + "){0,3}$", options: [.caseInsensitive]
