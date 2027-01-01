@@ -25,6 +25,13 @@ final class FirmTemplateSignatureTests: XCTestCase {
         "Taiwan M: +886.955.555.002", "5F, No. 76, Example St.,Beitou District, Taipei City, Taiwan 112",
         "台北巿北投區範例街76號", "www.example.com"
     ]
+    /// The same template as another of the firm's people fills it in (reported 2027-01-01, build 866;
+    /// names and numbers changed): the country's code with no "+", "(MVPN)" after the extension, and the
+    /// address on two rows with no country.
+    private static let taipeiOnTwoRows = [
+        "林小明 | Sandy Lin", dashes, "T: 886.2.5555.9001 EXT:35002 (MVPN)", "M: 886.955.55.5002",
+        "No. 76, Example St.,", "Beitou District, Taipei City 112", "台北巿北投區範例街76號", "www.example.com"
+    ]
     private static let disclaimer = "This message, and any attachments, is for the intended recipient(s) only, may contain "
         + "information that is privileged, confidential and/or proprietary. If you are not the intended recipient, please "
         + "delete this message."
@@ -32,9 +39,14 @@ final class FirmTemplateSignatureTests: XCTestCase {
     // MARK: - The two reports
 
     /// Revert-check: `EmailDOMQuoteRemover.firmTemplate` answering nil for the HTML, and
-    /// `FirmTemplateSignature.ending` for the text; and `firmPattern` without its small words.
+    /// `FirmTemplateSignature.ending` for the text; and `firmPattern` without its small words. For the
+    /// template on two address rows: `taiwanStreetPattern` or `taiwanDistrictPattern` answering nothing,
+    /// and `phonePattern` asking for the "+" before the country's code or refusing "(MVPN)".
     func testBothTemplates_inEveryLayout_endTheMessageAboveTheName() {
-        for (sender, template, last) in [(Self.jeffrey, Self.bank, "Happy New Year!"), (Self.sandy, Self.taipei, "Happy New Year to you too.")] {
+        for (sender, template, last) in [
+            (Self.jeffrey, Self.bank, "Happy New Year!"), (Self.sandy, Self.taipei, "Happy New Year to you too."),
+            (Self.sandy, Self.taipeiOnTwoRows, "Happy New Year to you too.")
+        ] {
             let rows = ["Hi Kevin,", last, ""] + template
             let escaped = template.map { $0.replacingOccurrences(of: "&", with: "&amp;") }.joined(separator: "<br>")
             let linked = html(rows)
@@ -70,7 +82,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
     /// Revert-check: `signsUnderSignOff` answering false where it answers true, `isSignOff` without "BR",
     /// and for the last the test for the logo's marker.
     func testTemplateUnderASignOff_keepsTheNameTheMessageIsSignedWith() {
-        for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
+        for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei), (Self.sandy, Self.taipeiOnTwoRows)] {
             for closing in ["Best regards,", "BR,"] {
                 let rows = ["The forms are attached.", closing, ""] + template
                 let kept = Derived("The forms are attached. \(closing) \(template[0])")
@@ -103,7 +115,7 @@ final class FirmTemplateSignatureTests: XCTestCase {
             (answers, "Yes, 10 AM > Should I bring the forms? Please do.")
         ] as [([String], String?)] {
             let message = kept ?? rows.filter { !$0.isEmpty }.joined(separator: " ")
-            for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
+            for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei), (Self.sandy, Self.taipeiOnTwoRows)] {
                 XCTAssertEqual(derived((rows + template).joined(separator: "\n"), sender, isHTML: false), Derived(message))
                 if kept == nil { XCTAssertEqual(derived(html(rows + template), sender, isHTML: true), Derived(message)) }
             }
@@ -194,6 +206,61 @@ final class FirmTemplateSignatureTests: XCTestCase {
         XCTAssertEqual(derived(oneBlock, Self.sandy, isHTML: true), Derived("Happy New Year to you too."))
     }
 
+    /// The message as it was reported (2027-01-01, build 866; names and numbers changed): a reply from
+    /// Outlook whose template is one paragraph of line breaks that opens with the firm's logo, under a
+    /// picture the author pasted and over Outlook's quoted header, with the same template below that.
+    /// The template goes with its logo, and the picture stays: it is what the message is about.
+    ///
+    /// Revert-check: `taiwanStreetPattern` or `taiwanDistrictPattern` answering nothing, and `phonePattern`
+    /// asking for the "+" before the country's code or refusing "(MVPN)"; each leaves the whole block.
+    func testReportedReply_templateInOneParagraphUnderAPicture_goesAndThePictureStays() throws {
+        let sender = SignatureSender(displayName: "Eric Chen(陳志明_Example)", address: "eric_chen@example.com")
+        func paragraph(_ content: String) -> String { "<p class=\"MsoNormal\"><span lang=\"EN-US\">\(content)<o:p></o:p></span></p>" }
+        let template = """
+            <p class="MsoNormal" style="mso-margin-top-alt:auto;mso-margin-bottom-alt:auto"><span lang="EN-US"><a href="http://www.example.com/">\
+            <span style="color:#171717;text-decoration:none"><img border="0" width="115" height="20" style="width:1.1979in;height:.2083in" \
+            id="Picture_x0020_1" src="cid:image001.png@01DC7A5D.2F3B4C10"></span></a></span><span lang="EN-US" style="font-size:9.0pt;color:#666666"><br>
+            </span><b><span lang="EN-US" style="font-size:8.0pt;color:#3C2814"><br>
+            </span></b><b><span style="font-size:9.0pt;color:#3C2814">陳志明</span></b><b><span style="font-size:9.0pt;color:#3C2814">
+            </span></b><b><span lang="EN-US" style="font-size:9.0pt;color:#548DD4">|&nbsp;
+            </span></b><b><span lang="EN-US" style="font-size:9.0pt;color:#3C2814">Eric Chen</span></b><b><span lang="EN-US" style="font-size:9.0pt;color:#548DD4">&nbsp;
+            </span></b><span lang="EN-US" style="font-size:9.0pt;color:#3B2515"><br>
+            </span><span lang="EN-US" style="font-size:9.0pt;color:#548DD4">\(Self.dashes)</span><span lang="EN-US" style="font-size:9.0pt;color:#3C2814"><br>
+            </span><span lang="EN-US" style="font-size:7.5pt;color:#3C2814">T: 886.2.5555.9001 EXT:35002 (MVPN)
+            <br>
+            M: 886.955.55.5002<br>
+            No. 76, Example St.,<br>
+            Beitou District, Taipei City 112<br>
+            </span><span style="font-size:7.5pt;color:#3C2814">台北巿北投區範例街</span><span lang="EN-US" style="font-size:7.5pt;color:#3C2814">76</span>\
+            <span style="font-size:7.5pt;color:#3C2814">號</span><span lang="EN-US" style="font-size:7.5pt;color:#3C2814"><br>
+            </span><u><span lang="EN-US" style="font-size:9.0pt;color:#548DD4"><a href="http://www.example.com">www.example.com</a></span></u>\
+            <span lang="EN-US" style="font-size:7.5pt;color:#3C2814"><o:p></o:p></span></p>
+            """
+        let header = "<div><div style=\"border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm\"><p class=\"MsoNormal\"><b><span lang=\"EN-US\">From:</span></b>"
+            + "<span lang=\"EN-US\"> Eric Chen(</span><span>陳志明</span><span lang=\"EN-US\">_Example) &lt;eric_chen@example.com&gt; <br><b>Sent:</b> Monday, December 28, 2026 9:05 AM<br>"
+            + "<b>To:</b> Kevin &lt;kevin@example.org&gt;<br><b>Subject:</b> RE: Weekly<o:p></o:p></span></p></div></div>"
+        let message = ["Hi Kevin,", "Both options end on the same day, as the three circles below show.", "I will update the plan by Tuesday Taipei time, thanks."]
+        let body = "<html><body lang=\"ZH-TW\"><div class=\"WordSection1\">" + message.map(paragraph).joined() + paragraph("&nbsp;")
+            + paragraph("<img border=\"0\" width=\"1117\" height=\"629\" id=\"_x0000_i1027\" src=\"cid:image002.png@01DC7A5D.2F3B4C10\">")
+            + "<div>" + paragraph("&nbsp;") + template + "</div>" + paragraph("&nbsp;") + header
+            + paragraph("&nbsp;") + paragraph("Here is the first draft.") + paragraph("&nbsp;") + template + "</div></body></html>"
+        XCTAssertEqual(derived(body, sender, isHTML: true), Derived(message.joined(separator: " ")))
+        let cleaned = try XCTUnwrap(EmailDOMQuoteRemover.removeQuotes(from: body, sender: sender))
+        XCTAssertTrue(cleaned.contains("cid:image002.png"))
+        XCTAssertFalse(cleaned.contains("cid:image001.png"))
+        XCTAssertFalse(cleaned.contains("Eric Chen"))
+
+        // The text part of the same message: a marker for each picture, and a link's target after its text.
+        let text = message + ["", "[cid:image002.png@01DC7A5D.2F3B4C10]", "", "[cid:image001.png@01DC7A5D.2F3B4C10]<http://www.example.com/>", "",
+                              "陳志明 |  Eric Chen", Self.dashes, "T: 886.2.5555.9001 EXT:35002 (MVPN)", "M: 886.955.55.5002", "No. 76, Example St.,",
+                              "Beitou District, Taipei City 112", "台北巿北投區範例街76號", "www.example.com<http://www.example.com>", "",
+                              "From: Eric Chen(陳志明_Example) <eric_chen@example.com>", "Sent: Monday, December 28, 2026 9:05 AM", "To: Kevin <kevin@example.org>",
+                              "Subject: RE: Weekly", "", "Here is the first draft."]
+        XCTAssertEqual(
+            derived(text.joined(separator: "\r\n"), sender, isHTML: false), Derived(message.joined(separator: " ") + " [cid:image002.png@01DC7A5D.2F3B4C10]")
+        )
+    }
+
     // MARK: - What makes a block a template
 
     /// Whatever is typed in a template, on a row of its own or beside a row of the template's, the block is
@@ -201,6 +268,11 @@ final class FirmTemplateSignatureTests: XCTestCase {
     ///
     /// Revert-check: `kind(of:linkTargets:sender:)` answering a title for a row it does not know, a second
     /// site in the one template and any in the other, and each pattern of a row without its `^` or its `$`.
+    /// For the road and the district: either taken without the other in `match`; `taiwanStreetPattern`
+    /// taking any words after the house number, a road that opens with no capital, or read without regard
+    /// to case; `taiwanDistrictPattern` taking any words before the district, or the district or its city
+    /// alone; and `phonePattern` taking any word in brackets after a number, "MVPN" without them, a
+    /// country's code of one or two digits with no "+", or one of three with no mark after it.
     func testTypedRowAnywhereInATemplate_leavesTheBlock() {
         let typed = [
             "Not attending", "Vegetarian meal", "Plus one: Bob Jones", "Moved to Monday morning", "Closed Monday", "Approved",
@@ -211,9 +283,13 @@ final class FirmTemplateSignatureTests: XCTestCase {
             "PO12-482-10-26, 12 Elm Street, Sonoma, CA 95476", "12 Oak Street", "Example Hall, Room 204", "Sonoma, CA 95476", "Kids Menu",
             "Appointment Cancelled", "Sales", "Treasurer", "M: Monday", "P.S. Bring ID", "Sent from my iPhone", Self.dashes,
             "C: 917-555-0199", "www.example.org", "One Example Plaza, Suite 400", "CA12-4821-10, 12 Elm Street, Sonoma, CA 95476",
-            "Encl. Operating Agreement for Harbor View LLC", "Approved for Harbor View LLC", "P.S. Ask for Ann Lee of Example Bank"
+            "Encl. Operating Agreement for Harbor View LLC", "Approved for Harbor View LLC", "P.S. Ask for Ann Lee of Example Bank",
+            // A road with no district under it, a district with no road over it, and a number with a note of its own.
+            "No. 12, Example Rd.,", "Xinyi District, Taipei City 110", "T: 886.2.5555.9001 (home)", "M: 886.955.55.5002 MVPN",
+            // Under a label, two dates with an hour, hours, and figures that are no number; and a country's code run into the area's.
+            "M: 4.1.2027 14.00", "M: 12.5.2027 14.00", "M: 9-5 10-12", "T: 1 2 34 56", "T: 88625.5555.9001 EXT:35002 (MVPN)"
         ]
-        for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei)] {
+        for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei), (Self.sandy, Self.taipeiOnTwoRows)] {
             XCTAssertEqual(match(["See you then."] + template, sender)?.firstRow, 1)
             for row in typed {
                 for position in 1...template.count {
@@ -230,10 +306,23 @@ final class FirmTemplateSignatureTests: XCTestCase {
                 }
             }
         }
+        // Where a road stands over its district, each has to be one: a line that only opens as a road does,
+        // or only closes as a district does, is the author's. Each rule of the two is broken once by itself:
+        // the road's word, its capital, and the city after the district.
+        for (position, typed) in [
+            (4, "No. 5, bring your passport to"), (4, "No. 5, Bring your passport"), (4, "No. 76, example st.,"), (4, "No. 76, example St.,"),
+            (4, "Gate 2, No. 76, Example St.,"), (5, "Meet us in Beitou District, Taipei City"), (5, "Beitou District on Friday"),
+            (5, "Beitou District"), (5, "Taipei City 112")
+        ] {
+            var rows = Self.taipeiOnTwoRows
+            rows[position] = typed
+            XCTAssertNil(match(["See you then."] + rows, Self.sandy), typed)
+        }
     }
 
     /// Revert-check: each condition of `template(headedBy:sender:kinds:)`, but for the one that refuses
-    /// dashes in the bank's, which the test above fails.
+    /// dashes in the bank's, which the test above fails; a street or a district among the kinds the bank's
+    /// takes; and the test in `match` that a street stands over a district and a district under a street.
     func testBlockThatLacksAMark_isNoTemplate() {
         func bank(without dropped: String...) -> [String] {
             ["See you then."] + Self.bank.filter { row in !dropped.contains(where: row.contains) }
@@ -257,6 +346,16 @@ final class FirmTemplateSignatureTests: XCTestCase {
         XCTAssertNil(match(["See you then.", "林小明 | Sandy Lin"] + sandys, Self.sandy))
         XCTAssertNil(match(["See you then.", "Sandy Lin"] + Self.taipei.dropFirst(), Self.sandy))
         XCTAssertNil(match(["See you then."] + Self.bank + [Self.taipei[5]], Self.jeffrey))
+
+        // The address on two rows is a row of the one template, and only as the pair.
+        func onTwoRows(without dropped: String...) -> [String] {
+            ["See you then."] + Self.taipeiOnTwoRows.filter { row in !dropped.contains(where: row.contains) }
+        }
+        XCTAssertNotNil(match(onTwoRows(without: "No. 76", "Beitou District", "www."), Self.sandy))
+        for dropped in ["No. 76", "Beitou District", "----", "T: ", "M: "] {
+            XCTAssertNil(match(onTwoRows(without: dropped), Self.sandy), dropped)
+        }
+        XCTAssertNil(match(["See you then."] + Self.bank + Self.taipeiOnTwoRows[4...5], Self.jeffrey))
     }
 
     /// Only the sender's own name heads a template. A relative's, a namesake's or a colleague's does
@@ -312,11 +411,14 @@ final class FirmTemplateSignatureTests: XCTestCase {
 
     /// The rows stay where the message points at them, however its lines are wrapped and whatever closes
     /// it, where another person's record stands above, and where nothing does. An ordinary line that
-    /// shares a word with those keeps nothing.
+    /// shares a word with those keeps nothing, and neither does a road or a district that ends the
+    /// message: each is a row only with the other, and there it is where someone will be.
     ///
     /// Revert-check: each test of `signsUnderSignOff` and `isContactRow`, each line of the message asked by
     /// its last 320 characters, and for the first of the last two `visibleLines(above:in:)` answering the
-    /// lines that `signatureLines` holds.
+    /// lines that `signatureLines` holds. For the road and the district that end a message: `isContactRow`
+    /// answering for those two kinds as it does for a phone's. For the colleague's number with no "+":
+    /// `phonePattern` asking for the "+" before the country's code.
     func testMessageThatKeepsTheRowsBelowIt_leavesTheBlock() {
         func unchanged(_ count: Int) -> String { String(repeating: "The fee schedule has not changed. ", count: count) }
         for above in [
@@ -335,10 +437,13 @@ final class FirmTemplateSignatureTests: XCTestCase {
             ["The new signatory:"], ["樣品請寄到以下地址。", "謝謝！"], ["我的聯絡方式請見下方。"], ["我的連絡方式如下。"], ["樣品請寄至 公司 ，謝謝。"],
             ["這是我的新電話。"], ["請參考簽名檔。"], ["即日起新的聯絡窗口為林小明，請惠存。"], ["這是我的聯絡信箱，請惠存。"], ["新年後我們的地址會更改，請更新。"],
             ["Bob Jones", "Director", "bob@example.com"], ["王大文 | David Wang", "Tel: +886.2.5555.9002", "DID: +886.2.5555.5003"],
+            // A colleague's number as the second report's people write it is another person's row as well.
+            ["王大文 | David Wang", "T: 886.2.5555.9002 EXT:35003 (MVPN)"],
             ["Hi Kevin,", "[cid:image002.png@01DC7A5D.2F3B4C10] My number has changed."], ["\u{200E}"], ["", ""], []
         ] {
             XCTAssertNil(match(above + Self.bank, Self.jeffrey), "\(above)")
             XCTAssertNil(match(above + Self.taipei, Self.sandy), "\(above)")
+            XCTAssertNil(match(above + Self.taipeiOnTwoRows, Self.sandy), "\(above)")
         }
         for above in [
             ["Call my office with any questions."], ["Here is the report you asked for."], ["Please send me the signed copy."], ["Call my cell, 917-555-0199, if you are late."],
@@ -348,6 +453,23 @@ final class FirmTemplateSignatureTests: XCTestCase {
             ["Her title is still", "Managing Director"], ["The buyer is still", "Example Bank"], ["See you then.", Self.dashes], [unchanged(400)]
         ] {
             XCTAssertNotNil(match(above + Self.bank, Self.jeffrey), "\(above)")
+        }
+        // A road or a district that ends the message, or the one over the other: under it the block goes,
+        // as it did before either was a row of the one template.
+        for above in [
+            ["I will be at the show all day on Friday. You will find me in", "Xinyi District, Taipei City"],
+            ["The dinner on Friday is in", "Financial District, New York City"], ["The driver will wait for you in front of", "No. 12, Zhongshan Rd."],
+            ["The dinner on Friday is at", "No. 12, Zhongshan Rd.,", "Xinyi District, Taipei City 110"]
+        ] {
+            XCTAssertNotNil(match(above + Self.bank, Self.jeffrey), "\(above)")
+            XCTAssertNotNil(match(above + Self.taipei, Self.sandy), "\(above)")
+            XCTAssertNotNil(match(above + Self.taipeiOnTwoRows, Self.sandy), "\(above)")
+        }
+        let place = ["Hi Kevin,", "I will be at the show all day on Friday.", "Xinyi District, Taipei City", ""]
+        for (sender, template) in [(Self.jeffrey, Self.bank), (Self.sandy, Self.taipei), (Self.sandy, Self.taipeiOnTwoRows)] {
+            let kept = Derived("Hi Kevin, I will be at the show all day on Friday. Xinyi District, Taipei City")
+            XCTAssertEqual(derived(html(place + template), sender, isHTML: true), kept)
+            XCTAssertEqual(derived((place + template).joined(separator: "\n"), sender, isHTML: false), kept)
         }
         // Text outside any paragraph, above the rows and below them.
         let rows = Self.bank.map { "<div>\($0.isEmpty ? "<br>" : $0)</div>" }.joined()
@@ -370,6 +492,10 @@ final class FirmTemplateSignatureTests: XCTestCase {
         }
         for (target, goes) in [("https://example.com/tw/", true), ("https://pay.example.com/inv/4821", false), ("www" + String(repeating: " ", count: 20_000) + "x", false)] {
             XCTAssertEqual(match(["See you then."] + Self.taipei, Self.sandy, links: [Self.taipei.count: target]) != nil, goes, String(target.prefix(40)))
+        }
+        // A road or a district that is a link is a place the author is sending, and a number's link dials it.
+        for (row, target, goes) in [(3, "tel:+886255559001", true), (5, "https://maps.example.com/?q=1", false), (6, "https://maps.example.com/?q=1", false)] {
+            XCTAssertEqual(match(["See you then."] + Self.taipeiOnTwoRows, Self.sandy, links: [row: target]) != nil, goes, "\(Self.taipeiOnTwoRows[row - 1]) to \(target)")
         }
         let linked = html(rows).replacingOccurrences(
             of: ">Bank of Example Private Bank<", with: #"><a href="https://docs.example.com/plan">Bank of Example Private Bank</a><"#
