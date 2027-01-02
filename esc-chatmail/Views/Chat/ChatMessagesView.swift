@@ -352,6 +352,11 @@ struct ChatMessagesView: View {
                     stabilizeBottomAnchor: keyboard.currentHeight > 0 || isTextFieldFocused.wrappedValue
                 )
             }
+            .onReceive(rowActions.sentReplyEchoContentPublications) { _ in
+                coordinator.handleSentReplyEchoContentPublished(
+                    messageCount: totalMessageCountForCoordinator()
+                ) { performBottomAnchor($0, proxy: proxy) }
+            }
             .onChange(of: isChatActiveAndUncovered) { _, isActiveAndUncovered in
                 // Someone can look at the chat again (the Mac's window came forward, the
                 // scene became active, a sheet over the chat closed): the arrivals shown at its
@@ -506,7 +511,7 @@ struct ChatMessagesView: View {
                         transcriptWidth: viewportWidth,
                         isNewestInTranscript: index == newestRowIndex,
                         style: bubbleStyle,
-                        // Both closures capture the chat's row actions and this row's own ID,
+                        // The closures capture the chat's row actions and this row's own ID,
                         // and nothing else of this pass: a row whose inputs are unchanged is not
                         // rebuilt (`.equatable()` below) and keeps them.
                         onOpenFullMessage: { [rowActions] messageObjectID, source in
@@ -514,6 +519,9 @@ struct ChatMessagesView: View {
                         },
                         onSendRecoveryAction: { [rowActions, messageObjectID = message.messageObjectID] action in
                             rowActions.performSendRecovery(action, messageObjectID: messageObjectID)
+                        },
+                        onSentReplyEchoContentPublished: { [rowActions] in
+                            rowActions.noteSentReplyEchoContentPublished()
                         }
                     )
                     // A pass of this body re-runs only the rows whose inputs changed

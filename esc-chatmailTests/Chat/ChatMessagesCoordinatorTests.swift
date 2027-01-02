@@ -1037,6 +1037,895 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         ) { _ in XCTFail("A swap at the end of a historical window must not follow") }
     }
 
+    // MARK: - A sent reply's echo published in its bubble (the flaky taller-echo test, 2027-01-01)
+
+    /// The slide and its correction that answer an echo's content published in its bubble.
+    private static let echoContentScroll = [
+        "ChatView animated scroll -> bottom anchor",
+        "ChatView stabilization scroll after content change -> bottom anchor"
+    ]
+
+    /// The swap as the view reports it, through the scroll it parks: the echo's insertion, and
+    /// the window that publishes it.
+    private func swapSentReplyForItsEcho(
+        in coordinator: ChatMessagesCoordinator,
+        scrollAction: @escaping ChatMessagesCoordinator.BottomAnchorAction
+    ) {
+        let echoID = makeMessageObjectID("echo")
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [echoID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: event.id, layoutID: UUID(), messageIDsInLatestWindow: [echoID]),
+            scrollAction: scrollAction
+        )
+    }
+
+    /// The echo's bubble publishes its content after the swap's own scroll has run, and no
+    /// geometry report carries the growth, as on CI's iOS 26.5: the reader at rest at the
+    /// bottom is slid to it once more, and corrected after the slide. Until this the swap's
+    /// scroll was the only answer there, and it ran `UIConfig.contentChangeScrollDelay` after
+    /// the swap's layout was published, whenever the bubble's load ended
+    /// (`MessageBubbleViewModel.loadIfNeeded` keeps the sent text until then): the mounted
+    /// test ended 484 points above the content's end in two CI runs.
+    ///
+    /// Revert-check: without `scrollToBottom` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` no scroll is made, and
+    /// with `includeStabilizationStep: false` there the slide has no correction.
+    func testSentReplyEchoContentPublished_afterTheSwapsScrollRan_withNoGrowthReport_slidesToTheBottomAndCorrects() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        let stepsOfTheSwap = anchorSteps.count
+        XCTAssertGreaterThan(stepsOfTheSwap, 0, "The swap's own scroll did not run")
+
+        // Long after: past the swap's follow too, which so answers nothing here.
+        clock.now += 5
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.dropFirst(stepsOfTheSwap).map(\.logMessage), Self.echoContentScroll,
+            "The echo's content was published and the transcript was not taken to its end: \(anchorSteps)"
+        )
+    }
+
+    /// The state the mounted test was in when the first build of this fix left it 484 points
+    /// short (iOS 27.3 simulator, 2027-01-01): the scroll view still calls a slide under way,
+    /// as it does from a slide over no distance until its next scroll, and the echo is an
+    /// arrival no geometry report has confirmed, whose slide the swap's scroll started. An
+    /// arrival's scroll leaves its slide to the one under way and holds its correction until
+    /// that ends, so sent as one, the publication's scroll was never made.
+    ///
+    /// Revert-check: with `scheduleCountChangeScroll` in place of `scrollToBottom` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` no step is made.
+    func testSentReplyEchoContentPublished_whileTheScrollViewStillCallsTheSwapsSlideUnderWay_scrollsAllTheSame() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        // The reply's own slide, over no distance, which the scroll view never reports over.
+        coordinator.handleProgrammaticScrollPhaseChange(isAnimating: true) { anchorSteps.append($0) }
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(
+            anchorSteps.map(\.animated), [true],
+            "The swap's slide is made and its correction held until the slide is reported over"
+        )
+
+        clock.now += 5
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.dropFirst().map(\.logMessage), Self.echoContentScroll,
+            "A slide the scroll view still calls under way swallowed the publication's scroll: \(anchorSteps)"
+        )
+    }
+
+    /// Where a geometry report does carry the copy's growth it comes between the publication
+    /// and its slide (iOS 27.3 simulator, 2027-01-01: 4 ms after the one, 55 ms before the
+    /// other), with the anchor pushed off screen by the copy itself and no reader having
+    /// moved. The slide is made all the same: the swap's terms are the publication's, read
+    /// before the copy was laid out. The swap's follow has expired here, so the report is
+    /// answered by nothing else.
+    ///
+    /// Revert-check: with `isCurrent` in `handleSentReplyEchoContentPublished`'s
+    /// `scrollToBottom` also asking `isTrackedBottomAnchorVisible` when a step is due, no
+    /// step is made.
+    func testSentReplyEchoContentPublished_thenItsGrowthIsReportedBeforeTheSlide_scrollsAllTheSame() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        let stepsOfTheSwap = anchorSteps.count
+
+        clock.now += 5
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        // The copy laid out 200 points taller with the offset where it was.
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500
+        ) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.dropFirst(stepsOfTheSwap).map(\.logMessage), Self.echoContentScroll,
+            "The copy's own growth, reported before the slide, ended the slide: \(anchorSteps)"
+        )
+    }
+
+    /// The echo's content is published while the swap's scroll still waits out its delay: the
+    /// two are one slide, made after the content, not two slides one over the other.
+    ///
+    /// Revert-check: giving `handleSentReplyEchoContentPublished`'s scroll a task key of its
+    /// own (not `scrollToBottom`'s) makes two animated scrolls.
+    func testSentReplyEchoContentPublished_whileTheSwapsScrollWaits_makesOneSlide() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        // In the same turn, so before the swap's scroll has slept its delay.
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.map(\.logMessage), Self.echoContentScroll,
+            "One slide for the swap and its content: \(anchorSteps)"
+        )
+    }
+
+    /// The reader starts dragging between the swap and the echo's content: the publication
+    /// moves no reader who has taken the transcript over.
+    ///
+    /// Revert-check: passing `isUserScrollTakeoverActive: false` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` scrolls.
+    func testSentReplyEchoContentPublished_afterADrag_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        coordinator.handleUserScrollInteraction()
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("A reader who took the transcript over must not be scrolled when the echo's content is published")
+        }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
+    /// The reader takes the transcript over after the publication and before its scroll has
+    /// waited out its delay, by a drag or by a trackpad, a mouse wheel or an interactive
+    /// dismissal, which begin a scroll phase and set no takeover: neither step is made.
+    ///
+    /// Revert-check: without `isCurrent` in `handleSentReplyEchoContentPublished`'s
+    /// `scrollToBottom` the phase's case scrolls; the drag's is
+    /// `handleUserScrollInteraction`'s cancel of the task.
+    func testSentReplyEchoContentPublished_thenTheReaderTakesOverBeforeItsScroll_scrollsNothing() async throws {
+        for takeOver in [
+            { (coordinator: ChatMessagesCoordinator) in coordinator.handleUserScrollInteraction() },
+            { (coordinator: ChatMessagesCoordinator) in coordinator.handleUserScrollPhaseBegan() }
+        ] {
+            let clock = TextSizeTestClock()
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+
+            coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+                XCTFail("A reader who took the transcript over must not be scrolled by an echo published before")
+            }
+            takeOver(coordinator)
+            await coordinator.waitForBottomAnchorScrollCompletion()
+        }
+    }
+
+    /// A reader moved into history, by a trackpad, a mouse wheel or VoiceOver, which set no
+    /// takeover: their own reply's echo must not pull them back to the bottom when its bubble
+    /// publishes it.
+    ///
+    /// Revert-check: passing `wasBottomAnchorVisible: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` scrolls.
+    func testSentReplyEchoContentPublished_withTheAnchorOffscreen_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        // After the swap: the reader was at the bottom when it was heard, and has moved since.
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("A reader in history must not be pulled to the bottom by their reply's echo")
+        }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
+    /// At the end of a historical window the anchor reads as on screen too, and the bottom
+    /// there is not the chat's.
+    ///
+    /// Revert-check: passing `isShowingLatestWindow: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` scrolls.
+    func testSentReplyEchoContentPublished_atTheEndOfAHistoricalWindow_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -200,
+            contentHeight: 300,
+            isShowingLatestWindow: false
+        ) { _ in XCTFail("A report at the window's end must not scroll") }
+
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("An echo published at the end of a historical window must not scroll")
+        }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
+    // MARK: - The echo's scroll in the place of one that waits (review of PR 777, 2027-01-01)
+
+    /// An arrival's count change with the reader at the bottom. With no layout of its own
+    /// published yet its scroll loads the latest window before it slides; after
+    /// `publishArrival` the window is published and it loads none; and where its insertion
+    /// has been heard of and its layout not yet published, it is parked and nothing is
+    /// scheduled (`parkAScrollForACountThatCameFirst`).
+    private func countRises(
+        to count: Int,
+        in coordinator: ChatMessagesCoordinator,
+        scrollAction: @escaping ChatMessagesCoordinator.BottomAnchorAction
+    ) {
+        coordinator.handleMessageCountChange(
+            oldCount: count - 1, newCount: count, lastMessage: nil, visibleMessages: [],
+            totalMessageCount: count, stabilizeBottomAnchor: false, isInitialWindowLoaded: true,
+            isShowingLatestWindow: true, isBottomAnchorVisible: true, scrollAction: scrollAction
+        )
+    }
+
+    /// An arrival laid out at the bottom that no geometry report has confirmed there yet.
+    private func publishArrival(_ name: String, in coordinator: ChatMessagesCoordinator) {
+        let arrivalID = makeMessageObjectID(name)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [arrivalID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: event.id, layoutID: UUID(), messageIDsInLatestWindow: [arrivalID])
+        )
+    }
+
+    /// An arrival whose count comes before its layout: its scroll is parked for that layout,
+    /// which closes the gate of a scroll still waiting (`countScrollRevision`) and leaves that
+    /// scroll's task under the key.
+    private func parkAScrollForACountThatCameFirst(
+        _ name: String,
+        count: Int,
+        in coordinator: ChatMessagesCoordinator
+    ) -> (eventID: UUID, messageID: NSManagedObjectID) {
+        let messageID = makeMessageObjectID(name)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [messageID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        countRises(to: count, in: coordinator) { _ in
+            XCTFail("A count that came before its layout scrolls when the layout is published")
+        }
+        return (event.id, messageID)
+    }
+
+    /// The echo's content is published while an arrival's scroll is inside a load of the
+    /// latest window (the one before its steps with its gate open, that one or the one before
+    /// its slide with its gate closed by a count that came before its layout), or before that
+    /// scroll has started, once or twice. The scrolls `scrollToBottom`
+    /// schedules run under one task key, so the publication's takes the arrival's place, and
+    /// the load cancelled under the arrival's scroll publishes nothing
+    /// (`VirtualScrollState.loadLatestWindow`; the loader here does the same). As first
+    /// written the publication's scroll loaded no window, so it slid to the end of the old one
+    /// and the message the count rose for stayed unpublished. It loads the window as the
+    /// scroll it replaces would have: before its slide, and for the count that scroll asked
+    /// with, which the guarded load answers where it would not the transcript's own.
+    ///
+    /// Revert-check: with `reloadLatestWindow: false` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished`'s `scrollToBottom` no
+    /// window is loaded, and with `knownTotalCount: messageCount` there it is loaded for 2.
+    /// In its `takesOverWindowLoad`, without `replaced.windowLoad.isInFlight` the loads with
+    /// the gate closed are lost, and without `replaced.isCurrent()` the one before the scroll
+    /// starts. Without `windowLoad.isInFlight = true` in `scheduleBottomAnchor`, before the
+    /// load ahead of the steps or before a step's, the one with the gate closed inside that
+    /// load is lost.
+    func testSentReplyEchoContentPublished_overAnArrivalsScrollThatLoadsTheWindow_loadsItBeforeItsSlide() async throws {
+        enum Moment: CaseIterable {
+            case insideTheLoad, insideTheLoadWithItsGateClosed
+            case insideTheLoadBeforeItsSlideWithItsGateClosed
+            case beforeTheScrollStarts, twiceBeforeTheScrollStarts
+        }
+        for moment in Moment.allCases {
+            let clock = TextSizeTestClock()
+            var events: [String] = []
+            var publishDuringLoad: (() -> Void)?
+            var loadsToLetPassFirst = 0
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(
+                clock: clock,
+                loadLatestWindowIfNeeded: { knownTotalCount in
+                    if let publish = publishDuringLoad {
+                        if loadsToLetPassFirst > 0 {
+                            loadsToLetPassFirst -= 1
+                        } else {
+                            publishDuringLoad = nil
+                            publish()
+                        }
+                    }
+                    // As the window's own load: one cancelled under its scroll publishes nothing.
+                    guard !Task.isCancelled else { return }
+                    let count = knownTotalCount.map { "\($0)" } ?? "no count"
+                    events.append("window loaded for \(count)")
+                }
+            )
+            // The reveal's own load.
+            events.removeAll()
+            let publishEcho = {
+                coordinator.handleSentReplyEchoContentPublished(messageCount: 2) {
+                    events.append($0.animated ? "slide" : "correction")
+                }
+            }
+            switch moment {
+            case .insideTheLoad:
+                publishDuringLoad = publishEcho
+            case .insideTheLoadWithItsGateClosed:
+                publishDuringLoad = {
+                    _ = self.parkAScrollForACountThatCameFirst("second", count: 4, in: coordinator)
+                    publishEcho()
+                }
+            case .insideTheLoadBeforeItsSlideWithItsGateClosed:
+                // The arrival's scroll has loaded the window once, before its steps.
+                loadsToLetPassFirst = 1
+                publishDuringLoad = {
+                    XCTAssertEqual(events, ["window loaded for 3"], "The arrival's scroll loads before its steps")
+                    events.removeAll()
+                    _ = self.parkAScrollForACountThatCameFirst("second", count: 4, in: coordinator)
+                    publishEcho()
+                }
+            case .beforeTheScrollStarts, .twiceBeforeTheScrollStarts:
+                break
+            }
+
+            countRises(to: 3, in: coordinator) { _ in
+                XCTFail("The arrival's scroll was replaced before its slide (\(moment))")
+            }
+            switch moment {
+            case .insideTheLoad, .insideTheLoadWithItsGateClosed, .insideTheLoadBeforeItsSlideWithItsGateClosed:
+                break
+            case .beforeTheScrollStarts:
+                publishEcho()
+            case .twiceBeforeTheScrollStarts:
+                publishEcho()
+                publishEcho()
+            }
+            // The arrival's scroll, then the one that took its place inside its load.
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            await coordinator.waitForBottomAnchorScrollCompletion()
+
+            XCTAssertEqual(
+                events.filter { !$0.hasPrefix("window") }, ["slide", "correction"],
+                "One slide and its correction (\(moment)): \(events)"
+            )
+            XCTAssertEqual(
+                events.first, "window loaded for 3",
+                "The window the arrival's scroll was to load was not loaded before the slide (\(moment)): \(events)"
+            )
+        }
+    }
+
+    /// An arrival's scroll that loads the window is outside a load (asleep before its slide,
+    /// or at its slide, after the load before it) when a second arrival's count closes its
+    /// gate: it would find the gate closed and ask for nothing more, and the second arrival's
+    /// merge reloads the window itself. The publication's scroll in its place loads none
+    /// either. A load started there takes the place of the merge's own, and a drag then
+    /// cancels it with nothing published (the review of this fix, read and not reproduced).
+    ///
+    /// Revert-check: with `takesOverWindowLoad` true for every scroll that loads the window
+    /// in `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` (no
+    /// `replaced.isCurrent() || replaced.windowLoad.isInFlight`) the window is loaded three
+    /// times more at either moment. Without `windowLoad.isInFlight = false` in
+    /// `scheduleBottomAnchor` it is too: after the load ahead of the steps, in the sleep, and
+    /// after a step's load, at the slide.
+    ///
+    /// HONEST SCOPE: this passes on the scroll as first written, which loaded no window
+    /// anywhere. It pins the limit of the load taken over.
+    func testSentReplyEchoContentPublished_overAnArrivalsScrollWhoseGateClosedOutsideALoad_loadsNoWindow() async throws {
+        enum Moment: CaseIterable {
+            case inItsSleepBeforeItsSlide, atItsSlide
+        }
+        for moment in Moment.allCases {
+            let clock = TextSizeTestClock()
+            var loadRequests: [Int?] = []
+            var steps: [Bool] = []
+            var duringTheArrivalsSleep: (() -> Void)?
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(
+                clock: clock,
+                loadLatestWindowIfNeeded: { loadRequests.append($0) },
+                sleep: { _ in
+                    if let act = duringTheArrivalsSleep {
+                        duringTheArrivalsSleep = nil
+                        act()
+                    }
+                }
+            )
+            loadRequests.removeAll()
+            var loadsBeforeThePublication: Int?
+            let closeTheGateAndPublish = {
+                _ = self.parkAScrollForACountThatCameFirst("second", count: 4, in: coordinator)
+                loadsBeforeThePublication = loadRequests.count
+                coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { steps.append($0.animated) }
+            }
+
+            switch moment {
+            case .inItsSleepBeforeItsSlide:
+                duringTheArrivalsSleep = closeTheGateAndPublish
+                countRises(to: 3, in: coordinator) { _ in
+                    XCTFail("The arrival's scroll was replaced before its slide")
+                }
+            case .atItsSlide:
+                // Its only step: a count with no layout published and no composer to settle
+                // for has no correction.
+                countRises(to: 3, in: coordinator) { _ in
+                    closeTheGateAndPublish()
+                }
+            }
+            // The arrival's scroll, then the one that took its place.
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            await coordinator.waitForBottomAnchorScrollCompletion()
+
+            XCTAssertEqual(steps, [true, false], "One slide and its correction (\(moment))")
+            XCTAssertEqual(
+                loadsBeforeThePublication, moment == .atItsSlide ? 2 : 1,
+                "The arrival's scroll loads the window before its steps and before its slide (\(moment))"
+            )
+            XCTAssertEqual(
+                loadRequests.count, loadsBeforeThePublication,
+                "A window was loaded in the place of a scroll that would have loaded none (\(moment)): \(loadRequests)"
+            )
+        }
+    }
+
+    /// The keyboard's scroll and the field's load the latest window too, with no count, and
+    /// the publication's scroll in their place loads it as they would have.
+    ///
+    /// Revert-check: with `reloadLatestWindow: false` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished`'s `scrollToBottom` no
+    /// window is loaded.
+    func testSentReplyEchoContentPublished_overTheKeyboardsOrTheFieldsWaitingScroll_loadsTheWindowBeforeItsSlide() async throws {
+        let waitingScrolls: [(name: String, schedule: (ChatMessagesCoordinator) -> Void)] = [
+            ("keyboard", { coordinator in
+                coordinator.handleKeyboardHeightChange(
+                    oldHeight: 0, newHeight: 300, messageCount: 2, isInitialWindowLoaded: true
+                ) { _ in XCTFail("The keyboard's scroll was replaced before its slide") }
+            }),
+            ("field", { coordinator in
+                coordinator.handleTextFieldFocusChange(
+                    isFocused: false, messageCount: 2, isInitialWindowLoaded: true
+                ) { _ in XCTFail("The field's scroll was replaced before its slide") }
+            })
+        ]
+        for waitingScroll in waitingScrolls {
+            let clock = TextSizeTestClock()
+            var events: [String] = []
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(
+                clock: clock,
+                loadLatestWindowIfNeeded: { knownTotalCount in
+                    guard !Task.isCancelled else { return }
+                    let count = knownTotalCount.map { "\($0)" } ?? "no count"
+                    events.append("window loaded for \(count)")
+                }
+            )
+            events.removeAll()
+
+            waitingScroll.schedule(coordinator)
+            coordinator.handleSentReplyEchoContentPublished(messageCount: 2) {
+                events.append($0.animated ? "slide" : "correction")
+            }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+
+            XCTAssertEqual(
+                events.filter { !$0.hasPrefix("window") }, ["slide", "correction"],
+                "One slide and its correction (\(waitingScroll.name)): \(events)"
+            )
+            XCTAssertEqual(
+                events.first, "window loaded for no count",
+                "The window the \(waitingScroll.name)'s scroll was to load was not loaded before the slide: \(events)"
+            )
+        }
+    }
+
+    /// Where no scroll that loads the window waits, the publication's scroll loads none:
+    /// with nothing under the key, over the scroll its own swap parked, whose window is
+    /// published, over an arrival's whose layout is, and after an arrival's scroll that
+    /// loaded the window has ended. A load started there could only take the place of the
+    /// merge's own (`testArrivalScrollUsesThePublishedLatestWindowInEitherCallbackOrder`).
+    ///
+    /// Revert-check: with `reloadLatestWindow: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished`'s `scrollToBottom` a
+    /// window is loaded in every case; with `taskManager.hasTask(TaskKey.bottomAnchor)` for
+    /// its `takesOverWindowLoad`, over the swap's scroll and over the arrival's (the second
+    /// and third); and with `waitingBottomScroll` believing its record whatever task holds
+    /// the key (no `taskManager.task(for:)` there), in the last.
+    ///
+    /// HONEST SCOPE: this passes on the scroll as first written, which loaded no window
+    /// anywhere. It pins the fix's own limit.
+    func testSentReplyEchoContentPublished_whereNoWaitingScrollLoadsTheWindow_loadsNone() async throws {
+        enum Waiting: CaseIterable {
+            case nothing, theSwapsOwnScroll, anArrivalsScrollWithItsLayoutPublished
+            case nothingAfterAnArrivalsScrollThatLoadedTheWindow
+        }
+        for waiting in Waiting.allCases {
+            let clock = TextSizeTestClock()
+            var loadRequests: [Int?] = []
+            var steps: [Bool] = []
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(
+                clock: clock,
+                loadLatestWindowIfNeeded: { loadRequests.append($0) }
+            )
+            loadRequests.removeAll()
+
+            switch waiting {
+            case .nothing:
+                break
+            case .theSwapsOwnScroll:
+                swapSentReplyForItsEcho(in: coordinator) { _ in
+                    XCTFail("The swap's scroll was replaced before its slide")
+                }
+            case .anArrivalsScrollWithItsLayoutPublished:
+                publishArrival("arrival", in: coordinator)
+                countRises(to: 3, in: coordinator) { _ in
+                    XCTFail("The arrival's scroll was replaced before its slide")
+                }
+            case .nothingAfterAnArrivalsScrollThatLoadedTheWindow:
+                countRises(to: 3, in: coordinator) { _ in }
+                await coordinator.waitForBottomAnchorScrollCompletion()
+                XCTAssertEqual(loadRequests.first, .some(3), "The arrival's scroll loaded the window")
+                loadRequests.removeAll()
+            }
+            coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { steps.append($0.animated) }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+
+            XCTAssertEqual(steps, [true, false], "One slide and its correction (\(waiting))")
+            XCTAssertTrue(loadRequests.isEmpty, "A window was loaded that no scroll was to load (\(waiting)): \(loadRequests)")
+        }
+    }
+
+    /// The publication's scroll takes the place of an arrival's before its slide, for an
+    /// arrival laid out and not yet confirmed at the bottom, and a second copy's scroll the
+    /// place of the first's. That slide would have been recorded as the arrival's own
+    /// (`arrivalSlideSettlesAt`), so that an arrival published during it shares its landing
+    /// and starts no second animation, which near the end of the first can scroll back toward
+    /// history. The publication's slide is recorded in its stead.
+    ///
+    /// Revert-check: with `recordSlide: nil` in `scheduleCountChangeScroll`'s
+    /// `scrollToBottom`, or without `recordReplacedScrollsSlide?()` in
+    /// `handleSentReplyEchoContentPublished`'s step, the later arrival slides again; with
+    /// `recordSlide: nil` in that function's `scrollToBottom`, after two publications.
+    func testSentReplyEchoContentPublished_overAnArrivalsWaitingScroll_itsSlideIsSharedByAnArrivalPublishedDuringIt() async throws {
+        for publications in [1, 2] {
+            let clock = TextSizeTestClock()
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+            var echoSteps: [Bool] = []
+            var laterArrivalSteps: [Bool] = []
+
+            publishArrival("first", in: coordinator)
+            countRises(to: 3, in: coordinator) { _ in
+                XCTFail("The arrival's scroll was replaced before its slide")
+            }
+            for _ in 0..<publications {
+                coordinator.handleSentReplyEchoContentPublished(messageCount: 3) { echoSteps.append($0.animated) }
+            }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+            XCTAssertEqual(echoSteps, [true, false], "One slide and its correction after \(publications) publications")
+
+            // The clock has not moved: the slide is still in flight.
+            publishArrival("second", in: coordinator)
+            countRises(to: 4, in: coordinator) { laterArrivalSteps.append($0.animated) }
+            await coordinator.waitForBottomAnchorScrollCompletion()
+
+            XCTAssertEqual(
+                laterArrivalSteps, [false],
+                "An arrival published during the slide started a second one over it (\(publications) publications)"
+            )
+        }
+    }
+
+    /// The slide made in an arrival's scroll's place is not recorded again at the correction
+    /// a slide's length later: an arrival published after the correction finds the slide over
+    /// and makes its own.
+    ///
+    /// Revert-check: without `if step.animated` around `recordReplacedScrollsSlide?()` in
+    /// `handleSentReplyEchoContentPublished`'s step the later arrival makes no slide.
+    ///
+    /// HONEST SCOPE: this passes on the scroll as first written, which recorded nothing. It
+    /// pins that the record is made at the slide only; that it is made there is
+    /// `..._itsSlideIsSharedByAnArrivalPublishedDuringIt`'s.
+    func testSentReplyEchoContentPublished_overAnArrivalsWaitingScroll_doesNotRecordItsCorrection() async throws {
+        let clock = TextSizeTestClock()
+        var timePassesInSleeps = false
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(
+            clock: clock,
+            sleep: { nanoseconds in
+                if timePassesInSleeps { clock.now += TimeInterval(nanoseconds) / 1_000_000_000 }
+            }
+        )
+        timePassesInSleeps = true
+        var echoSteps: [Bool] = []
+        var laterArrivalSteps: [Bool] = []
+
+        publishArrival("first", in: coordinator)
+        countRises(to: 3, in: coordinator) { _ in
+            XCTFail("The arrival's scroll was replaced before its slide")
+        }
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 3) { echoSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(echoSteps, [true, false])
+
+        // The correction came a slide's length after the slide, so the slide is just over.
+        clock.now += 0.01
+        publishArrival("second", in: coordinator)
+        countRises(to: 4, in: coordinator) { laterArrivalSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            laterArrivalSteps, [true, false],
+            "An arrival published after the slide was over was left to it"
+        )
+    }
+
+    /// The arrival's scroll whose place is taken was itself leaving its slide to one under
+    /// way (`sharesArrivalSlide`). The slide made in its place is a slide of its own, half a
+    /// slide's length after the first, and is recorded: an arrival published after the first
+    /// slide was to settle and before this one has shares it.
+    ///
+    /// Revert-check: with nil for `recordSlideOwed` in `scheduleCountChangeScroll` where
+    /// `sharesArrivalSlide` holds, the third arrival slides again.
+    func testSentReplyEchoContentPublished_overAnArrivalsScrollThatSharedASlide_recordsItsOwnSlide() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var firstArrivalSteps: [Bool] = []
+        var echoSteps: [Bool] = []
+        var thirdArrivalSteps: [Bool] = []
+
+        publishArrival("first", in: coordinator)
+        countRises(to: 3, in: coordinator) { firstArrivalSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(firstArrivalSteps, [true, false], "The first arrival's own slide, which it records")
+
+        // Half way through the first arrival's slide.
+        clock.now += UIConfig.scrollAnimationDuration * 0.5
+        publishArrival("second", in: coordinator)
+        countRises(to: 4, in: coordinator) { _ in
+            XCTFail("The second arrival's scroll was replaced before its step")
+        }
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 4) { echoSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(echoSteps, [true, false])
+
+        // Past the first slide's end, and inside the one made in the second arrival's place.
+        clock.now += UIConfig.scrollAnimationDuration * 0.75
+        publishArrival("third", in: coordinator)
+        countRises(to: 5, in: coordinator) { thirdArrivalSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            thirdArrivalSteps, [false],
+            "An arrival published during the slide made in a sharing scroll's place started another over it"
+        )
+    }
+
+    /// The arrival's scroll whose place is taken has closed its gate: a second arrival's
+    /// count came before its layout. It would have made no slide, but the first arrival still
+    /// waits at the bottom to be confirmed there, so the slide made in its place is recorded
+    /// all the same, and the second arrival, laid out during it, shares it.
+    ///
+    /// Revert-check: with `recordReplacedScrollsSlide` in
+    /// `handleSentReplyEchoContentPublished` taken only where `replaced?.isCurrent()` holds,
+    /// the second arrival slides again.
+    func testSentReplyEchoContentPublished_overAnArrivalsScrollWhoseGateClosed_stillRecordsItsSlide() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var echoSteps: [Bool] = []
+        var secondArrivalSteps: [Bool] = []
+
+        publishArrival("first", in: coordinator)
+        countRises(to: 3, in: coordinator) { _ in
+            XCTFail("The arrival's scroll was replaced before its slide")
+        }
+        let second = parkAScrollForACountThatCameFirst("second", count: 4, in: coordinator)
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 3) { echoSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(echoSteps, [true, false])
+
+        // The second arrival's layout is published with the clock where it was.
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: second.eventID, layoutID: UUID(), messageIDsInLatestWindow: [second.messageID])
+        ) { secondArrivalSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            secondArrivalSteps, [false],
+            "An arrival laid out during the slide started a second one over it"
+        )
+    }
+
+    /// The publication's scroll takes the place of the scroll its own swap parked, before
+    /// that one's slide, and records no arrival's slide: the PR's fast path, as it was. A
+    /// slide over no distance, which that one is where the copy is the reply's size, can
+    /// leave the scroll view calling a slide under way until its next scroll, and a recorded
+    /// slide the scroll view calls under way drops every later arrival's slide
+    /// (`sharesArrivalSlide`).
+    ///
+    /// Revert-check: with `recordArrivalSlide` for `recordSlideOwed` in
+    /// `scheduleCountChangeScroll` whatever `request.isSentReplyEchoSwaps` says, the later
+    /// arrival's slide is not made.
+    ///
+    /// HONEST SCOPE: this passes on the scroll as first written, which recorded nothing. It
+    /// pins what the fix must not take over.
+    func testSentReplyEchoContentPublished_overItsOwnSwapsWaitingScroll_leavesALaterArrivalItsSlide() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var echoSteps: [Bool] = []
+        var laterArrivalSteps: [Bool] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { _ in
+            XCTFail("The swap's scroll was replaced before its slide")
+        }
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { echoSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(echoSteps, [true, false])
+        // The slide was over no distance, and the scroll view goes on calling it under way.
+        coordinator.handleProgrammaticScrollPhaseChange(isAnimating: true) { _ in
+            XCTFail("A slide under way lands nothing")
+        }
+
+        clock.now += 5
+        publishArrival("later", in: coordinator)
+        countRises(to: 3, in: coordinator) { laterArrivalSteps.append($0.animated) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            laterArrivalSteps, [true],
+            "The arrival's slide is made, and its correction held for the end of the slide under way"
+        )
+    }
+
+    /// The publication's scroll takes the place of a send's before its slide: another reply
+    /// sent while the first one's copy loads, whose copy is published once or twice. The
+    /// send's slide is what admission waits out before it decides on its correction
+    /// (`postSendAnimatedScrollSettlesAt`), so that it does not snap over a slide whose anchor
+    /// reads off screen until it lands. The publication's slide is recorded in its stead. A
+    /// send's scroll loads no window, and neither does the one in its place.
+    ///
+    /// Revert-check: with `recordSlide: nil` in `handleReplyOptimisticMessagePersisted`'s
+    /// `scrollToBottom`, or without `recordReplacedScrollsSlide?()` in
+    /// `handleSentReplyEchoContentPublished`'s step, admission does not wait and the second
+    /// sleep is missing; with `recordSlide: nil` in that function's `scrollToBottom`, after
+    /// two publications.
+    func testSentReplyEchoContentPublished_overASendsWaitingScroll_admissionStillWaitsOutTheSlide() async throws {
+        for publications in [1, 2] {
+            let (_, messages) = try makeConversationWithMessages(senderEmails: [
+                "first@example.com",
+                "second@example.com"
+            ])
+            let rows = messages.map { ChatMessageRowModelMapper.map($0) }
+            var sleeps: [UInt64] = []
+            var loadRequests: [Int?] = []
+            var publishDuringSleep: (() -> Void)?
+            let coordinator = makeUnreadCoordinator(
+                markConversationAsReadIfNeeded: {},
+                markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+                loadLatestWindowIfNeeded: { loadRequests.append($0) },
+                sleep: { nanoseconds in
+                    sleeps.append(nanoseconds)
+                    if let publish = publishDuringSleep {
+                        publishDuringSleep = nil
+                        publish()
+                    }
+                },
+                now: { 1_000 },
+                isMessagePublished: { _ in true }
+            )
+            var sendSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+            var echoSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+            var admissionSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+            coordinator.handleAppear(
+                messageCount: messages.count,
+                lastMessage: messages.last,
+                visibleMessages: rows,
+                senderGroupingMessages: rows,
+                totalMessageCount: messages.count,
+                isInitialWindowLoaded: true
+            ) { _ in }
+            await confirmInitialBottomAnchor(coordinator)
+            loadRequests.removeAll()
+
+            let targetMessageID = messages.last!.objectID
+            let anchorIntent = coordinator.beginLocalReplySend()
+            // The send's scroll sleeps one frame before its slide, and the copy is published then.
+            publishDuringSleep = {
+                for _ in 0..<publications {
+                    coordinator.handleSentReplyEchoContentPublished(messageCount: messages.count) {
+                        echoSteps.append($0)
+                    }
+                }
+            }
+            coordinator.handleReplyOptimisticMessagePersisted(
+                targetMessageID: targetMessageID,
+                anchorIntent: anchorIntent,
+                messageCount: messages.count,
+                totalMessageCount: messages.count,
+                isInitialWindowLoaded: true
+            ) { step in
+                sendSteps.append(step)
+            }
+            await waitUntil { echoSteps.count == 2 }
+            XCTAssertTrue(sendSteps.isEmpty, "The send's scroll was replaced before its slide: \(sendSteps)")
+            XCTAssertEqual(echoSteps.map(\.logMessage), Self.echoContentScroll)
+            XCTAssertTrue(loadRequests.isEmpty, "A send's scroll loads no window: \(loadRequests)")
+            reportBottomAnchorOffscreenWithoutGrowth(coordinator)
+            sleeps.removeAll()
+
+            // The fake clock has not advanced: the 0.2s slide is still in flight.
+            coordinator.handleReplySendAdmitted(
+                targetMessageID: targetMessageID,
+                anchorIntent: anchorIntent,
+                messageCount: messages.count,
+                totalMessageCount: messages.count,
+                isInitialWindowLoaded: true
+            ) { step in
+                admissionSteps.append(step)
+            }
+            await waitUntil { admissionSteps.count == 1 }
+
+            let slideNanoseconds = UInt64(UIConfig.scrollAnimationDuration * 1_000_000_000)
+            let admissionDelayNanoseconds = UInt64(
+                max(UIConfig.initialScrollDelay, UIConfig.scrollAnimationDuration) * 1_000_000_000
+            )
+            XCTAssertEqual(
+                sleeps, [admissionDelayNanoseconds, slideNanoseconds],
+                "Admission did not wait out the slide made in the send's place (\(publications) publications)"
+            )
+            XCTAssertEqual(admissionSteps.last?.logMessage, "ChatView reply-admission stabilization -> bottom anchor")
+        }
+    }
+
+    /// The publication's scroll keeps its own gate in another's place (`countScrollRevision`),
+    /// also where that one had none (the field's here): a reader who takes the transcript
+    /// over before it starts is neither scrolled nor has the latest window loaded under them,
+    /// which would take a reader in history to the newest messages.
+    ///
+    /// Revert-check: without `isCurrent` in `handleSentReplyEchoContentPublished`'s
+    /// `scrollToBottom` the window is loaded and the transcript scrolled.
+    ///
+    /// HONEST SCOPE: this passes on the scroll as first written, which had the gate and
+    /// loaded no window. It pins that the load taken over stays behind the gate.
+    func testSentReplyEchoContentPublished_overTheFieldsWaitingScroll_thenTheReaderTakesOver_loadsAndScrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        var loadRequests: [Int?] = []
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(
+            clock: clock,
+            loadLatestWindowIfNeeded: { loadRequests.append($0) }
+        )
+        loadRequests.removeAll()
+
+        coordinator.handleTextFieldFocusChange(
+            isFocused: false, messageCount: 2, isInitialWindowLoaded: true
+        ) { _ in XCTFail("The field's scroll was replaced before its slide") }
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("A reader who took the transcript over must not be scrolled by an echo published before")
+        }
+        // A trackpad, a mouse wheel or an interactive dismissal: it does not cancel the
+        // scroll's task, as a drag does (`handleUserScrollInteraction`).
+        coordinator.handleUserScrollPhaseBegan()
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertTrue(loadRequests.isEmpty, "The latest window was loaded under a reader who took over: \(loadRequests)")
+    }
+
     // MARK: - Text size (architecture review 2026-11, gap-accessibility-architecture#4)
 
     /// The reader is at rest at the bottom, the reveal's follow long expired, and changes the text
@@ -10089,6 +10978,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
     /// viewport, so its end is the viewport's bottom.
     private func makeRevealedCoordinatorAtRestWithExpiredFollow(
         clock: TextSizeTestClock,
+        loadLatestWindowIfNeeded: @escaping (Int?) async -> Void = { _ in },
+        sleep: @escaping ChatMessagesCoordinator.Sleep = { _ in },
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws -> ChatMessagesCoordinator {
@@ -10100,6 +10991,8 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         let coordinator = makeUnreadCoordinator(
             markConversationAsReadIfNeeded: {},
             markUnreadInboxMessagesAsReadIfNeeded: { _ in },
+            loadLatestWindowIfNeeded: loadLatestWindowIfNeeded,
+            sleep: sleep,
             now: { clock.now }
         )
         coordinator.handleAppear(

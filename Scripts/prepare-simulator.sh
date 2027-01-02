@@ -9,6 +9,10 @@
 # (append it to $GITHUB_ENV in CI); all progress output goes to stderr.
 set -euo pipefail
 
+# The same toolchain the codex-*.sh wrappers use, which this runs ahead of: on a Mac
+# whose xcode-select names Command Line Tools, xcrun finds no simctl without it.
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+
 APP_BUNDLE_ID="com.esc.inboxchat"
 
 DEVICE_ID="${SIMULATOR_ID:-}"

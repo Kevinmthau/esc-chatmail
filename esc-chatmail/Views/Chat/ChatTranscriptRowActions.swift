@@ -1,10 +1,12 @@
 import SwiftUI
+import Combine
 import CoreData
 
 /// What a transcript row asks its chat to do: open a message in the reader, run a failed
-/// send's recovery, or record that its message was shown. One for the chat's life: `ChatMessagesView` holds it as a `StateObject`, made
-/// once, as its session is. It publishes nothing; `ObservableObject` is only what lets the view
-/// keep it.
+/// send's recovery, record that its message was shown, or hear that its bubble has published
+/// the echo of a sent reply. One for the chat's life: `ChatMessagesView` holds it as a
+/// `StateObject`, made once, as its session is. It publishes no change of its own;
+/// `ObservableObject` is only what lets the view keep it.
 ///
 /// The rows' closures call this and capture nothing else of the chat. A bubble is `Equatable`
 /// on its value inputs (`MessageBubbleInputs`), so a row whose inputs did not change keeps the
@@ -30,6 +32,19 @@ final class ChatTranscriptRowActions: ObservableObject {
         self.focus = focus
         self.openFullMessageInReader = openFullMessage
         self.lastViewedStamper = lastViewedStamper ?? .shared
+    }
+
+    /// Sent when a row's bubble has published Gmail's echo of a reply over the reply it showed
+    /// (`noteSentReplyEchoContentPublished`). An event and not a call into the coordinator:
+    /// the scroll that answers it takes the transcript's scroll proxy and message count as
+    /// they are when it is heard, which a row's closure kept from an older pass does not have
+    /// (`ChatMessagesView`'s `onReceive`).
+    let sentReplyEchoContentPublications = PassthroughSubject<Void, Never>()
+
+    /// A row's bubble has just published an echo's content where it showed the sent reply
+    /// (`MessageBubble.onSentReplyEchoContentPublished`).
+    func noteSentReplyEchoContentPublished() {
+        sentReplyEchoContentPublications.send()
     }
 
     /// A row's view entered the transcript: its message counts as shown

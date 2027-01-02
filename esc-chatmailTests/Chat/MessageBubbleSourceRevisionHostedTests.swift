@@ -70,7 +70,8 @@ final class MessageBubbleSourceRevisionHostedTests: XCTestCase {
                 isEffectivelyOneToOneConversation: true,
                 transcriptWidth: 390,
                 onOpenFullMessage: { _, _ in },
-                onSendRecoveryAction: { _ in }
+                onSendRecoveryAction: { _ in },
+                onSentReplyEchoContentPublished: {}
             )
             .environmentObject(dependencies)
         )

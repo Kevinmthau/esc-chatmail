@@ -458,7 +458,7 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
             fullEmailOpener: InertRowFullEmailOpener(), originalEmailSourceWarmer: InertRowSourceWarmer(),
             prefetchedSenderName: row.prefetchedSenderName,
             isEffectivelyOneToOneConversation: isOneToOne, transcriptWidth: 370,
-            onOpenFullMessage: { _, _ in }, onSendRecoveryAction: { _ in })
+            onOpenFullMessage: { _, _ in }, onSendRecoveryAction: { _ in }, onSentReplyEchoContentPublished: {})
             .frame(width: 370)
             .environment(\.managedObjectContext, fixture.context)
             .environmentObject(fixture.dependencies)
@@ -511,7 +511,8 @@ final class MessageRowAccessibilityHostedTests: XCTestCase {
             isNewestInTranscript: isNewest,
             style: style,
             onOpenFullMessage: { _, source in events.opened.append(source) },
-            onSendRecoveryAction: { _ in }
+            onSendRecoveryAction: { _ in },
+            onSentReplyEchoContentPublished: {}
         )
         let host = try mountInTestWindow(
             VStack(spacing: 0) {

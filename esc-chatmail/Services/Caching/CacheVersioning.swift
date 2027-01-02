@@ -199,7 +199,9 @@ enum CacheVersioning {
     /// the verdict (`FirmTemplateSignature`).
     /// 24: the template in two scripts leaves the cleaned HTML as another of the firm's people fills
     /// it in too, a road over its district among its rows, and its logo with it.
-    static let richContentVerdictEpoch: Int16 = 24
+    /// 25: from that change's code review, the template's logo leaves the cleaned HTML where it has a
+    /// paragraph of its own and a blank line opens the paragraph of the rows under it.
+    static let richContentVerdictEpoch: Int16 = 25
 
     /// Embedded in email preview snapshot cache keys. Bump when the preview
     /// renderer's visual output changes, or what it keeps on disk does. v5: the

@@ -108,7 +108,7 @@ final class MessageBubbleInputsTests: XCTestCase {
     }
 
     /// Everything `MessageBubble` stores is its inputs, its three services, its view model,
-    /// two environment values, three `@State`s and two closures, so a value added beside them
+    /// two environment values, three `@State`s and three closures, so a value added beside them
     /// fails this. `==` compares `inputs` alone, and a value stored outside it would let a row
     /// whose value changed keep its old body.
     ///
@@ -131,6 +131,7 @@ final class MessageBubbleInputsTests: XCTestCase {
             "layoutDirection",
             "onOpenFullMessage",
             "onSendRecoveryAction",
+            "onSentReplyEchoContentPublished",
             "originalEmailSourceWarmer",
             "pendingSendRecoveryAction",
             "viewModel"
@@ -165,7 +166,8 @@ final class MessageBubbleInputsTests: XCTestCase {
             rootView: MessageBubble(message: row, messageBubbleLoader: loader,
                 fullEmailOpener: InertBubbleFullEmailOpener(), originalEmailSourceWarmer: InertBubbleSourceWarmer(),
                 prefetchedSenderName: row.prefetchedSenderName, isEffectivelyOneToOneConversation: false,
-                transcriptWidth: 370, style: .mac, onOpenFullMessage: { _, _ in }, onSendRecoveryAction: { _ in })
+                transcriptWidth: 370, style: .mac, onOpenFullMessage: { _, _ in }, onSendRecoveryAction: { _ in },
+                onSentReplyEchoContentPublished: {})
                 .frame(width: 370).fixedSize(horizontal: false, vertical: true)
                 .environment(\.managedObjectContext, viewContext).environmentObject(dependencies))
         defer { host.close() }
@@ -214,7 +216,8 @@ final class MessageBubbleInputsTests: XCTestCase {
             isNewestInTranscript: isNewestInTranscript,
             style: style,
             onOpenFullMessage: { _, _ in },
-            onSendRecoveryAction: onSendRecoveryAction
+            onSendRecoveryAction: onSendRecoveryAction,
+            onSentReplyEchoContentPublished: {}
         )
     }
 }

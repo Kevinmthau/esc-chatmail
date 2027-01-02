@@ -76,6 +76,12 @@ struct MessageBubble: View, Equatable {
     /// path as the long-press menu; the bubble never sends anything itself. Outside `==`, like
     /// `onOpenFullMessage`.
     let onSendRecoveryAction: (FailedSendRecoveryPolicy.Action) -> Void
+    /// Called when this bubble has published Gmail's echo of a reply over the reply it showed
+    /// until then (`MessageBubbleViewModel.loadIfNeeded`'s `onPublishedOverAnotherMessage`), in
+    /// the turn it is published and so before the row is laid out again. The transcript
+    /// scrolls a reader at its end to the end of a row that grows there. Outside `==`, like
+    /// `onOpenFullMessage`.
+    let onSentReplyEchoContentPublished: () -> Void
 
     /// The inputs alone: closures and services never compare equal across passes, and the
     /// view model and `@State` are SwiftUI's to track.
@@ -171,7 +177,8 @@ struct MessageBubble: View, Equatable {
         isNewestInTranscript: Bool = false,
         style: MessageBubbleStyle = .standard,
         onOpenFullMessage: @escaping (NSManagedObjectID, EmailReaderOpenSource) -> Void,
-        onSendRecoveryAction: @escaping (FailedSendRecoveryPolicy.Action) -> Void
+        onSendRecoveryAction: @escaping (FailedSendRecoveryPolicy.Action) -> Void,
+        onSentReplyEchoContentPublished: @escaping () -> Void
     ) {
         self.inputs = MessageBubbleInputs(
             message: message,
@@ -187,6 +194,7 @@ struct MessageBubble: View, Equatable {
         self.originalEmailSourceWarmer = originalEmailSourceWarmer
         self.onOpenFullMessage = onOpenFullMessage
         self.onSendRecoveryAction = onSendRecoveryAction
+        self.onSentReplyEchoContentPublished = onSentReplyEchoContentPublished
         // StateObject evaluates the request and memory-only analysis lookup once per mount.
         // A warm row starts with its resolved attachment layout; a cold row keeps its source
         // hint. Gmail's echo retains this view model and refreshes through loadIfNeeded.
@@ -381,7 +389,13 @@ struct MessageBubble: View, Equatable {
         // Gmail's echo replaces an optimistic reply (`ChatMessageDisplayIdentity`), and the load
         // must re-run for the new message even if no signature input happened to change.
         .task(id: LoadTaskID(messageID: message.id, signature: currentLoadSignature)) {
-            await viewModel.loadIfNeeded(using: loadContext(contentSignature: currentLoadSignature))
+            // The second closure runs when an echo's content replaces the sent text, which
+            // this bubble kept through the echo's load: the row's height changes at the next
+            // layout, however long the load took.
+            await viewModel.loadIfNeeded(
+                using: loadContext(contentSignature: currentLoadSignature),
+                onPublishedOverAnotherMessage: onSentReplyEchoContentPublished
+            )
         }
         .task(id: isSendPending) {
             await revealSendingAfterGracePeriod(isSendPending: isSendPending)

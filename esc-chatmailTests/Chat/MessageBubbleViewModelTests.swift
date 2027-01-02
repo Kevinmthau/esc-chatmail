@@ -743,6 +743,139 @@ final class MessageBubbleViewModelTests: XCTestCase {
         XCTAssertFalse(showsLoadingPlaceholder())
     }
 
+    /// A load says when it publishes one message's content over another's, through an echo's
+    /// swap: the reply's own load does not, the echo's does, asking for the echo again does
+    /// not, and a refresh of the echo, which publishes over the echo's own content, does not.
+    /// The bubble's load task hands this on to the transcript
+    /// (`MessageBubble.onSentReplyEchoContentPublished`): it is when a row whose echo is laid
+    /// out taller than the reply changes height.
+    ///
+    /// Revert-check: `apply` in `MessageBubbleViewModel` answering false whatever
+    /// `appliedMessageID` holds fails the echo's count; leaving `appliedMessageID` unset there
+    /// fails it too.
+    func testLoadIfNeeded_echoPublishedOverTheSentReply_saysSoOnce() async {
+        let loader = MockMessageBubbleLoader(
+            senderResults: [],
+            contentResults: [
+                Self.makeContentResult(text: "Sent body", inlineContentID: "cid-optimistic"),
+                Self.makeContentResult(text: "Echo body", inlineContentID: "cid-echo"),
+                Self.makeContentResult(text: "Echo body, refreshed", inlineContentID: "cid-echo-2")
+            ]
+        )
+        let viewModel = MessageBubbleViewModel(loader: loader)
+        func echoContext(signature: String) -> MessageBubbleLoadContext {
+            makeContext(
+                messageID: "gmail-echo-id",
+                displayIdentityKey: "outbound:optimistic-uuid",
+                signature: signature,
+                includesSenderRequest: false
+            )
+        }
+        var publicationsOverAnotherMessage = 0
+
+        await viewModel.loadIfNeeded(
+            using: makeContext(
+                messageID: "optimistic-uuid",
+                displayIdentityKey: "outbound:optimistic-uuid",
+                signature: "sig-optimistic",
+                includesSenderRequest: false
+            )
+        ) { publicationsOverAnotherMessage += 1 }
+        XCTAssertEqual(publicationsOverAnotherMessage, 0, "The reply's own load replaced no other message")
+
+        await viewModel.loadIfNeeded(using: echoContext(signature: "sig-echo")) {
+            // In the turn the echo is published: its content is what the view model holds.
+            XCTAssertEqual(viewModel.fullTextContent, "Echo body")
+            publicationsOverAnotherMessage += 1
+        }
+        XCTAssertEqual(publicationsOverAnotherMessage, 1, "The echo was published over the reply and did not say so")
+
+        await viewModel.loadIfNeeded(using: echoContext(signature: "sig-echo")) {
+            publicationsOverAnotherMessage += 1
+        }
+        XCTAssertEqual(publicationsOverAnotherMessage, 1, "A load that published nothing said it replaced a message")
+
+        await viewModel.loadIfNeeded(using: echoContext(signature: "sig-echo-2")) {
+            publicationsOverAnotherMessage += 1
+        }
+        XCTAssertEqual(publicationsOverAnotherMessage, 1, "A refresh of the echo is no swap")
+        XCTAssertEqual(viewModel.fullTextContent, "Echo body, refreshed")
+    }
+
+    /// An echo's first load comes back incomplete, so the reply's content stays on screen, and
+    /// the load that does publish the echo still says whose content it replaced: the row
+    /// changes height at that one, not at the first.
+    ///
+    /// Revert-check: `MessageBubbleViewModel.apply` deciding `replacesAnotherMessage` from the
+    /// message the load before this one was for (what `loadingMessageID` held as the load
+    /// began) in place of `appliedMessageID`: the incomplete load was the echo's already, so
+    /// the second says nothing. (Measured 2027-01-01; that also fails the next test, which the
+    /// load before does not blank.)
+    func testLoadIfNeeded_echoPublishedAfterAnIncompleteLoad_stillSaysItReplacedTheReply() async {
+        let loader = MockMessageBubbleLoader(
+            senderResults: [],
+            contentResults: [
+                Self.makeContentResult(text: "Sent body", inlineContentID: "cid-optimistic"),
+                MessageBubbleContentResult(
+                    fullTextContent: nil, hasRichHTMLContent: false, sharedDocumentLinks: [],
+                    forwardedDisplayContent: nil, htmlAnalysis: .empty, isComplete: false
+                ),
+                Self.makeContentResult(text: "Echo body", inlineContentID: "cid-echo")
+            ]
+        )
+        let viewModel = MessageBubbleViewModel(loader: loader)
+        let echoContext = makeContext(
+            messageID: "gmail-echo-id",
+            displayIdentityKey: "outbound:optimistic-uuid",
+            signature: "sig-echo",
+            includesSenderRequest: false
+        )
+        await viewModel.loadIfNeeded(
+            using: makeContext(
+                messageID: "optimistic-uuid",
+                displayIdentityKey: "outbound:optimistic-uuid",
+                signature: "sig-optimistic",
+                includesSenderRequest: false
+            )
+        )
+        var publicationsOverAnotherMessage = 0
+
+        await viewModel.loadIfNeeded(using: echoContext) { publicationsOverAnotherMessage += 1 }
+        XCTAssertEqual(publicationsOverAnotherMessage, 0, "An incomplete load published nothing")
+        XCTAssertEqual(viewModel.fullTextContent, "Sent body")
+
+        await viewModel.loadIfNeeded(using: echoContext) { publicationsOverAnotherMessage += 1 }
+        XCTAssertEqual(publicationsOverAnotherMessage, 1)
+        XCTAssertEqual(viewModel.fullTextContent, "Echo body")
+    }
+
+    /// A message under another display identity is no swap: its load blanks the bubble first,
+    /// so what it publishes replaces nothing on screen.
+    ///
+    /// Revert-check: without `appliedMessageID = nil` where `MessageBubbleViewModel.loadIfNeeded`
+    /// blanks the content, the second load says it replaced a message.
+    func testLoadIfNeeded_anotherMessageUnderAnotherIdentity_isNoSwap() async {
+        let loader = MockMessageBubbleLoader(
+            senderResults: [],
+            contentResults: [
+                Self.makeContentResult(text: "First", inlineContentID: "cid-first"),
+                Self.makeContentResult(text: "Second", inlineContentID: "cid-second")
+            ]
+        )
+        let viewModel = MessageBubbleViewModel(loader: loader)
+        var publicationsOverAnotherMessage = 0
+
+        await viewModel.loadIfNeeded(
+            using: makeContext(messageID: "msg-first", signature: "sig-first", includesSenderRequest: false)
+        ) { publicationsOverAnotherMessage += 1 }
+        await viewModel.loadIfNeeded(
+            using: makeContext(messageID: "msg-second", signature: "sig-second", includesSenderRequest: false)
+        ) { publicationsOverAnotherMessage += 1 }
+
+        XCTAssertEqual(publicationsOverAnotherMessage, 0)
+        XCTAssertEqual(viewModel.fullTextContent, "Second")
+    }
+
     /// An incoming row with a stored preview and no stored rich-content verdict, sampled the way
     /// the views sample it (`MessageBubble.showHTMLPreview`, then `MessageContentView.textContent`)
     /// on a fresh mount's first pass, before anything has started the load; while its first load
