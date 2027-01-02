@@ -21,10 +21,11 @@ import OSLog
 /// and the test says so before the echo is saved.
 ///
 /// And where the echo is laid out taller than the reply, the transcript must still end at its
-/// end, whenever the echo comes (the second test).
+/// end, whenever the echo comes (the second test) and however long its bubble takes to load it
+/// (the third).
 ///
 /// And where Gmail replaced the echoes' Message-IDs, two replies swapped in one save must
-/// each be paired with its own echo, which only the send records name (the third test).
+/// each be paired with its own echo, which only the send records name (the fourth test).
 ///
 /// Hygiene is the reveal suite's: a main-queue view context, `NobodyContactsResolver`, an
 /// `HTMLContentHandler` in a temporary directory, the test's own auth session, message IDs
@@ -118,17 +119,24 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
     /// That the content grows at all is also what says the transcript took the swap: a
     /// transcript still showing the reply has the reply's height.
     ///
-    /// Revert-check: without `sentReplyEchoSwaps.send()` in
-    /// `VirtualScrollState.handleViewContextChange`, or with
-    /// `ChatMessagesCoordinator.handleSentReplyEchoSwap` arming nothing, the wait for the
-    /// transcript's end times out.
+    /// HONEST SCOPE: three things bring the transcript to its end here, and this test does not
+    /// tell them apart: the swap's follow, the scroll the swap parks for the echo's layout
+    /// (`ChatMessagesCoordinator.handleSentReplyEchoSwap`), and the scroll made when the
+    /// echo's bubble publishes its content (`handleSentReplyEchoContentPublished`). Measured
+    /// on the iOS 27.3 simulator (2027-01-01): with the swap arming nothing the third still
+    /// ends it at the bottom, with the publication unheard the swap's two do, and only with
+    /// both gone is it left 484 points short. So nothing reverted alone fails this test; it
+    /// is the swap as the app makes it, with the load as fast as this machine makes it. Each
+    /// answer is pinned where it can be told from the others: the follow and the parked scroll
+    /// by `ChatMessagesCoordinatorTests`' `testSentReplyEchoSwap_` tests, and in a mounted
+    /// chat by the next test here, which asks first that the swap was heard and its scroll
+    /// made, and then for the third.
     ///
-    /// HONEST SCOPE: the swap answers in two ways, and on this Mac's iOS 27.0 its follow scrolls
-    /// on the growth's report before the scroll it parks for the echo's layout runs, so this
-    /// test alone does not tell the two apart here. On CI's iOS 26.5 the follow never saw that
-    /// report and the transcript stayed 484 points above its end (runs of `fc07bb4b5` and
-    /// `91f3b5f5d`); the parked scroll is pinned by `ChatMessagesCoordinatorTests`'
-    /// `testSentReplyEchoSwap_withNoGrowthReport_scrollsOnceTheEchosLayoutIsPublished`.
+    /// On CI's iOS 26.5 the follow never saw the growth's report and the transcript stayed 484
+    /// points above its end (runs of `fc07bb4b5` and `91f3b5f5d`), and after the parked scroll
+    /// was added this test still failed there twice, the same 484 points (2026-12-20 on main,
+    /// 2027-01-01 on PR 776): the bubble keeps the sent text until its load of the echo ends,
+    /// and in those runs the load ended after the parked scroll had run.
     func testMountedTranscript_echoTallerThanItsReply_afterEveryFollowExpired_endsAtTheBottom() async throws {
         reportTheTranscriptsDiagnosticsOnFailure()
         let fixture = try makeFixture(messageCount: 30)
@@ -185,6 +193,142 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         measurement.lifetime = .keepAlways
         add(measurement)
         XCTAssertLessThan(largestDistance, 2, "The transcript left its end after the echo was laid out")
+    }
+
+    /// The taller echo again, with its bubble's load of it held until the swap's own answers
+    /// are spent: the scroll parked for the echo's layout has run, over a bubble that still
+    /// shows the sent text, and the swap's follow has expired. That is the order two CI runs
+    /// fell into by chance (2026-12-20, 2027-01-01), where the load only had to outlast the
+    /// scroll because iOS 26.5's follow hears of no such growth; holding it past the follow
+    /// makes the same of every runtime. The bubble then publishes the echo, the row grows, and
+    /// the transcript must end at its end: the bubble says so and the coordinator scrolls
+    /// once more (`MessageBubble.onSentReplyEchoContentPublished`,
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished`).
+    ///
+    /// Revert-check: without `onPublishedOverAnotherMessage:` in `MessageBubble`'s load task,
+    /// or without the `onReceive` of `rowActions.sentReplyEchoContentPublications` in
+    /// `ChatMessagesView`, the transcript stays 484 points above its end, the wait for its
+    /// end times out and no publication is logged. With `scheduleCountChangeScroll` in place
+    /// of `scrollToBottom` in `handleSentReplyEchoContentPublished` the publication is logged
+    /// and the transcript stays 484 points short all the same: the scroll view still calls
+    /// the reply's slide under way, and the scroll is left to it. With
+    /// `handleSentReplyEchoSwap` arming nothing the test stops sooner, at the swap's own
+    /// line, which is then not logged.
+    ///
+    /// HONEST SCOPE: the load is held at the one place every bubble's load passes first, its
+    /// account capture (`HeldContentLoads`), not made slow the way a device makes it. And the
+    /// follow's grace is waited out by the clock, three and a half seconds for its three: a
+    /// longer grace in the coordinator would leave the follow live here, and on a runtime
+    /// whose follow hears the growth this test would then pass by the follow.
+    func testMountedTranscript_echoTallerThanItsReply_publishedAfterTheSwapsScrollAndFollow_endsAtTheBottom() async throws {
+        reportTheTranscriptsDiagnosticsOnFailure()
+        // The coordinator's word on the swap and on the publication are info lines, and this
+        // test reads them. The teardown that call registered puts the configuration back.
+        if LoggerConfiguration.current.minimumLevel > .info {
+            LoggerConfiguration.current.minimumLevel = .info
+        }
+        let fixture = try makeFixture(messageCount: 30, holdingContentLoads: true)
+        let contentLoads = try XCTUnwrap(fixture.contentLoads)
+        // Whatever this test does, no load stays held past it.
+        addTeardownBlock { await contentLoads.release() }
+        var outcomes: [ChatMessagesCoordinator.InitialRevealOutcome] = []
+        let host = try mountInNavigationStack(
+            EchoHarness(
+                conversation: fixture.conversation,
+                viewModel: fixture.viewModel,
+                chatDependencies: fixture.chatDependencies,
+                onInitialReveal: { outcomes.append($0) }
+            )
+            .environmentObject(fixture.dependencies)
+        )
+        defer { unmount(host) }
+        await waitUntil(timeout: 10) { !outcomes.isEmpty }
+        guard case .confirmed? = outcomes.first else {
+            return XCTFail("The reveal was not confirmed: \(outcomes)")
+        }
+        let transcript = try XCTUnwrap(transcriptScrollView(in: host.view))
+
+        let reply = try await storeOptimisticReply(in: fixture, shownBy: transcript, restingFor: 0.5)
+        let heightBeforeEcho = transcript.contentSize.height
+
+        let tallerText = (1...8)
+            .map { "Line \($0) of what Gmail's copy of the reply says." }
+            .joined(separator: "\n\n")
+        await contentLoads.hold()
+        markTimeline("saving the echo, its bubble's load held")
+        _ = try await saveEcho(of: reply, gmailID: "send-echo-\(fixture.idSuffix)", body: tallerText, in: fixture)
+        markTimeline("echo saved")
+
+        // The echo's bubble has asked for its content, so the transcript took the swap.
+        await waitUntil(timeout: 10) { await contentLoads.heldLoadCount() > 0 }
+        markTimeline("the echo's load is held")
+        // At rest for longer than a follow's grace (3 s): the swap's follow has expired, and
+        // the scroll it parked ran long before, a twentieth of a second after the swap's
+        // layout was published.
+        let restingUntil = Date().addingTimeInterval(3.5)
+        while Date() < restingUntil {
+            sampleGeometry(of: transcript)
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let diagnosticsStart = self.diagnosticsStart
+        let linesBeforeTheRelease = Self.chatViewDiagnostics(since: diagnosticsStart)
+        let swap = try XCTUnwrap(
+            linesBeforeTheRelease.lastIndex { $0.contains("ChatView sent reply replaced by its sync echo at the bottom") },
+            "The coordinator did not hear of the swap: \(linesBeforeTheRelease)"
+        )
+        XCTAssertTrue(
+            linesBeforeTheRelease[swap...].contains { $0.contains("ChatView animated scroll -> bottom anchor") },
+            "The swap's own scroll had not run when the echo's load was released"
+        )
+        XCTAssertEqual(
+            transcript.contentSize.height, heightBeforeEcho, accuracy: 1,
+            "The echo was laid out taller while its bubble's load was held"
+        )
+        XCTAssertLessThan(
+            abs(Self.distanceToBottom(of: transcript)), 2,
+            "The transcript left its end before the echo was published"
+        )
+
+        markTimeline("releasing the echo's load")
+        await contentLoads.release()
+        await waitUntil(timeout: 10, pollIntervalNanoseconds: 4_000_000) {
+            self.sampleGeometry(of: transcript)
+            return transcript.contentSize.height > heightBeforeEcho + 100
+        }
+        let growth = transcript.contentSize.height - heightBeforeEcho
+        await waitUntil(timeout: 5, pollIntervalNanoseconds: 4_000_000) {
+            self.sampleGeometry(of: transcript)
+            return abs(Self.distanceToBottom(of: transcript)) < 2
+        }
+        // And it stays there.
+        var largestDistance: CGFloat = 0
+        let sampleUntil = Date().addingTimeInterval(0.5)
+        while Date() < sampleUntil {
+            sampleGeometry(of: transcript)
+            largestDistance = max(largestDistance, abs(Self.distanceToBottom(of: transcript)))
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        // The coordinator's own word that the bubble told it, waited for by name: the log
+        // store can hand a line over after the line's effect is seen.
+        var publicationLines: [String] = []
+        await waitUntil(timeout: 10, pollIntervalNanoseconds: 100_000_000) {
+            publicationLines = Self.chatViewDiagnostics(since: diagnosticsStart).filter {
+                $0.contains("ChatView sync echo's content published in its bubble")
+            }
+            return !publicationLines.isEmpty
+        }
+        let measurement = XCTAttachment(
+            string: "the echo grew the content by \(growth) pt once published; at rest at most \(largestDistance) pt from its end; \(publicationLines)"
+        )
+        measurement.name = "Taller echo published late"
+        measurement.lifetime = .keepAlways
+        add(measurement)
+        XCTAssertLessThan(largestDistance, 2, "The transcript left its end after the echo was published in its bubble")
+        XCTAssertEqual(publicationLines.count, 1, "One bubble published one echo: \(publicationLines)")
+        XCTAssertTrue(
+            publicationLines.first?.contains("at the bottom -> a scroll once it is laid out") ?? false,
+            "The publication was not answered with a scroll: \(publicationLines)"
+        )
     }
 
     /// Two replies whose echoes sync stores in one save, each with the Message-ID Gmail gave it
@@ -541,6 +685,8 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         let viewModel: ChatViewModel
         let idSuffix: String
         let newestSeededDate: Date
+        /// The hold on the bubbles' content loads, where the fixture was made with one.
+        let contentLoads: HeldContentLoads?
     }
 
     private nonisolated static func ownReply(
@@ -563,7 +709,10 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             .build(in: context)
     }
 
-    private func makeFixture(messageCount: Int) throws -> Fixture {
+    /// - Parameter holdingContentLoads: the chat's bubbles load through a `HeldContentLoads`
+    ///   over the app's own recovery service, which `Fixture.contentLoads` then holds and
+    ///   releases. False leaves the loader as `Dependencies` makes it.
+    private func makeFixture(messageCount: Int, holdingContentLoads: Bool = false) throws -> Fixture {
         let stack = TestCoreDataStack()
         let messageActionsStack = MainQueueMessageActionsCoreDataStack(wrapping: stack)
         let viewContext: NSManagedObjectContext = messageActionsStack.viewContext
@@ -630,6 +779,24 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             participantLoader: participantLoader
         )
         let made = dependencies.makeChatDependencies()
+        let contentLoads = holdingContentLoads
+            ? HeldContentLoads(over: dependencies.htmlContentRecoveryService)
+            : nil
+        // The loader as `Dependencies.makeChatDependencies` builds it, with the hold in the
+        // recovery service's place.
+        let content = contentLoads.map { contentLoads in
+            ChatContentDependencies(
+                htmlContentHandler: made.content.htmlContentHandler,
+                originalEmailSourceWarmer: made.content.originalEmailSourceWarmer,
+                makeMessageBubbleLoader: {
+                    MessageBubbleLoader(
+                        contactsResolver: contactsResolver,
+                        htmlContentHandler: htmlContentHandler,
+                        htmlContentRecoveryService: contentLoads
+                    )
+                }
+            )
+        } ?? made.content
         let serializer = ConversationRollupMutationSerializer()
         let messageActions = MessageActions(
             coreDataStack: messageActionsStack,
@@ -639,7 +806,7 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
         )
         let chatDependencies = ChatDependencies(
             session: made.session,
-            content: made.content,
+            content: content,
             messaging: ChatMessagingDependencies(
                 messageActions: messageActions,
                 outboundMessageCoordinator: made.messaging.outboundMessageCoordinator,
@@ -668,7 +835,8 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
             conversation: conversation,
             viewModel: viewModel,
             idSuffix: idSuffix,
-            newestSeededDate: start.addingTimeInterval(TimeInterval((messageCount - 1) * 60))
+            newestSeededDate: start.addingTimeInterval(TimeInterval((messageCount - 1) * 60)),
+            contentLoads: contentLoads
         )
     }
 
@@ -734,6 +902,59 @@ final class ChatTranscriptSendEchoHostedTests: XCTestCase {
 
 /// What the reply says, and its echo where a test gives the echo no text of its own.
 private let sendEchoReplyText = "Sounds good, see you then!"
+
+/// The app's HTML recovery service with a hold on its account capture, which every bubble's
+/// content load asks for first (`MessageBubbleLoader.captureAccountWorkContext`): while held,
+/// a bubble that starts a load keeps what it shows, as it does for as long as a real load
+/// takes. Everything else is the service's own.
+private actor HeldContentLoads: HTMLContentRecovering {
+    private let service: any HTMLContentRecovering
+    private var isHolding = false
+    private var heldLoads: [CheckedContinuation<Void, Never>] = []
+
+    init(over service: any HTMLContentRecovering) {
+        self.service = service
+    }
+
+    /// Loads that start from now wait in `captureAccountGeneration`.
+    func hold() {
+        isHolding = true
+    }
+
+    /// Lets the held loads go on, and holds none that start later.
+    func release() {
+        isHolding = false
+        let released = heldLoads
+        heldLoads = []
+        released.forEach { $0.resume() }
+    }
+
+    func heldLoadCount() -> Int {
+        heldLoads.count
+    }
+
+    func captureAccountGeneration() async -> HTMLContentRecoveryAccountGeneration? {
+        if isHolding {
+            await withCheckedContinuation { heldLoads.append($0) }
+        }
+        return await service.captureAccountGeneration()
+    }
+
+    func isAccountGenerationCurrent(_ generation: HTMLContentRecoveryAccountGeneration) async -> Bool {
+        await service.isAccountGenerationCurrent(generation)
+    }
+
+    func recoverHTMLContent(messageId: String) async -> String? {
+        await service.recoverHTMLContent(messageId: messageId)
+    }
+
+    func recoverHTMLContent(
+        messageId: String,
+        expectedAccountGeneration: HTMLContentRecoveryAccountGeneration
+    ) async -> String? {
+        await service.recoverHTMLContent(messageId: messageId, expectedAccountGeneration: expectedAccountGeneration)
+    }
+}
 
 /// `ChatMessagesView` as `ChatView` mounts it on the iPhone, with a reply field focus of its
 /// own and nothing else of the chat screen.

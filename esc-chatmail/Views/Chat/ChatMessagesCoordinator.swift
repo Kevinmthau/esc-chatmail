@@ -2340,8 +2340,11 @@ final class ChatMessagesCoordinator: ObservableObject {
     ///   the follow below (no follow scroll, cancel or give-up was logged, and the transcript
     ///   ended 484 points above its end), where on iOS 27.0 it does;
     /// - a fresh follow, over a follow still live as the send's is
-    ///   (`armPostSendBottomFollow`), which answers growth a later report carries (a bubble
-    ///   whose content resolves after the scroll).
+    ///   (`armPostSendBottomFollow`), which answers growth a later report carries.
+    ///
+    /// Neither answers a copy whose bubble publishes it after that scroll has run where no
+    /// report carries the growth: the bubble keeps the sent text until its load of the copy
+    /// ends. `handleSentReplyEchoContentPublished` does.
     ///
     /// - Parameters:
     ///   - messageCount: the transcript's message count, which the scroll takes as an
@@ -2384,6 +2387,86 @@ final class ChatMessagesCoordinator: ObservableObject {
             .chatView,
             level: .info,
             "ChatView sent reply replaced by its sync echo at the bottom -> fresh bottom follow and a scroll once its layout is published \(trackedGeometryDescription)",
+            category: .ui
+        )
+    }
+
+    /// A bubble has published Gmail's copy of a reply over the reply it showed
+    /// (`MessageBubbleViewModel.loadIfNeeded`'s `onPublishedOverAnotherMessage`, by way of
+    /// `ChatTranscriptRowActions.sentReplyEchoContentPublications`), heard in the turn it is
+    /// published, so before the row is laid out again. The bubble keeps the sent text through
+    /// its load of the copy, so this, and not the layout the swap publishes, is when a copy
+    /// laid out taller than the reply grows the content, as long after the swap as the load
+    /// took.
+    ///
+    /// A reader at rest at the bottom is then slid to the content's end once the copy is laid
+    /// out, and corrected after the slide as an arrival is under the keyboard, on the swap's
+    /// own terms (`ChatTranscriptEchoSwapFollowPolicy`). They are read here, in the turn of
+    /// the publication: not carried from the swap, since the reader may have moved since, and
+    /// not read again when the slide is due, since where a report carries the copy's growth
+    /// it has by then pushed the anchor off screen. Like the scroll the swap parks it reads no
+    /// geometry report. That one runs `UIConfig.contentChangeScrollDelay` after the swap's
+    /// layout is published, and a load that ended later than that left the copy's growth to
+    /// the follow alone, which on CI's iOS 26.5 never hears of it: the mounted taller-echo
+    /// test ended 484 points above the content's end in two CI runs (2026-12-20 on main,
+    /// 2027-01-01 on PR 776), each with that one scroll logged and the transcript where it
+    /// was, and in the first the growth sampled a second after the echo's save. It takes the
+    /// place of that scroll where it has not run yet (one task key), and is a second scroll
+    /// to the place the transcript already rests at where the copy is no taller than the
+    /// reply.
+    ///
+    /// It is not an arrival's scroll (`scheduleCountChangeScroll`), which leaves its slide to
+    /// one already under way for an arrival not yet confirmed at the bottom. The copy is such
+    /// an arrival until a geometry report confirms it, a copy the size of the reply changes
+    /// no geometry, and the slide under way is the swap's own, toward the end the content had
+    /// before it grew. The scroll view can also call that slide under way long after it is
+    /// over: one made over no distance left the scroll phase at `.animating` until the next
+    /// scroll (iOS 27.3 simulator, 2027-01-01, five seconds in the mounted test). Sent as an
+    /// arrival's, this scroll was dropped there and the mounted test stayed 484 points short.
+    ///
+    /// No follow is armed here: the swap's is a fresh one, and arming another over it would
+    /// end a check of its scroll in flight.
+    ///
+    /// - Parameter messageCount: the transcript's message count, as the swap's scroll takes
+    ///   it.
+    func handleSentReplyEchoContentPublished(
+        messageCount: Int,
+        scrollAction: @escaping BottomAnchorAction
+    ) {
+        guard messageCount > 0,
+              ChatTranscriptEchoSwapFollowPolicy.armsFollow(
+                wasBottomAnchorVisible: isTrackedBottomAnchorVisible,
+                isTranscriptRevealed: isReadyToShow,
+                isChatVisible: isVisible,
+                isShowingLatestWindow: isTrackedShowingLatestWindow,
+                isUserScrollTakeoverActive: isUserScrollTakeoverActive,
+                isUserScrollInteractionActive: isTrackedUserScrollInteractionActive,
+                isScrollPhaseUserDriven: isTrackedScrollPhaseUserDriven
+              ) else {
+            Log.diagnostic(
+                .chatView,
+                level: .info,
+                "ChatView sync echo's content published in its bubble -> no scroll revealed=\(isReadyToShow) visible=\(isVisible) latest=\(isTrackedShowingLatestWindow) takeover=\(isUserScrollTakeoverActive) finger=\(isTrackedUserScrollInteractionActive) userPhase=\(isTrackedScrollPhaseUserDriven) \(trackedGeometryDescription)",
+                category: .ui
+            )
+            return
+        }
+        // A reader who takes the transcript over before a step runs ends it, as they end an
+        // arrival's (`discardPendingArrivals`, `handleUserScrollInteraction`).
+        let revision = countScrollRevision
+        scrollToBottom(
+            messageCount: messageCount,
+            delay: UIConfig.contentChangeScrollDelay,
+            includeStabilizationStep: true,
+            knownTotalCount: messageCount,
+            reloadLatestWindow: false,
+            isCurrent: { [weak self] in self?.countScrollRevision == revision },
+            scrollAction: scrollAction
+        )
+        Log.diagnostic(
+            .chatView,
+            level: .info,
+            "ChatView sync echo's content published in its bubble at the bottom -> a scroll once it is laid out \(trackedGeometryDescription)",
             category: .ui
         )
     }

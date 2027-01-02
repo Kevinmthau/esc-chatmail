@@ -1037,6 +1037,235 @@ final class ChatMessagesCoordinatorTests: XCTestCase {
         ) { _ in XCTFail("A swap at the end of a historical window must not follow") }
     }
 
+    // MARK: - A sent reply's echo published in its bubble (the flaky taller-echo test, 2027-01-01)
+
+    /// The slide and its correction that answer an echo's content published in its bubble.
+    private static let echoContentScroll = [
+        "ChatView animated scroll -> bottom anchor",
+        "ChatView stabilization scroll after content change -> bottom anchor"
+    ]
+
+    /// The swap as the view reports it, through the scroll it parks: the echo's insertion, and
+    /// the window that publishes it.
+    private func swapSentReplyForItsEcho(
+        in coordinator: ChatMessagesCoordinator,
+        scrollAction: @escaping ChatMessagesCoordinator.BottomAnchorAction
+    ) {
+        let echoID = makeMessageObjectID("echo")
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        let event = VirtualScrollInsertedMessageEvent(id: UUID(), messageIDs: [echoID])
+        coordinator.handleInsertedVisibleMessageEvent(event, isShowingLatestWindow: true, isBottomAnchorVisible: true)
+        coordinator.handleRefreshedInsertedMessageEvent(
+            .init(eventID: event.id, layoutID: UUID(), messageIDsInLatestWindow: [echoID]),
+            scrollAction: scrollAction
+        )
+    }
+
+    /// The echo's bubble publishes its content after the swap's own scroll has run, and no
+    /// geometry report carries the growth, as on CI's iOS 26.5: the reader at rest at the
+    /// bottom is slid to it once more, and corrected after the slide. Until this the swap's
+    /// scroll was the only answer there, and it ran `UIConfig.contentChangeScrollDelay` after
+    /// the swap's layout was published, whenever the bubble's load ended
+    /// (`MessageBubbleViewModel.loadIfNeeded` keeps the sent text until then): the mounted
+    /// test ended 484 points above the content's end in two CI runs.
+    ///
+    /// Revert-check: without `scrollToBottom` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` no scroll is made, and
+    /// with `includeStabilizationStep: false` there the slide has no correction.
+    func testSentReplyEchoContentPublished_afterTheSwapsScrollRan_withNoGrowthReport_slidesToTheBottomAndCorrects() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        let stepsOfTheSwap = anchorSteps.count
+        XCTAssertGreaterThan(stepsOfTheSwap, 0, "The swap's own scroll did not run")
+
+        // Long after: past the swap's follow too, which so answers nothing here.
+        clock.now += 5
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.dropFirst(stepsOfTheSwap).map(\.logMessage), Self.echoContentScroll,
+            "The echo's content was published and the transcript was not taken to its end: \(anchorSteps)"
+        )
+    }
+
+    /// The state the mounted test was in when the first build of this fix left it 484 points
+    /// short (iOS 27.3 simulator, 2027-01-01): the scroll view still calls a slide under way,
+    /// as it does from a slide over no distance until its next scroll, and the echo is an
+    /// arrival no geometry report has confirmed, whose slide the swap's scroll started. An
+    /// arrival's scroll leaves its slide to the one under way and holds its correction until
+    /// that ends, so sent as one, the publication's scroll was never made.
+    ///
+    /// Revert-check: with `scheduleCountChangeScroll` in place of `scrollToBottom` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` no step is made.
+    func testSentReplyEchoContentPublished_whileTheScrollViewStillCallsTheSwapsSlideUnderWay_scrollsAllTheSame() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+        // The reply's own slide, over no distance, which the scroll view never reports over.
+        coordinator.handleProgrammaticScrollPhaseChange(isAnimating: true) { anchorSteps.append($0) }
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        XCTAssertEqual(
+            anchorSteps.map(\.animated), [true],
+            "The swap's slide is made and its correction held until the slide is reported over"
+        )
+
+        clock.now += 5
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.dropFirst().map(\.logMessage), Self.echoContentScroll,
+            "A slide the scroll view still calls under way swallowed the publication's scroll: \(anchorSteps)"
+        )
+    }
+
+    /// Where a geometry report does carry the copy's growth it comes between the publication
+    /// and its slide (iOS 27.3 simulator, 2027-01-01: 4 ms after the one, 55 ms before the
+    /// other), with the anchor pushed off screen by the copy itself and no reader having
+    /// moved. The slide is made all the same: the swap's terms are the publication's, read
+    /// before the copy was laid out. The swap's follow has expired here, so the report is
+    /// answered by nothing else.
+    ///
+    /// Revert-check: with `isCurrent` in `handleSentReplyEchoContentPublished`'s
+    /// `scrollToBottom` also asking `isTrackedBottomAnchorVisible` when a step is due, no
+    /// step is made.
+    func testSentReplyEchoContentPublished_thenItsGrowthIsReportedBeforeTheSlide_scrollsAllTheSame() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+        let stepsOfTheSwap = anchorSteps.count
+
+        clock.now += 5
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        // The copy laid out 200 points taller with the offset where it was.
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -200,
+            contentHeight: 500
+        ) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.dropFirst(stepsOfTheSwap).map(\.logMessage), Self.echoContentScroll,
+            "The copy's own growth, reported before the slide, ended the slide: \(anchorSteps)"
+        )
+    }
+
+    /// The echo's content is published while the swap's scroll still waits out its delay: the
+    /// two are one slide, made after the content, not two slides one over the other.
+    ///
+    /// Revert-check: giving `handleSentReplyEchoContentPublished`'s scroll a task key of its
+    /// own (not `scrollToBottom`'s) makes two animated scrolls.
+    func testSentReplyEchoContentPublished_whileTheSwapsScrollWaits_makesOneSlide() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        var anchorSteps: [ChatMessagesCoordinator.BottomAnchorStep] = []
+
+        swapSentReplyForItsEcho(in: coordinator) { anchorSteps.append($0) }
+        // In the same turn, so before the swap's scroll has slept its delay.
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { anchorSteps.append($0) }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+
+        XCTAssertEqual(
+            anchorSteps.map(\.logMessage), Self.echoContentScroll,
+            "One slide for the swap and its content: \(anchorSteps)"
+        )
+    }
+
+    /// The reader starts dragging between the swap and the echo's content: the publication
+    /// moves no reader who has taken the transcript over.
+    ///
+    /// Revert-check: passing `isUserScrollTakeoverActive: false` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` scrolls.
+    func testSentReplyEchoContentPublished_afterADrag_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        coordinator.handleUserScrollInteraction()
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("A reader who took the transcript over must not be scrolled when the echo's content is published")
+        }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
+    /// The reader takes the transcript over after the publication and before its scroll has
+    /// waited out its delay, by a drag or by a trackpad, a mouse wheel or an interactive
+    /// dismissal, which begin a scroll phase and set no takeover: neither step is made.
+    ///
+    /// Revert-check: without `isCurrent` in `handleSentReplyEchoContentPublished`'s
+    /// `scrollToBottom` the phase's case scrolls; the drag's is
+    /// `handleUserScrollInteraction`'s cancel of the task.
+    func testSentReplyEchoContentPublished_thenTheReaderTakesOverBeforeItsScroll_scrollsNothing() async throws {
+        for takeOver in [
+            { (coordinator: ChatMessagesCoordinator) in coordinator.handleUserScrollInteraction() },
+            { (coordinator: ChatMessagesCoordinator) in coordinator.handleUserScrollPhaseBegan() }
+        ] {
+            let clock = TextSizeTestClock()
+            let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+
+            coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+                XCTFail("A reader who took the transcript over must not be scrolled by an echo published before")
+            }
+            takeOver(coordinator)
+            await coordinator.waitForBottomAnchorScrollCompletion()
+        }
+    }
+
+    /// A reader moved into history, by a trackpad, a mouse wheel or VoiceOver, which set no
+    /// takeover: their own reply's echo must not pull them back to the bottom when its bubble
+    /// publishes it.
+    ///
+    /// Revert-check: passing `wasBottomAnchorVisible: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` scrolls.
+    func testSentReplyEchoContentPublished_withTheAnchorOffscreen_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleSentReplyEchoSwap(messageCount: 2, stabilizeBottomAnchor: false)
+        // After the swap: the reader was at the bottom when it was heard, and has moved since.
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: false,
+            contentMinY: -100,
+            contentHeight: 300
+        ) { _ in XCTFail("A scroll into history must not be answered") }
+
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("A reader in history must not be pulled to the bottom by their reply's echo")
+        }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
+    /// At the end of a historical window the anchor reads as on screen too, and the bottom
+    /// there is not the chat's.
+    ///
+    /// Revert-check: passing `isShowingLatestWindow: true` in
+    /// `ChatMessagesCoordinator.handleSentReplyEchoContentPublished` scrolls.
+    func testSentReplyEchoContentPublished_atTheEndOfAHistoricalWindow_scrollsNothing() async throws {
+        let clock = TextSizeTestClock()
+        let coordinator = try await makeRevealedCoordinatorAtRestWithExpiredFollow(clock: clock)
+        coordinator.handleBottomAnchorGeometryUpdate(
+            isBottomAnchorVisible: true,
+            contentMinY: -200,
+            contentHeight: 300,
+            isShowingLatestWindow: false
+        ) { _ in XCTFail("A report at the window's end must not scroll") }
+
+        coordinator.handleSentReplyEchoContentPublished(messageCount: 2) { _ in
+            XCTFail("An echo published at the end of a historical window must not scroll")
+        }
+        await coordinator.waitForBottomAnchorScrollCompletion()
+    }
+
     // MARK: - Text size (architecture review 2026-11, gap-accessibility-architecture#4)
 
     /// The reader is at rest at the bottom, the reveal's follow long expired, and changes the text

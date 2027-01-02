@@ -40,6 +40,12 @@ final class MessageBubbleViewModel: ObservableObject {
     /// incomplete, cancelled, or superseded before `apply`, the published content still belongs to the older
     /// signature, and the next `loadIfNeeded` must retry rather than short-circuit on stale content.
     private var appliedContentSignature: String?
+    /// The message whose content is published: set with `appliedContentSignature`, and cleared
+    /// where a load that does not refresh in place blanks the content. Not `loadingMessageID`,
+    /// which moves when a load starts: an echo's load that is cancelled or comes back
+    /// incomplete leaves the reply's content on screen, and the load that does publish the
+    /// echo must still know whose content it replaces (`apply`).
+    private var appliedMessageID: String?
 
     /// A fresh mount reuses resolved attachment filtering and sizing before its first body
     /// pass. A cache miss still seeds the HTML-source hint, without doing file or parser work.
@@ -66,7 +72,17 @@ final class MessageBubbleViewModel: ObservableObject {
             }
     }
 
-    func loadIfNeeded(using context: MessageBubbleLoadContext) async {
+    /// - Parameter onPublishedOverAnotherMessage: called once, in the turn this load publishes
+    ///   a message's content over another message's, which the bubble showed until then:
+    ///   Gmail's echo over the reply the user sent (`refreshesInPlace`). That is when the row
+    ///   changes height where the echo is laid out taller than the reply, and it comes as
+    ///   long after the echo reached the transcript as this load took
+    ///   (`ChatMessagesCoordinator.handleSentReplyEchoContentPublished`). Not called for a
+    ///   first load, a refresh of the same message, or a load that publishes nothing.
+    func loadIfNeeded(
+        using context: MessageBubbleLoadContext,
+        onPublishedOverAnotherMessage: () -> Void = {}
+    ) async {
         if hasLoadedContent,
            loadingMessageID == context.messageID,
            appliedContentSignature == context.contentSignature {
@@ -97,6 +113,7 @@ final class MessageBubbleViewModel: ObservableObject {
 
         if !refreshesInPlace {
             hasLoadedContent = false
+            appliedMessageID = nil
             fullTextContent = nil
             hasRichHTMLContent = false
             sharedDocumentLinks = []
@@ -132,7 +149,9 @@ final class MessageBubbleViewModel: ObservableObject {
                 // window would strand the mismatch behind the early-return guard.
                 applySender(loadedSender, for: context)
             }
-            apply(loadedContent, for: context)
+            if apply(loadedContent, for: context) {
+                onPublishedOverAnotherMessage()
+            }
             return
         }
 
@@ -142,7 +161,9 @@ final class MessageBubbleViewModel: ObservableObject {
         senderName = context.prefetchedSenderName
         senderAvatarURL = nil
         senderImageData = nil
-        apply(contentResult, for: context)
+        if apply(contentResult, for: context) {
+            onPublishedOverAnotherMessage()
+        }
     }
 
     private func applySender(
@@ -154,7 +175,13 @@ final class MessageBubbleViewModel: ObservableObject {
         senderImageData = senderResult.imageData
     }
 
-    private func apply(_ contentResult: MessageBubbleContentResult, for context: MessageBubbleLoadContext) {
+    /// - Returns: whether the content it replaced on screen was another message's
+    ///   (`appliedMessageID`).
+    private func apply(
+        _ contentResult: MessageBubbleContentResult,
+        for context: MessageBubbleLoadContext
+    ) -> Bool {
+        let replacesAnotherMessage = appliedMessageID != nil && appliedMessageID != context.messageID
         fullTextContent = contentResult.fullTextContent
         hasRichHTMLContent = contentResult.hasRichHTMLContent
         sharedDocumentLinks = contentResult.sharedDocumentLinks
@@ -163,6 +190,8 @@ final class MessageBubbleViewModel: ObservableObject {
         hasResolvedHTMLAnalysis = true
         hasLoadedContent = true
         appliedContentSignature = context.contentSignature
+        appliedMessageID = context.messageID
+        return replacesAnotherMessage
     }
 
     /// Bumps `sourceRevision` for a change of the message this view model last loaded for.
