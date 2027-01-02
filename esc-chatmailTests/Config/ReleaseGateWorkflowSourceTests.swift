@@ -117,6 +117,24 @@ final class ReleaseGateWorkflowSourceTests: XCTestCase {
         XCTAssertTrue(picker.contains("device[\"name\"] == \"iPhone 17 Pro\""))
     }
 
+    /// `prepare-simulator.sh` is run ahead of the wrappers and calls `xcrun simctl`, so it names
+    /// the toolchain they name. Until 2027-01-01 it named none: on a Mac whose `xcode-select`
+    /// points at Command Line Tools it stopped at `unable to find utility "simctl"`, and the
+    /// documented first step of a local test run failed there. CI's jobs set the variable
+    /// themselves, which the script keeps.
+    // Revert-check: fails if prepare-simulator.sh stops exporting DEVELOPER_DIR or exports it
+    // after its first simctl call, or if one of the three scripts names another default.
+    func testPrepareSimulator_namesTheWrappersToolchain_beforeItsFirstSimctlCall() throws {
+        let export = "\nexport DEVELOPER_DIR=\"${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}\"\n"
+        for path in ["Scripts/codex-test.sh", "Scripts/codex-build.sh", "Scripts/prepare-simulator.sh"] {
+            XCTAssertTrue(try repositorySource(path).contains(export), path)
+        }
+        let prepare = try repositorySource("Scripts/prepare-simulator.sh")
+        let exported = try XCTUnwrap(prepare.range(of: export))
+        let firstCall = try XCTUnwrap(prepare.range(of: "xcrun simctl"))
+        XCTAssertLessThan(exported.lowerBound, firstCall.lowerBound)
+    }
+
     /// The lines of one job, from its key to the next job's.
     private func jobBlock(named name: String) throws -> String {
         let workflow = try repositorySource(".github/workflows/ci.yml")
