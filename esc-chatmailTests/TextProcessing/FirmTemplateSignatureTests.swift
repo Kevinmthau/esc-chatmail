@@ -206,6 +206,31 @@ final class FirmTemplateSignatureTests: XCTestCase {
         XCTAssertEqual(derived(oneBlock, Self.sandy, isHTML: true), Derived("Happy New Year to you too."))
     }
 
+    /// The logo goes too where it has a paragraph of its own and a blank line opens the paragraph the
+    /// rows are in, as Outlook writes the template for a sender who parted the two. The rows take their
+    /// paragraph with them, that blank line included, so the line above the name is of an element that
+    /// is out of the body and still holds the template's text: read as text beside the logo, it kept the
+    /// logo under a message whose signature was gone (code review of PR 776, 2027-01-01). A picture
+    /// that is not the logo still stays there, and so does a logo above the message's own words.
+    ///
+    /// Revert-check: without `removeTemplateLogo`'s guard on a line whose element has no parent, the
+    /// first body keeps its logo; with that function's text guard passing a line over (`continue`) in
+    /// place of ending the search, which removes the first one's logo as well, the third loses its own.
+    func testLogoInAParagraphOfItsOwn_overRowsWhoseParagraphOpensWithABlankLine_goes() throws {
+        let rows = "<br>" + Self.taipeiOnTwoRows.joined(separator: "<br>")
+        for (paragraphs, goes) in [
+            (["Happy New Year to you too.", "", Self.logo, rows], true),
+            (["Happy New Year to you too.", "", #"<img src="cid:stamp" width="90" height="30">"#, rows], false),
+            ([Self.logo, "Happy New Year to you too.", rows], false)
+        ] {
+            let body = html(paragraphs)
+            let cleaned = try XCTUnwrap(EmailDOMQuoteRemover.removeQuotes(from: body, sender: Self.sandy))
+            XCTAssertEqual(cleaned.contains("<img"), !goes, body)
+            XCTAssertFalse(cleaned.contains("Sandy Lin"), body)
+            XCTAssertEqual(derived(body, Self.sandy, isHTML: true), Derived("Happy New Year to you too."), body)
+        }
+    }
+
     /// The message as it was reported (2027-01-01, build 866; names and numbers changed): a reply from
     /// Outlook whose template is one paragraph of line breaks that opens with the firm's logo, under a
     /// picture the author pasted and over Outlook's quoted header, with the same template below that.

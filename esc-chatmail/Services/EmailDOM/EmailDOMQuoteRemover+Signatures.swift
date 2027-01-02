@@ -992,6 +992,12 @@ extension EmailDOMQuoteRemover {
     /// has a wordmark's shape. Any other picture there is the author's: a product's, linked to its own
     /// page. In an element that holds text too, the message's or the name it is signed with, the logo
     /// stays.
+    ///
+    /// The lines are the ones read before the rows were removed, so a line above the name can be of an
+    /// element that went with them: a blank line that opens the paragraph the rows are in. That element
+    /// is out of the body and still holds the template's text, and it is passed over. Read as text
+    /// beside the logo, it kept a logo that stood in a paragraph of its own (code review of PR 776,
+    /// 2027-01-01).
     private static func removeTemplateLogo(
         above name: Int, of rows: ArraySlice<SignatureLine>, in lines: [SignatureLine], body: Element
     ) throws {
@@ -1002,6 +1008,9 @@ extension EmailDOMQuoteRemover {
         var asked: Element?
         for line in lines[max(0, name - trailingSignatureLookback)..<name].reversed() where line.element !== asked {
             asked = line.element
+            // One the rows took has no parent: `removeSignatureLines` removes a line's own element,
+            // and no line's element holds another's (`visibleLineElements`).
+            guard line.element.parent() != nil else { continue }
             guard firstVisibleTextNode(in: line.element) == nil else { return }
             let pictures = try line.element.select("img").array()
             guard let picture = pictures.first else { continue }
