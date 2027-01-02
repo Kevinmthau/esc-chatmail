@@ -470,7 +470,9 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// that lands meanwhile).
     private var localReplySendsAwaitingPublication = Set<UUID>()
     /// When the latest post-send animated scroll finishes. The admission step
-    /// waits it out rather than snapping over a slide still in flight.
+    /// waits it out rather than snapping over a slide still in flight. The slide
+    /// that takes a send's waiting scroll's place for a sent reply's echo records
+    /// it as well (`handleSentReplyEchoContentPublished`).
     private var postSendAnimatedScrollSettlesAt: TimeInterval = 0
     private var pendingAutoReadMessageIDsByEventID: [UUID: [NSManagedObjectID]] = [:]
     /// Successive layouts can coalesce before SwiftUI reports their geometry. Only the
@@ -482,11 +484,72 @@ final class ChatMessagesCoordinator: ObservableObject {
     private struct CountChangeScroll {
         let messageCount: Int
         let stabilizeForComposer: Bool
+        /// The scroll a sent reply's echo parks when sync swaps it in
+        /// (`handleSentReplyEchoSwap`), not an arrival's. Deliberately no default: the echo's
+        /// publication in its bubble takes what an arrival's slide records from an arrival's
+        /// waiting scroll and never from this one (`scheduleCountChangeScroll`).
+        let isSentReplyEchoSwaps: Bool
     }
     private var countScrollAwaitingArrivalRefresh: CountChangeScroll?
     private var countScrollRevision: UInt = 0
+
+    /// Whether a scroll's task is inside a load of the latest window now. Written by that
+    /// task around each load (`scheduleBottomAnchor`) and read by the scroll that takes its
+    /// place, both on the main actor.
+    private final class WindowLoadMark {
+        var isInFlight = false
+    }
+
+    /// The scroll last scheduled under `TaskKey.bottomAnchor`, and the two things it does
+    /// besides reaching the bottom. The scrolls `scrollToBottom` schedules (an arrival's, a
+    /// send's, the keyboard's, the field's, and the one that answers a sent reply's echo
+    /// published in its bubble) all run under that one key, so one scheduled while another
+    /// waits cancels it (`ViewModelTaskManager.run`), and the echo's takes these over from
+    /// the one it cancels (`handleSentReplyEchoContentPublished`).
+    private struct WaitingBottomScroll {
+        let task: Task<Void, Never>
+        /// The scroll loads the latest window before its steps and before each of them, and a
+        /// load cancelled under it publishes nothing and hands on no merge that was left to
+        /// it (`VirtualScrollState.loadLatestWindow`, `finishCancelledWindowLoad`).
+        let reloadsLatestWindow: Bool
+        let knownTotalCount: Int?
+        /// The scroll's own gate. One it has closed loads nothing more: it returns at its next
+        /// check, unless it is inside a load, which publishes all the same.
+        let isCurrent: @MainActor () -> Bool
+        let windowLoad: WindowLoadMark
+        /// What the scroll's slide records as it is made (an arrival's `arrivalSlideSettlesAt`,
+        /// a send's `postSendAnimatedScrollSettlesAt`), for the slide of a scroll that takes
+        /// its place. Nil for a scroll whose slide records nothing, and for the one a sent
+        /// reply's echo parks: its own slide records as an arrival's does, and it hands
+        /// nothing on (`scheduleCountChangeScroll`). The scroll records its own slide itself,
+        /// in its step closure; a slide made in its place after that is recorded once more,
+        /// which moves the time the first was to settle at to the second's.
+        let recordSlide: (@MainActor () -> Void)?
+    }
+    /// Nothing clears this, on purpose: it is believed only while its task is still the one
+    /// the manager holds under the key (`waitingBottomScroll`), which a scroll that ended, one
+    /// a drag or the chat's leaving the screen cancelled and one a later scroll replaced are
+    /// not. A flag beside the key would have to be put back at each of those sites.
+    private var lastScheduledBottomScroll: WaitingBottomScroll?
+
+    /// The scroll that holds `TaskKey.bottomAnchor` now. One past its last ask for the window
+    /// still reads as one that would have loaded while its gate is open: in its last step's
+    /// yield, or returned and holding the key for one more hop (`ViewModelTaskManager.run`).
+    /// The scroll in its place then asks more than was owed, and each ask is the guarded one
+    /// (`VirtualScrollState.loadLatestWindowIfNeeded`).
+    private var waitingBottomScroll: WaitingBottomScroll? {
+        guard let scheduled = lastScheduledBottomScroll,
+              taskManager.task(for: TaskKey.bottomAnchor) == scheduled.task else {
+            return nil
+        }
+        return scheduled
+    }
+
     /// An arrival published during our slide shares its landing. Starting another
-    /// animation near the end can briefly scroll back toward history.
+    /// animation near the end can briefly scroll back toward history. The slide that takes an
+    /// arrival's waiting scroll's place for a sent reply's echo counts as ours too
+    /// (`handleSentReplyEchoContentPublished`); one that takes the place of the scroll the
+    /// echo's own swap parked does not.
     private var arrivalSlideSettlesAt: TimeInterval = 0
     private var isProgrammaticScrollAnimating = false
     private var arrivalLandingAfterAnimation: (revision: UInt, step: BottomAnchorStep, stabilizeForComposer: Bool)?
@@ -1765,7 +1828,11 @@ final class ChatMessagesCoordinator: ObservableObject {
                     category: .ui
                 )
             } else if !isUserScrollTakeoverActive && !isTrackedScrollPhaseUserDriven {
-                let request = CountChangeScroll(messageCount: newCount, stabilizeForComposer: stabilizeBottomAnchor)
+                let request = CountChangeScroll(
+                    messageCount: newCount,
+                    stabilizeForComposer: stabilizeBottomAnchor,
+                    isSentReplyEchoSwaps: false
+                )
                 if !pendingAutoReadMessageIDsByEventID.isEmpty {
                     // A count-first merge owns a latest-window reload. Wait for its
                     // publication so the slide targets its new end and does no second load.
@@ -1791,22 +1858,35 @@ final class ChatMessagesCoordinator: ObservableObject {
         let revision = countScrollRevision
         let sharesArrivalSlide = pendingArrivalLayoutID != nil && arrivalSlideSettlesAt > 0
             && (isProgrammaticScrollAnimating || now() < arrivalSlideSettlesAt)
+        let recordArrivalSlide: @MainActor () -> Void = { [weak self] in
+            guard let self, self.pendingArrivalLayoutID != nil else { return }
+            self.arrivalSlideSettlesAt = self.now() + UIConfig.scrollAnimationDuration
+        }
+        // What the slide of a scroll that takes this one's place records in its stead
+        // (`WaitingBottomScroll.recordSlide`), also where this one leaves its own slide to
+        // one under way: the slide made in its place is a slide of its own. Nothing from the
+        // scroll a sent reply's echo parks: where the copy is the reply's size that slide is
+        // over no distance, after which the scroll view can go on calling a slide under way
+        // (`handleSentReplyEchoContentPublished`), and a slide recorded then drops every later
+        // arrival's slide for as long as it does (`sharesArrivalSlide`). That scroll's own
+        // slide records as it always did; the publication's slide in its place does not.
+        let recordSlideOwed: (@MainActor () -> Void)? =
+            request.isSentReplyEchoSwaps ? nil : recordArrivalSlide
         scrollToBottom(
             messageCount: request.messageCount,
             delay: UIConfig.contentChangeScrollDelay,
             includeStabilizationStep: request.stabilizeForComposer || pendingArrivalLayoutID != nil,
             knownTotalCount: request.messageCount,
             reloadLatestWindow: !windowAlreadyPublished,
-            isCurrent: { [weak self] in self?.countScrollRevision == revision }
+            isCurrent: { [weak self] in self?.countScrollRevision == revision },
+            recordSlide: recordSlideOwed
         ) { [weak self] step in
             // A short landing still owes the arrival its correction. The composer's
             // existing stabilization also runs when the animated slide already marked it.
             guard let self else { return }
             if step.animated {
                 guard !sharesArrivalSlide else { return }
-                if self.pendingArrivalLayoutID != nil {
-                    self.arrivalSlideSettlesAt = self.now() + UIConfig.scrollAnimationDuration
-                }
+                recordArrivalSlide()
             } else if !request.stabilizeForComposer && self.pendingArrivalLayoutID == nil {
                 return
             } else if self.pendingArrivalLayoutID != nil, self.isProgrammaticScrollAnimating {
@@ -2111,16 +2191,24 @@ final class ChatMessagesCoordinator: ObservableObject {
             // growth the slide could not see (a bubble resolving its content
             // late), and a second, unanimated scroll 200ms later only snapped
             // a transcript that was already at the bottom.
+            // Also what the slide of a scroll that takes this one's place records in its
+            // stead (`WaitingBottomScroll.recordSlide`), so admission still waits that slide
+            // out.
+            let recordPostSendSlide: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                self.postSendAnimatedScrollSettlesAt =
+                    self.now() + UIConfig.scrollAnimationDuration
+            }
             self.scrollToBottom(
                 messageCount: max(1, max(messageCount, totalMessageCount)),
                 delay: wasAlreadyPublished
                     ? UIConfig.postSendLayoutCommitDelay
                     : UIConfig.contentChangeScrollDelay,
-                reloadLatestWindow: false
-            ) { [weak self] step in
-                if step.animated, let self {
-                    self.postSendAnimatedScrollSettlesAt =
-                        self.now() + UIConfig.scrollAnimationDuration
+                reloadLatestWindow: false,
+                recordSlide: recordPostSendSlide
+            ) { step in
+                if step.animated {
+                    recordPostSendSlide()
                 }
                 scrollAction(step)
             }
@@ -2380,7 +2468,8 @@ final class ChatMessagesCoordinator: ObservableObject {
             countScrollRevision &+= 1
             countScrollAwaitingArrivalRefresh = CountChangeScroll(
                 messageCount: messageCount,
-                stabilizeForComposer: stabilizeBottomAnchor
+                stabilizeForComposer: stabilizeBottomAnchor,
+                isSentReplyEchoSwaps: true
             )
         }
         Log.diagnostic(
@@ -2414,6 +2503,48 @@ final class ChatMessagesCoordinator: ObservableObject {
     /// place of that scroll where it has not run yet (one task key), and is a second scroll
     /// to the place the transcript already rests at where the copy is no taller than the
     /// reply.
+    ///
+    /// The key is the one `scrollToBottom` schedules every scroll under, so this one also
+    /// takes the place of an arrival's scroll, a send's, the keyboard's or the field's where
+    /// one still holds it, and a scroll replaced is cancelled without a word
+    /// (`ViewModelTaskManager.run`; this scroll's review, 2027-01-01). The scroll replaced was
+    /// going to the bottom too, and this one's correction comes no sooner than the last of
+    /// its steps would have, so those steps are not owed again. Two things it does besides
+    /// its steps are, and this scroll takes them over (`WaitingBottomScroll`):
+    /// - the latest window's load, from a scroll scheduled to load it that would still have
+    ///   loaded: one whose gate is open, and one inside a load now, whatever its gate. A load
+    ///   cancelled under it publishes nothing, and a merge that landed during the load had
+    ///   been left to it, so the message the count rose for stayed unpublished and this
+    ///   scroll slid to the old window's end. It is asked for as that scroll asked, with its
+    ///   count, before this scroll's steps and before each of the two, which can be more asks
+    ///   than that scroll still owed, and each is the guarded one
+    ///   (`VirtualScrollState.loadLatestWindowIfNeeded`). From no other scroll: not one that
+    ///   loads no window, and not one that closed its gate outside a load, which would have
+    ///   asked for nothing more. Its gate closes for another scroll on its way (a count that
+    ///   came before its layout, the swap's park, a send), where a load started in its place
+    ///   could only take the place of the merge's own (`handleMessageCountChange`, "A
+    ///   count-first merge owns a latest-window reload"), and a drag cancels the one in its
+    ///   place with nothing published. And it closes where `discardPendingArrivals` ends the
+    ///   scroll with its task left under the key (a wheel or trackpad phase, content moved
+    ///   toward history, a layout with nothing of the arrival's to show), where nothing is
+    ///   owed.
+    /// - what its slide records: an arrival's `arrivalSlideSettlesAt`, so an arrival
+    ///   published during this slide shares it and starts no second one over it, and a send's
+    ///   `postSendAnimatedScrollSettlesAt`, so admission waits this slide out and does not
+    ///   snap over it. From whatever such scroll holds the key, also one that closed its gate
+    ///   or is past its slide: an arrival's record is written only while an arrival waits at
+    ///   the bottom to be confirmed there, which a slide made then is for. Never from the
+    ///   scroll the swap parks (`scheduleCountChangeScroll` says why).
+    /// The gate stays this scroll's own (`countScrollRevision`, as an arrival's) for every
+    /// load and step, also over a send's, the keyboard's or the field's scroll, which have
+    /// none: each bump of it is a reader taking the transcript over, a chat no longer shown,
+    /// a layout that is not the latest window's or that comes before the reveal, or another
+    /// scroll to the bottom on its way under the same key, and a scroll with no gate would
+    /// go on loading the latest window under a reader who has scrolled into history. Nor is
+    /// an arrival's way with its steps taken over: its slide left to one under way (the next
+    /// paragraph), its correction held for the end of a slide the scroll view calls under
+    /// way. What one of the other scrolls loses when another of them takes its place is as
+    /// it was before this scroll, and is not taken up here.
     ///
     /// It is not an arrival's scroll (`scheduleCountChangeScroll`), which leaves its slide to
     /// one already under way for an arrival not yet confirmed at the bottom. The copy is such
@@ -2454,19 +2585,34 @@ final class ChatMessagesCoordinator: ObservableObject {
         // A reader who takes the transcript over before a step runs ends it, as they end an
         // arrival's (`discardPendingArrivals`, `handleUserScrollInteraction`).
         let revision = countScrollRevision
+        // Read before `scrollToBottom` puts this scroll in the waiting one's place.
+        let replaced = waitingBottomScroll
+        let takesOverWindowLoad: Bool
+        if let replaced, replaced.reloadsLatestWindow {
+            takesOverWindowLoad = replaced.isCurrent() || replaced.windowLoad.isInFlight
+        } else {
+            takesOverWindowLoad = false
+        }
+        let recordReplacedScrollsSlide: (@MainActor () -> Void)? = replaced?.recordSlide
         scrollToBottom(
             messageCount: messageCount,
             delay: UIConfig.contentChangeScrollDelay,
             includeStabilizationStep: true,
-            knownTotalCount: messageCount,
-            reloadLatestWindow: false,
+            knownTotalCount: takesOverWindowLoad ? replaced?.knownTotalCount : messageCount,
+            reloadLatestWindow: takesOverWindowLoad,
             isCurrent: { [weak self] in self?.countScrollRevision == revision },
-            scrollAction: scrollAction
-        )
+            // Handed on in turn, to another copy's scroll that takes this one's place.
+            recordSlide: recordReplacedScrollsSlide
+        ) { step in
+            if step.animated {
+                recordReplacedScrollsSlide?()
+            }
+            scrollAction(step)
+        }
         Log.diagnostic(
             .chatView,
             level: .info,
-            "ChatView sync echo's content published in its bubble at the bottom -> a scroll once it is laid out \(trackedGeometryDescription)",
+            "ChatView sync echo's content published in its bubble at the bottom -> a scroll once it is laid out \(trackedGeometryDescription) takesOverWindowLoad=\(takesOverWindowLoad) takesOverSlideRecord=\(recordReplacedScrollsSlide != nil)",
             category: .ui
         )
     }
@@ -3183,6 +3329,17 @@ final class ChatMessagesCoordinator: ObservableObject {
         }
     }
 
+    /// Every scroll scheduled here runs under the one key `TaskKey.bottomAnchor` (an
+    /// arrival's, a send's, the keyboard's, the field's, and the one for a sent reply's echo
+    /// published in its bubble), so one scheduled while another waits takes its place, and
+    /// the one replaced is cancelled with nothing of it carried over.
+    /// `handleSentReplyEchoContentPublished` alone takes over what the scroll it replaces
+    /// owed, from the record kept here.
+    ///
+    /// - Parameter recordSlide: what this scroll's slide records as it is made, for the slide
+    ///   of a scroll that takes its place (`WaitingBottomScroll.recordSlide`). It is not
+    ///   called from here: the caller's `scrollAction` records its own slide. A new caller
+    ///   whose slide does something besides scrolling hands it on here as well.
     private func scrollToBottom(
         messageCount: Int,
         delay: TimeInterval,
@@ -3190,6 +3347,7 @@ final class ChatMessagesCoordinator: ObservableObject {
         knownTotalCount: Int? = nil,
         reloadLatestWindow: Bool = true,
         isCurrent: @escaping @MainActor () -> Bool = { true },
+        recordSlide: (@MainActor () -> Void)? = nil,
         scrollAction: @escaping BottomAnchorAction
     ) {
         guard messageCount > 0 else { return }
@@ -3212,20 +3370,36 @@ final class ChatMessagesCoordinator: ObservableObject {
             )
         }
 
+        let windowLoad = WindowLoadMark()
         scheduleBottomAnchor(
             taskKey: TaskKey.bottomAnchor,
             knownTotalCount: knownTotalCount,
             reloadLatestWindow: reloadLatestWindow,
+            windowLoad: windowLoad,
             steps: steps,
             isCurrent: isCurrent,
             scrollAction: scrollAction
         )
+        // The task cannot have started: it runs on the main actor, which this call holds.
+        if let task = taskManager.task(for: TaskKey.bottomAnchor) {
+            lastScheduledBottomScroll = WaitingBottomScroll(
+                task: task,
+                reloadsLatestWindow: reloadLatestWindow,
+                knownTotalCount: knownTotalCount,
+                isCurrent: isCurrent,
+                windowLoad: windowLoad,
+                recordSlide: recordSlide
+            )
+        }
     }
 
+    /// - Parameter windowLoad: marked while this scroll is inside a load of the latest
+    ///   window, for a scroll that takes its place then (`WaitingBottomScroll`).
     private func scheduleBottomAnchor(
         taskKey: String,
         knownTotalCount: Int? = nil,
         reloadLatestWindow: Bool = true,
+        windowLoad: WindowLoadMark,
         steps: [BottomAnchorStep],
         isCurrent: @escaping @MainActor () -> Bool = { true },
         scrollAction: @escaping BottomAnchorAction
@@ -3233,7 +3407,9 @@ final class ChatMessagesCoordinator: ObservableObject {
         taskManager.run(taskKey) { [loadLatestWindowIfNeeded, sleep] in
             guard !Task.isCancelled, isCurrent() else { return }
             if reloadLatestWindow {
+                windowLoad.isInFlight = true
                 await loadLatestWindowIfNeeded(knownTotalCount)
+                windowLoad.isInFlight = false
             }
             guard !Task.isCancelled, isCurrent() else { return }
 
@@ -3243,7 +3419,9 @@ final class ChatMessagesCoordinator: ObservableObject {
                 }
                 guard !Task.isCancelled, isCurrent() else { return }
                 if reloadLatestWindow {
+                    windowLoad.isInFlight = true
                     await loadLatestWindowIfNeeded(knownTotalCount)
+                    windowLoad.isInFlight = false
                     guard !Task.isCancelled, isCurrent() else { return }
                 }
                 await Task.yield()
